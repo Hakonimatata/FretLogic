@@ -1,0 +1,587 @@
+#include "gui/waveform_view.h"
+
+#include <QContextMenuEvent>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QSlider>
+#include <QWidgetAction>
+#include <QKeyEvent>
+#include <QMenu>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QWheelEvent>
+#include <algorithm>
+#include <cmath>
+
+#include "gui/controller.h"
+#include "gui/theme.h"
+#include "gui/timeline.h"
+
+namespace fl::ui {
+
+namespace {
+constexpr int kRulerH = 22;
+constexpr double kEdgePx = 5.0;  // grab zone for trimming at a clip edge
+
+QString timeLabel(double s) {
+    const int m = static_cast<int>(s) / 60;
+    const double sec = s - m * 60;
+    return QString("%1:%2").arg(m).arg(sec, 4, 'f', 1, QChar('0'));
+}
+}  // namespace
+
+void paintBeatGrid(QPainter& p, const TimelineModel& tl, const Controller& c, const QRect& area, bool labels) {
+    const Palette& pal = colors();
+    const TempoMap& tm = c.project().tempoMap;
+    const TimeSignature ts = tm.timeSignature();
+    const double t0 = tl.timeForX(area.left()), t1 = tl.timeForX(area.right());
+    const Tick beat = ts.ticksPerBeat(), bar = ts.ticksPerBar();
+    const double pxPerBeat = (tm.ticksToSeconds(static_cast<double>(beat)) - tm.ticksToSeconds(0)) * tl.pixelsPerSecond();
+    Tick start = static_cast<Tick>(std::floor(tm.secondsToTicks(std::max(0.0, t0)) / static_cast<double>(beat))) * beat;
+    start = std::max<Tick>(start, 0);
+    const int barStride = pxPerBeat * ts.numerator < 28 ? 4 : 1;
+    p.setFont(uiFont(7.5));
+    for (Tick t = start;; t += beat) {
+        const double s = tm.ticksToSeconds(static_cast<double>(t));
+        if (s > t1) break;
+        const double x = tl.xForTime(s);
+        const bool isBar = t % bar == 0;
+        const int barIndex = static_cast<int>(t / bar);
+        if (!isBar && pxPerBeat < 6) continue;
+        if (isBar && barIndex % barStride != 0 && pxPerBeat * ts.numerator < 28) continue;
+        p.setPen(QPen(isBar ? pal.barLine : pal.beatLine, 1));
+        if (isBar) p.setPen(QPen(QColor(pal.barLine.red(), pal.barLine.green(), pal.barLine.blue(), 110), 1));
+        p.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()));
+        if (labels && isBar) {
+            p.setPen(pal.textMuted);
+            p.drawText(QPointF(x + 3, area.top() + 10), QString::number(barIndex + 1));
+        }
+    }
+}
+
+WaveformView::WaveformView(Controller* controller, TimelineModel* timeline, QWidget* parent)
+    : QWidget(parent), c_(controller), tl_(timeline) {
+    setMouseTracking(true);
+    setAttribute(Qt::WA_OpaquePaintEvent);
+    setFocusPolicy(Qt::ClickFocus);
+    connect(tl_, &TimelineModel::changed, this, qOverload<>(&QWidget::update));
+    connect(c_, &Controller::audioChanged, this, qOverload<>(&QWidget::update));
+    connect(c_, &Controller::clipSelectionChanged, this, qOverload<>(&QWidget::update));
+    connect(c_, &Controller::projectChanged, this, qOverload<>(&QWidget::update));
+    connect(c_, &Controller::playbackSettingsChanged, this, qOverload<>(&QWidget::update));
+    connect(c_, &Controller::positionChanged, this, [this](double s) {
+        const double x = tl_->xForTime(s);
+        if (std::abs(x - lastPlayheadX_) >= 1.0) {
+            // Cover the whole playhead marker (triangle is ±5 px) plus antialiasing.
+            const int a = static_cast<int>(std::floor(std::min(x, lastPlayheadX_))) - 7;
+            const int b = static_cast<int>(std::ceil(std::max(x, lastPlayheadX_))) + 8;
+            update(QRect(a, 0, b - a, height()));
+            lastPlayheadX_ = x;
+        }
+    });
+}
+
+void WaveformView::resizeEvent(QResizeEvent*) { tl_->setViewWidth(width()); }
+
+int WaveformView::lanesShown() const {
+    return c_->laneCount() + (clipDrag_ == ClipDrag::Move ? 1 : 0);
+}
+
+double WaveformView::laneHeight() const {
+    return std::max(24.0, static_cast<double>(height() - kRulerH) / lanesShown());
+}
+
+double WaveformView::laneTop(int lane) const { return kRulerH + lane * laneHeight(); }
+
+int WaveformView::laneAt(double y) const {
+    return std::clamp(static_cast<int>(std::floor((y - kRulerH) / laneHeight())), 0, lanesShown() - 1);
+}
+
+QRectF WaveformView::clipRect(const AudioClip& c) const {
+    const double x0 = tl_->xForTime(c.startS), x1 = tl_->xForTime(c.endS());
+    return QRectF(x0, laneTop(c.lane) + 1, std::max(2.0, x1 - x0), laneHeight() - 2);
+}
+
+WaveformView::Hit WaveformView::hitTest(QPointF pos) const {
+    Hit h;
+    if (pos.y() < kRulerH || pos.x() < tl_->leftMargin()) return h;
+    const int lane = laneAt(pos.y());
+    std::optional<AudioClip> best;
+    for (const AudioClip& c : c_->clips()) {
+        if (c.lane != lane) continue;
+        const QRectF r = clipRect(c);
+        if (pos.x() >= r.left() - kEdgePx && pos.x() <= r.right() + kEdgePx) best = c;  // later = on top
+    }
+    if (!best) return h;
+    const QRectF r = clipRect(*best);
+    h.clip = best;
+    const bool wide = r.width() > 4 * kEdgePx;
+    if (wide && std::abs(pos.x() - r.left()) <= kEdgePx) h.part = Part::LeftEdge;
+    else if (wide && std::abs(pos.x() - r.right()) <= kEdgePx) h.part = Part::RightEdge;
+    else if (pos.x() < r.left() || pos.x() > r.right()) h.clip.reset();
+    else if (pos.y() < r.top() + (laneHeight() >= 40 ? 14 : 10)) h.part = Part::Header;
+    else h.part = Part::Body;
+    return h;
+}
+
+void WaveformView::paintClip(QPainter& p, const AudioClip& c, const QRect& dirty, float norm, bool dragged) {
+    const Palette& pal = colors();
+    const QRectF r = clipRect(c);
+    if (r.right() < tl_->leftMargin() || r.left() > width()) return;
+    const bool selected = c.id == c_->selectedClip();
+    const double headerH = laneHeight() >= 40 ? 14 : 10;
+    // Body
+    QColor body = pal.panel;
+    if (dragged) body.setAlpha(200);
+    p.setPen(QPen(selected ? pal.accent : pal.border, selected ? 1.5 : 1));
+    p.setBrush(body);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3);
+    p.setRenderHint(QPainter::Antialiasing, false);
+    // Header strip with the clip's name
+    QColor head = c.muted ? pal.textFaint : (c.take.empty() ? pal.accent : pal.info);
+    head.setAlpha(selected ? 150 : 80);
+    const QRectF hr(r.left() + 1, r.top() + 1, r.width() - 2, headerH);
+    p.fillRect(hr, head);
+    if (r.width() > 40) {
+        p.setPen(selected ? pal.onAccent : pal.text);
+        p.setFont(uiFont(7.0, true));
+        QString name = c_->clipName(c);
+        if (c.muted) name += tr("  (muted)");
+        if (std::abs(c.gain - 1.0) > 1e-3)
+            name += QString("  %1%2 dB").arg(c.gain > 1.0 ? "+" : "").arg(20.0 * std::log10(std::max(1e-4, c.gain)), 0, 'f', 1);
+        p.drawText(hr.adjusted(4, 0, -2, 0), Qt::AlignVCenter | Qt::AlignLeft,
+                   p.fontMetrics().elidedText(name, Qt::ElideRight, static_cast<int>(hr.width() - 6)));
+    }
+    // Waveform of the clip's part of its source
+    const WaveformPeaks* peaks = c_->sourcePeaks(c.take);
+    const double top = r.top() + headerH + 1, bottom = r.bottom() - 1;
+    if (!peaks || bottom - top < 4) return;
+    const int xa = std::max({static_cast<int>(std::ceil(r.left())), static_cast<int>(tl_->leftMargin()), dirty.left() - 1});
+    const int xb = std::min({static_cast<int>(std::floor(r.right())), width() - 1, dirty.right() + 1});
+    if (xb <= xa) return;
+    const int n = xb - xa + 1;
+    std::vector<float> mins, maxs;
+    const double srcT0 = c.sourceStartS + (tl_->timeForX(xa) - c.startS);
+    peaks->columns(srcT0, 1.0 / tl_->pixelsPerSecond(), n, mins, maxs);
+    const double mid = 0.5 * (top + bottom), half = 0.46 * (bottom - top);
+    const int playX = static_cast<int>(tl_->xForTime(c_->positionS()));
+    const float g = norm * static_cast<float>(c.gain);
+    for (int i = 0; i < n; ++i) {
+        const int x = xa + i;
+        const double y0 = mid - std::clamp(maxs[static_cast<size_t>(i)] * g, -1.f, 1.f) * half;
+        const double y1 = mid - std::clamp(mins[static_cast<size_t>(i)] * g, -1.f, 1.f) * half;
+        p.setPen(c.muted ? pal.textFaint : (x < playX ? pal.waveform : pal.waveformDim));
+        p.drawLine(QPointF(x + 0.5, y0), QPointF(x + 0.5, std::max(y1, y0 + 1)));
+    }
+}
+
+void WaveformView::paintEvent(QPaintEvent* ev) {
+    const Palette& pal = colors();
+    QPainter p(this);
+    p.setClipRect(ev->rect());
+    p.fillRect(rect(), pal.surface);
+    const QRect ruler(0, 0, width(), kRulerH);
+    const QRect wave(0, kRulerH, width(), height() - kRulerH);
+    p.fillRect(ruler, pal.panel);
+    p.setPen(pal.border);
+    p.drawLine(0, kRulerH - 1, width(), kRulerH - 1);
+    const int left = static_cast<int>(tl_->leftMargin());
+    const int lanes = lanesShown();
+
+    // Lane backgrounds
+    for (int l = 0; l < lanes; ++l) {
+        const QRectF lr(left, laneTop(l), width() - left, laneHeight());
+        if (l % 2 == 1) {
+            QColor alt = pal.panel;
+            alt.setAlpha(60);
+            p.fillRect(lr, alt);
+        }
+        if (l > 0) {
+            p.setPen(pal.border);
+            p.drawLine(QPointF(left, lr.top()), QPointF(width(), lr.top()));
+        }
+    }
+    // Loop range
+    if (const auto& loop = c_->loopRange()) {
+        const double x0 = tl_->xForTime(loop->first), x1 = tl_->xForTime(loop->second);
+        QColor fill = pal.info;
+        fill.setAlpha(c_->loopEnabled() ? 46 : 18);
+        p.fillRect(QRectF(x0, 0, x1 - x0, height()), fill);
+        QColor edge = pal.info;
+        edge.setAlpha(c_->loopEnabled() ? 220 : 90);
+        p.fillRect(QRectF(x0, 0, x1 - x0, 4), edge);
+    }
+    // Analysed section
+    if (c_->project().analysis.range) {
+        const auto [a, b] = *c_->project().analysis.range;
+        QColor fill = pal.accent;
+        fill.setAlpha(14);
+        p.fillRect(QRectF(tl_->xForTime(a), kRulerH, tl_->xForTime(b) - tl_->xForTime(a), wave.height()), fill);
+    }
+    paintBeatGrid(p, *tl_, *c_, QRect(0, 0, width(), height()), true);
+
+    // Time labels on the ruler, right-aligned in seconds.
+    p.setFont(uiFont(7.5));
+    p.setPen(pal.textFaint);
+    const double visible = tl_->visibleSeconds();
+    const double step = visible > 240 ? 30 : visible > 90 ? 10 : visible > 30 ? 5 : visible > 8 ? 1 : 0.5;
+    for (double t = std::ceil(tl_->scrollS() / step) * step; t < tl_->scrollS() + visible; t += step) {
+        const double x = tl_->xForTime(t);
+        p.drawLine(QPointF(x, kRulerH - 4), QPointF(x, kRulerH - 1));
+        p.drawText(QPointF(x + 2, kRulerH - 4), timeLabel(t));
+    }
+
+    // Clips
+    const std::vector<AudioClip> clips = c_->clips();
+    if (!clips.empty()) {
+        float absPeak = 1e-6f;
+        for (const AudioClip& c : clips)
+            if (const WaveformPeaks* pk = c_->sourcePeaks(c.take)) absPeak = std::max(absPeak, pk->absPeak());
+        const float norm = 0.95f / absPeak;
+        for (const AudioClip& c : clips) {
+            if (clipDrag_ != ClipDrag::None && c.id == dragOrigin_.id) continue;
+            paintClip(p, c, ev->rect(), norm, false);
+        }
+        if (clipDrag_ != ClipDrag::None) paintClip(p, dragPreview_, ev->rect(), norm, true);
+    } else {
+        p.setPen(pal.textFaint);
+        p.setFont(uiFont(9.5));
+        const QString msg = c_->audioMissing()
+                                ? tr("Audio file not found — File › Relink Audio…")
+                                : c_->project().clipsEdited
+                                      ? tr("No audio clips — record a take (Ctrl+Shift+N) or undo (Ctrl+Z)")
+                                      : tr("Drop a WAV, FLAC or MP3 file here, or use File › Import Audio (Ctrl+I)");
+        p.drawText(wave, Qt::AlignCenter, msg);
+    }
+    // Left gutter with lane names
+    p.fillRect(QRect(0, kRulerH, left, wave.height()), pal.panel);
+    p.setFont(uiFont(7.5, true));
+    for (int l = 0; l < lanes; ++l) {
+        const QRectF lr(0, laneTop(l), left, laneHeight());
+        p.setPen(pal.textMuted);
+        p.drawText(lr, Qt::AlignCenter, l == 0 ? tr("REC") : (l < c_->laneCount() ? tr("L%1").arg(l + 1) : tr("+")));
+        if (l > 0) {
+            p.setPen(pal.border);
+            p.drawLine(QPointF(0, lr.top()), QPointF(left, lr.top()));
+        }
+    }
+    p.setPen(pal.border);
+    p.drawLine(left - 1, kRulerH, left - 1, height());
+
+    // Bar-1 flag in the ruler (drag it to move the downbeat); a dashed line while dragged.
+    const double bx = bar1Drag_ ? tl_->xForTime(*bar1Drag_) : bar1X();
+    if (bx >= left && bx <= width()) {
+        p.save();
+        p.setRenderHint(QPainter::Antialiasing);
+        if (bar1Drag_) {
+            p.setPen(QPen(pal.info, 1.2, Qt::DashLine));
+            p.drawLine(QPointF(bx, 0), QPointF(bx, height()));
+        }
+        // A tag with "1" over the bar number, on a line down the ruler.
+        p.setPen(QPen(pal.info, 1.5));
+        p.drawLine(QPointF(bx, 1), QPointF(bx, kRulerH - 1));
+        const QRectF tag(bx, 1, 13, 11);
+        p.setPen(Qt::NoPen);
+        p.setBrush(pal.info);
+        p.drawRoundedRect(tag, 2, 2);
+        p.setPen(pal.dark ? QColor(20, 20, 20) : QColor(255, 255, 255));
+        p.setFont(uiFont(7.5, true));
+        p.drawText(tag, Qt::AlignCenter, QStringLiteral("1"));
+        p.restore();
+    }
+
+    // Playhead
+    const double px = tl_->xForTime(c_->positionS());
+    if (px >= left) {
+        p.setPen(QPen(pal.accent, 1.5));
+        p.drawLine(QPointF(px, 0), QPointF(px, height()));
+        p.setBrush(pal.accent);
+        p.setPen(Qt::NoPen);
+        p.drawPolygon(QPolygonF({{px - 5, 0}, {px + 5, 0}, {px, 7}}));
+    }
+    lastPlayheadX_ = px;
+}
+
+double WaveformView::snap(double t, bool force) const {
+    if (!force) return t;
+    const TempoMap& tm = c_->project().tempoMap;
+    const Tick g = gridTicks(c_->project().settings.grid);
+    const double tick = std::round(tm.secondsToTicks(t) / static_cast<double>(g)) * static_cast<double>(g);
+    return tm.ticksToSeconds(tick);
+}
+
+bool WaveformView::nearPlayhead(double x) const {
+    return std::abs(x - tl_->xForTime(c_->positionS())) <= 6;
+}
+
+double WaveformView::bar1X() const { return tl_->xForTime(c_->project().tempoMap.ticksToSeconds(0.0)); }
+
+bool WaveformView::nearBar1(QPointF pos) const {
+    return pos.y() < 13 && pos.x() >= bar1X() - 3 && pos.x() <= bar1X() + 14 && c_->durationS() > 0;
+}
+
+void WaveformView::mousePressEvent(QMouseEvent* e) {
+    if (e->position().x() < tl_->leftMargin()) return;
+    const double t = std::max(0.0, tl_->timeForX(e->position().x()));
+    if (e->button() == Qt::MiddleButton) {  // pan
+        panning_ = true;
+        panScrollS_ = tl_->scrollS();
+        panX_ = e->position().x();
+        setCursor(Qt::ClosedHandCursor);
+        return;
+    }
+    if (e->button() == Qt::LeftButton && nearBar1(e->position())) {
+        bar1Drag_ = c_->project().tempoMap.ticksToSeconds(0.0);
+        setCursor(Qt::SizeHorCursor);
+        update();
+        return;
+    }
+    // Right button: a drag marks a range (the loop range); a click opens the menu.
+    if (e->button() == Qt::RightButton) {
+        dragStart_ = t;
+        dragging_ = false;
+        return;
+    }
+    if (e->button() != Qt::LeftButton) return;
+    // Grab the playhead (or click/drag in the ruler) to scrub.
+    if (nearPlayhead(e->position().x()) || e->position().y() < kRulerH) {
+        scrubbing_ = true;
+        c_->seek(std::min(t, c_->durationS()));
+        setCursor(Qt::SizeHorCursor);
+        return;
+    }
+    const Hit h = (e->modifiers() & Qt::ShiftModifier) ? Hit{} : hitTest(e->position());
+    c_->selectClip(h.clip ? h.clip->id : std::string());
+    if (h.clip && h.part != Part::Body) {
+        clipDrag_ = h.part == Part::Header ? ClipDrag::Move : h.part == Part::LeftEdge ? ClipDrag::TrimLeft : ClipDrag::TrimRight;
+        dragOrigin_ = dragPreview_ = *h.clip;
+        dragGrabT_ = tl_->timeForX(e->position().x());
+        clipMoved_ = false;
+        setCursor(clipDrag_ == ClipDrag::Move ? Qt::ClosedHandCursor : Qt::SizeHorCursor);
+        return;
+    }
+    // Left button elsewhere only scrubs.
+    scrubbing_ = true;
+    c_->seek(std::min(t, c_->durationS()));
+    setCursor(Qt::SizeHorCursor);
+}
+
+void WaveformView::mouseMoveEvent(QMouseEvent* e) {
+    if (panning_) {
+        tl_->setScroll(panScrollS_ - (e->position().x() - panX_) / tl_->pixelsPerSecond());
+        return;
+    }
+    if (bar1Drag_) {
+        bar1Drag_ = std::clamp(tl_->timeForX(e->position().x()), 0.0, std::max(0.0, c_->durationS()));
+        update();
+        return;
+    }
+    if (scrubbing_) {
+        const double t = std::clamp(tl_->timeForX(e->position().x()), 0.0, c_->durationS());
+        c_->seek(t);
+        // Keep the playhead in view while dragging past the edges.
+        if (e->position().x() > width() - 10) tl_->setScroll(tl_->scrollS() + 8 / tl_->pixelsPerSecond());
+        else if (e->position().x() < tl_->leftMargin() + 10) tl_->setScroll(tl_->scrollS() - 8 / tl_->pixelsPerSecond());
+        return;
+    }
+    if (clipDrag_ != ClipDrag::None) {
+        const double t = tl_->timeForX(e->position().x());
+        const bool snapOn = !(e->modifiers() & Qt::AltModifier);
+        if (!clipMoved_ && std::abs(tl_->xForTime(t) - tl_->xForTime(dragGrabT_)) < 3 &&
+            (clipDrag_ != ClipDrag::Move || laneAt(e->position().y()) == dragOrigin_.lane))
+            return;
+        clipMoved_ = true;
+        AudioClip c = dragOrigin_;
+        const WaveformPeaks* src = c_->sourcePeaks(c.take);
+        const double offset = c.startS - c.sourceStartS;  // timeline time of the source's start
+        const double srcEnd = src ? offset + src->durationS() : c.endS();
+        if (clipDrag_ == ClipDrag::Move) {
+            c.startS = std::max(0.0, snap(dragOrigin_.startS + (t - dragGrabT_), snapOn));
+            c.lane = std::clamp(laneAt(e->position().y()), 0, c_->laneCount());
+        } else if (clipDrag_ == ClipDrag::TrimLeft) {
+            const double s = std::clamp(snap(t, snapOn), std::max(0.0, offset), c.endS() - 0.05);
+            c.sourceStartS = s - offset;
+            c.lengthS = c.endS() - s;
+            c.startS = s;
+        } else {
+            const double end = std::clamp(snap(t, snapOn), c.startS + 0.05, srcEnd);
+            c.lengthS = end - c.startS;
+        }
+        dragPreview_ = c;
+        update();
+        return;
+    }
+    if (!dragStart_) {
+        if (nearBar1(e->position())) {
+            setCursor(Qt::SizeHorCursor);
+            setToolTip(tr("Bar 1 - drag to move the downbeat (the bar lines follow)"));
+        } else if (nearPlayhead(e->position().x()) && e->position().x() >= tl_->leftMargin()) {
+            setCursor(Qt::SizeHorCursor);
+        } else if (e->position().y() < kRulerH) {
+            setCursor(Qt::PointingHandCursor);
+            setToolTip({});
+        } else {
+            const Hit h = hitTest(e->position());
+            if (h.part == Part::LeftEdge || h.part == Part::RightEdge) setCursor(Qt::SizeHorCursor);
+            else if (h.part == Part::Header) setCursor(Qt::OpenHandCursor);
+            else setCursor(Qt::ArrowCursor);
+            setToolTip(h.part == Part::Header ? tr("Drag to move the clip (Alt: no snapping), also to another lane")
+                       : h.part == Part::LeftEdge || h.part == Part::RightEdge ? tr("Drag to trim the clip")
+                                                                                : QString());
+        }
+        return;
+    }
+    const double t = std::max(0.0, tl_->timeForX(e->position().x()));
+    if (!dragging_ && std::abs(tl_->xForTime(t) - tl_->xForTime(*dragStart_)) > 4) dragging_ = true;
+    if (dragging_) {
+        const bool snapOn = !(e->modifiers() & Qt::AltModifier);
+        double a = snap(std::min(*dragStart_, t), snapOn), b = snap(std::max(*dragStart_, t), snapOn);
+        c_->setLoopRange(std::make_pair(a, b));
+    }
+}
+
+void WaveformView::keyPressEvent(QKeyEvent* e) {
+    const std::string sel = c_->selectedClip();
+    if (e->key() == Qt::Key_Escape && c_->loopRange()) {
+        c_->setLoopRange(std::nullopt);
+    } else if (e->key() == Qt::Key_Escape && !sel.empty()) {
+        c_->selectClip({});
+    } else if (e->key() == Qt::Key_S && e->modifiers() == Qt::NoModifier && c_->hasAudio()) {
+        c_->splitClips();
+    } else if ((e->key() == Qt::Key_Delete || e->key() == Qt::Key_Backspace) && !sel.empty()) {
+        c_->deleteClip(sel);
+    } else if (e->key() == Qt::Key_M && e->modifiers() == Qt::NoModifier && !sel.empty()) {
+        for (const AudioClip& c : c_->clips())
+            if (c.id == sel) c_->setClipMuted(sel, !c.muted);
+    } else {
+        QWidget::keyPressEvent(e);
+        return;
+    }
+    e->accept();
+}
+
+void WaveformView::mouseReleaseEvent(QMouseEvent* e) {
+    if (e->button() == Qt::MiddleButton && panning_) {
+        panning_ = false;
+        setCursor(Qt::ArrowCursor);
+        return;
+    }
+    if (e->button() == Qt::LeftButton && bar1Drag_) {
+        const double t = *bar1Drag_, dur = c_->durationS();
+        bar1Drag_.reset();
+        setCursor(Qt::ArrowCursor);
+        if (std::abs(tl_->xForTime(t) - bar1X()) >= 3.0)
+            c_->edit(tr("Move bar 1"), [&](Project& p) { setDownbeat(p, t, dur); });
+        else  // a click on the flag: seek there, as anywhere in the ruler
+            c_->seek(std::clamp(tl_->timeForX(e->position().x()), 0.0, dur));
+        update();
+        return;
+    }
+    if (e->button() == Qt::LeftButton && scrubbing_) {
+        scrubbing_ = false;
+        setCursor(Qt::SizeHorCursor);
+        return;
+    }
+    if (e->button() == Qt::LeftButton && clipDrag_ != ClipDrag::None) {
+        const ClipDrag d = clipDrag_;
+        clipDrag_ = ClipDrag::None;
+        setCursor(Qt::ArrowCursor);
+        if (clipMoved_ && !(dragPreview_ == dragOrigin_)) {
+            if (d == ClipDrag::Move) c_->moveClip(dragOrigin_.id, dragPreview_.startS, dragPreview_.lane);
+            else c_->trimClip(dragOrigin_.id, dragPreview_.startS, dragPreview_.endS());
+        } else if (!clipMoved_) {
+            c_->seek(std::clamp(dragGrabT_, 0.0, c_->durationS()));
+        }
+        update();
+        return;
+    }
+    if (e->button() != Qt::RightButton || !dragStart_) return;
+    suppressMenu_ = dragging_;  // the drag marked a range: no context menu on this release
+    dragStart_.reset();
+    dragging_ = false;
+}
+
+void WaveformView::wheelEvent(QWheelEvent* e) {
+    const double t = tl_->timeForX(e->position().x());
+    const double delta = e->angleDelta().y() != 0 ? e->angleDelta().y() : e->angleDelta().x();
+    if (e->modifiers() & Qt::ControlModifier) {
+        tl_->zoom(std::pow(1.0015, delta), t);
+    } else {
+        tl_->setScroll(tl_->scrollS() - delta / tl_->pixelsPerSecond() * 0.6);
+    }
+    e->accept();
+}
+
+void WaveformView::contextMenuEvent(QContextMenuEvent* e) {
+    if (suppressMenu_ || dragging_) {
+        suppressMenu_ = false;
+        return;
+    }
+    QMenu m(this);
+    const double t = std::max(0.0, tl_->timeForX(e->pos().x()));
+    const Hit h = hitTest(e->pos());
+    if (h.clip) {
+        const AudioClip clip = *h.clip;
+        c_->selectClip(clip.id);
+        m.addSection(c_->clipName(clip));
+        QAction* split = m.addAction(tr("Split at Playhead\tS"), this, [this] { c_->splitClips(); });
+        split->setEnabled(c_->positionS() > clip.startS && c_->positionS() < clip.endS());
+        m.addAction(clip.muted ? tr("Unmute Clip\tM") : tr("Mute Clip\tM"), this,
+                    [this, clip] { c_->setClipMuted(clip.id, !clip.muted); });
+        // Gain: a slider in the menu (applied on release, one undo step), normalise, reset.
+        QMenu* gainMenu = m.addMenu(tr("Clip &Gain"));
+        {
+            auto* w = new QWidget;
+            auto* h = new QHBoxLayout(w);
+            h->setContentsMargins(10, 4, 10, 4);
+            auto* slider = new QSlider(Qt::Horizontal);
+            slider->setRange(-24, 24);
+            slider->setMinimumWidth(160);
+            const int db = static_cast<int>(std::lround(20.0 * std::log10(std::max(1e-4, clip.gain))));
+            slider->setValue(std::clamp(db, -24, 24));
+            auto* label = new QLabel;
+            label->setMinimumWidth(48);
+            auto showDb = [label](int v) { label->setText(QString("%1%2 dB").arg(v > 0 ? "+" : "").arg(v)); };
+            showDb(slider->value());
+            h->addWidget(slider, 1);
+            h->addWidget(label);
+            connect(slider, &QSlider::valueChanged, label, showDb);
+            const std::string id = clip.id;
+            auto apply = [this, slider, id] { c_->setClipGain(id, std::pow(10.0, slider->value() / 20.0)); };
+            connect(slider, &QSlider::sliderReleased, this, apply);
+            connect(slider, &QSlider::actionTriggered, this, [slider, apply](int action) {
+                // Keyboard and page clicks (not dragging) apply at once.
+                if (action != QAbstractSlider::SliderMove) QMetaObject::invokeMethod(slider, apply, Qt::QueuedConnection);
+            });
+            auto* act = new QWidgetAction(gainMenu);
+            act->setDefaultWidget(w);
+            gainMenu->addAction(act);
+        }
+        gainMenu->addAction(tr("&Normalize (Loudest Peak at -1 dB)"), this, [this, clip] { c_->normalizeClip(clip.id); });
+        gainMenu->addAction(tr("&Reset to 0 dB"), this, [this, clip] { c_->setClipGain(clip.id, 1.0); });
+        m.addAction(tr("Delete Clip\tDel"), this, [this, clip] { c_->deleteClip(clip.id); });
+        QAction* an = m.addAction(tr("Re-analyze Clip Range"), this,
+                                  [this, clip] { c_->analyze(std::make_pair(clip.startS, clip.endS())); });
+        an->setEnabled(c_->hasAudio() && !c_->analysisRunning());
+        m.addSeparator();
+    }
+    m.addAction(tr("Play from here"), this, [this, t] {
+        c_->seek(t);
+        c_->play();
+    });
+    m.addAction(tr("Set downbeat (bar 1) here"), this, [this, t] {
+        c_->edit(tr("Set downbeat"), [&](Project& p) { setDownbeat(p, t, c_->durationS()); });
+    });
+    m.addSeparator();
+    QAction* analyze = m.addAction(tr("Re-analyze loop range"), this, [this] { c_->analyze(c_->loopRange()); });
+    analyze->setEnabled(c_->loopRange().has_value() && c_->hasAudio() && !c_->analysisRunning());
+    QAction* cut = m.addAction(tr("Cut Audio in Loop Range"), this, [this] { c_->cutLoopRange(); });
+    cut->setEnabled(c_->loopRange().has_value() && c_->hasAudio());
+    cut->setToolTip(tr("Removes the audio inside the loop range from every lane (leaves silence)"));
+    QAction* clear = m.addAction(tr("Clear loop range"), this, [this] { c_->setLoopRange(std::nullopt); });
+    clear->setEnabled(c_->loopRange().has_value());
+    m.exec(e->globalPos());
+}
+
+}  // namespace fl::ui

@@ -1,0 +1,175 @@
+# Development
+
+## Toolchain
+
+Everything is installed in user space under `.toolchain/`. No administrator rights and
+no Visual Studio are needed.
+
+```bash
+tools/setup_toolchain.sh   # Qt 6.10.2 (mingw_64: qtbase), MinGW 13.1, CMake, Ninja via aqtinstall; ONNX Runtime 1.32.0 (NuGet)
+source tools/env.sh        # PATH + CMAKE_PREFIX_PATH for this shell
+sh tools/fetch_guitar_model.sh  # optional: the Guitar note model (99 MB, uv) into resources/models/
+sh tools/fetch_soundfont.sh     # optional: the sampled guitars (GeneralUser GS, 32 MB, SHA-256 checked) into resources/soundfonts/
+```
+
+Requirements: Git Bash and [uv](https://docs.astral.sh/uv/). `uvx` runs aqtinstall.
+
+Why MinGW and not MSVC: the machine this was set up on has no MSVC Build Tools, and
+installing them needs admin rights. The CMake project is compiler-agnostic. To build
+with MSVC instead, install Qt `win64_msvc2022_64`, open a *Developer Command Prompt* and
+run the same CMake commands. On MSVC, ONNX Runtime links through `onnxruntime.lib`
+automatically.
+
+## Build and test
+
+```bash
+source tools/env.sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+(cd build && ./fl_tests.exe)                 # all tests
+(cd build && ./fl_tests.exe "[pipeline]*")   # filter by name, see --help
+build/FretLogic.exe
+```
+
+CMake options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `FRETLOGIC_BUILD_TESTS` | ON | Build `fl_tests`. |
+| `FRETLOGIC_BUILD_APP` | ON | Build the GUI. With OFF, only the engine, I/O and tests are built. |
+
+The post-build steps copy `onnxruntime.dll`, `models/` and `soundfonts/` next to the executables.
+
+## Tests
+
+`tests/` uses Catch2 v3 (amalgamated, vendored). `tests/main.cpp` creates a
+`QGuiApplication` for the PDF tests.
+
+| File | Covers |
+|---|---|
+| `test_pitch`, `test_instrument`, `test_timing` | Pitch maths, note names, tunings, capo, positions, chord shapes, tempo maps (constant, variable, extrapolation), time signatures. |
+| `test_dsp` | Resampler (length, level, anti-aliasing), peak pyramid against brute force, onset envelope timing, audio file round trip and errors, WSOLA (pitch kept, length scaled, cancel). |
+| `test_synth` | Karplus-Strong tuning within 12 cents on every string and profile, decay and release, tab-to-performance timing, string choking, metronome accents; tone settings (variation 0 is deterministic, tone and dynamics change the sound); reverb (stereo, dry when off, a tail). |
+| `test_guitar_model` | Guitar-model post-processing on synthetic rolls (sub-frame onset, offset peak, a re-pluck cutting a ringing note, an onset below threshold); the note model setting round-trips through the project file; new projects default to the Guitar model (Basic Pitch when the file is missing); a missing model is a clear error. `[guitar-model]` (skipped without the model file): plucked notes are found across the 10 s segment joins. |
+| `test_live` | Live transcription: the windows computed while recording give the same Basic Pitch activations as the offline analysis (48 kHz input resampled in pieces); a played note shows within half a second; old notes are frozen in a long take. |
+| `test_round4` | Legato score (energy jump, source decay, semitones, the decay floor); confidence lowered for notes the repetitions of their bar lack; tuning and capo detection (standard for an open-position piece, a lowered tuning for a low D). |
+| `test_dynamics` | Played dynamics: notes rendered loud, medium and soft get velocities in that order with a clear spread, including a soft inner voice under a loud bass. |
+| `test_transport` | Mixing, mute and solo, gain, end of track, seek clamping, loop wrap and stop. |
+| `test_basic_pitch` | Model load, frame timing, silence, single plucked notes (pitch and onset within 35 ms), cancel, clean-up of re-onsets and overtones. |
+| `test_tempo` | Click tracks at 72–140 BPM (tempo and beat phase), eighth-note subdivisions, tempo from onsets, beat fitting and bar-1 anchoring. |
+| `test_fingering` | Correct pitches, first-position scale, compact high melody, near-position preset, chord shapes, locked notes, infeasibility, alternatives, capo ranking. |
+| `test_quantize` | Grid snapping, quantisation with measured times kept, single-note trimming and de-duplication, re-quantisation, note values, measures, rests and beaming. |
+| `test_editing` | Every edit operation, chord string conflicts, capo and tuning changes keeping pitch, tempo and grid changes, paste, undo and redo semantics and limit. |
+| `test_project_file` | Lossless JSON round trip; external audio with non-ASCII paths, including moving the project folder; embedded audio; damaged, foreign, incomplete, newer-version and inconsistent files; atomic overwrite; autosave and recovery. |
+| `test_export` | MIDI structure (chunks, tracks, PPQ, channels per string); PDF pagination and bar ranges. |
+| `test_round1` | Energy continuity (legato vs re-pluck) and contour glides on synthetic signals; techniques (set, toggle, direction, playback of bend/let ring); confidence filter; chord snapping; beat subdivision/thinning; constant vs variable tempo and ÷2/×2; project-file round trip of the new fields; benchmark parsing and scoring; page layout positions/hits/painting. `[benchmark]`: the full analysis on `benchmark/army_dreamers` must reach note F1 ≥ 0.84, string/fret ≥ 0.93 and detect 3/4 at ~66 BPM with bar 1 on the first note (skipped without the media). |
+| `test_detection` | Meter (waltz pulse → 3/4 at half tempo, 4/4 with a pickup, no decision without an accent pattern, applied by `applyAnalysis` and kept by "follow the performance"); clean-up rules (strong re-plucks kept, weak onset-less notes dropped but legato take-overs kept, overtones do not swallow re-plucks); rolled chords vs fast runs; fast melodic steps and legato notes kept off their source's grid position. |
+| `test_rubato` | Free timing: the note-driven pulse tracker follows a ritardando and holds a fermata without losing the tempo after it; bar lines stay on the bass after an extra (held) pulse; slow rolled chords share one position while a fast p-i-m-a pattern stays in sequence; written rhythm in a reference is loaded and scored. `[benchmark]`: `benchmark/loneliness` must reach note F1 ≥ 0.80, string/fret ≥ 0.93, rhythm ≥ 0.72, 4/4 with bar 1 on the first chord. `[benchmark]` held-out songs: Fireflies, Sadness and Sorrow, 21 Guns and The Odyssey must keep their note F1 and string/fret (skipped without the media). Hidden `[guitar-model][benchmark]` (about 5 minutes, run with `fl_tests "[guitar-model]"`): the guitar model must keep its scores on all six songs. |
+| `test_round5` | Chord fallback (an unplayable chord drops its least confident note, which is hidden at a 0.2 filter; playable chords never drop notes); hidden notes do not move visible ones; playability (same string, too many fingers, stretch, fast jump, legato onto another string); the tuning and capo suggestion (capo 3); notes from repeated bars (a note one of four repetitions lacks is suggested only when the audio has it). |
+| `test_sound` | The SoundFont reader on a generated one-sample bank (presets, zones, loop, envelope); the sampled guitar plays in tune, loops past the sample end with the zone's decay, releases, and follows detune; a missing preset gives no voice (the app falls back to the synth); GeneralUser GS guitars are in tune (skipped without the file); humanize: strum order and spread, alternating down and up strokes, pinches stay together, fixed string detune with fret stretch; the attack pitch glide settles.; every voice in the catalogue plays the reference phrase within 1 dB of the others (K-weighted loudness). |
+| `test_clips` | Audio clips: the implicit whole-recording clip; split, cut a range, trim inside the source, move across lanes, delete (stays deleted), mute and gain; a take as a layer (new lane) or over lane 0 (overwrite), and a take that began before 0 s; the mix (layers add, resampled takes, muted clips, cut ranges silent with fades, stereo); takes and clips round-trip through the project file. |
+| `test_round6` | Analysis by synthesis: the semitone spectrogram puts a tone in its semitone; on a phrase rendered with the synth, the fit keeps the played notes (relative gain about 1), gives a false note and the octave overtone of a played note nothing, and wants a missing candidate note; combined confidence rises with model evidence and repetition support and leaves unmeasured notes alone; model evidence is read from the activations at the note. |
+| `test_round7` | A pull-off with no new attack whose source the note model ended 0.2 s early is found by the loose handover (and not without it); a plucked note while its neighbour rings is not legato; clip gain up to +24 dB and reset; piano-roll editing: a note added by pitch gets a valid, unlocked position (a chord uses three strings, an unplayable pitch is refused), moving by pitch transposes, re-fingers and unlocks (an out-of-range move changes nothing), resizing sets start and length. |
+| `test_midi_import` | SMF parsing (format 0/1, PPQ scaling, running status, note-on velocity 0, tempo changes, time signature, track names, programs, drums, truncated files); import: replace with the file's tempo, add at a tick keeping the project tempo, octave folding or leaving out, chord thinning to six strings, merged doubles, and a round trip through FretLogic's MIDI export keeping strings and frets. |
+| `test_round8` | Duplicating notes (same pitch keeps string/fret and is sorted; a copy at a new pitch is unlocked and fingered; out of range is refused); the Duplicate offset (whole beats, whole bars for a bar or more, measured from the first note's beat, in 3/4); tap tempo from the median interval (one late tap does not pull it). |
+| `test_pipeline` | End to end. A two-bar phrase repeated twice is rendered with the KS voice at 100 BPM, then transcribed, quantised and fingered. The test requires at least 90 % recall and 85 % precision, onset error under 25 ms, BPM within 3 %, at least 85 % correct rhythm and string/fret, plus section re-analysis. Current result: 24/24, 24/24, 24/24, 99.8 BPM, about 6 ms. |
+
+GUI smoke test (developer options, hidden from `--help`). It imports, analyses, saves,
+exports a PDF, plays 1.5 s, takes screenshots of the window (`out.png`, and the Page view on
+white paper as `out_page.png`) and quits:
+
+```bash
+build/FretLogic.exe --smoke-import some.wav --smoke-analyze \
+    --smoke-save out.fretlogic --smoke-pdf out.pdf --smoke-screenshot out.png --smoke-log out.txt
+```
+
+`--smoke-layer take.wav` (with `--smoke-import`) also puts the WAV on a new lane from 2 s,
+trims it to 6 s and splits the recording at 6 s before the screenshot: a check of the
+clip lanes. `--smoke-sound-dialog out.png` screenshots the Sound window. `--smoke-view piano --smoke-screenshot out.png project.fretlogic` opens a project in one editor view (`timeline`, `page` or `piano`), screenshots it and quits. With `--smoke-log log.txt` and the piano view it first sends real mouse events: a Ctrl+drag rectangle (screenshot `out_drag.png` mid-drag), a second Ctrl+drag replacing the selection, Ctrl+Shift+drag adding, Ctrl+D and undo, a Shift+drag copy of a note, and a drag of the bar-1 tag in the waveform ruler; the log lists what happened. `--smoke-midi song.mid --smoke-screenshot out.png [project.fretlogic]` screenshots the import dialog (`out_dialog.png`), imports with its default choices and screenshots the piano roll; `--smoke-log` gets the status message and the tab's notes, tempo and meter.
+
+## Benchmark
+
+```bash
+sh benchmark/fetch_media.sh                       # once (uv required)
+sh tools/bench.sh                                 # build fl_bench, analyse, score (army_dreamers)
+sh tools/bench.sh loneliness                      # another song: a folder in benchmark/
+sh tools/bench.sh --stats --out benchmark/out     # statistics, project, tab/compare WAVs
+sh tools/bench.sh --sweep                         # decoding thresholds (model runs once)
+FL_BENCH_VERBOSE=1 sh tools/bench.sh --diag       # where every missed / extra note comes from
+sh tools/bench.sh fireflies --notes notes.csv --notes-level quant   # score another model's notes
+sh tools/bench.sh fireflies --note-model guitar                      # the app's Guitar note model
+sh tools/bench.sh --legato-csv l.csv           # every legato candidate with its cues + reference label
+sh tools/bench.sh --fingering-sweep            # re-finger the notes with a grid of fingering weights
+sh tools/bench.sh --guess-instrument g.csv     # rank tunings/capos for the transcribed notes
+sh tools/bench.sh --confidence-csv c.csv       # per note: confidence, repetition support, positions
+sh tools/bench.sh --fingering-diag --min-confidence 0.4   # hard/impossible spots in the fingered tab
+sh tools/bench.sh --fingering-sweep2           # height x climb x open-in-melody x melody-string weights
+sh tools/bench.sh --pattern-csv p.csv          # notes from repeated bars: every candidate with its audio cues
+sh tools/bench.sh fireflies --pattern-fill     # apply them and score (--pf-rise, --pf-drop, --pf-support, --pf-frame)
+sh tools/bench.sh --no-guitar-salience         # guitar model without measured onset strength and amplitude
+sh tools/bench.sh --out o --no-samples         # write the tab WAVs with the built-in synth instead of the samples
+sh tools/bench.sh --resynth-csv r.csv         # analysis by synthesis: per tab note and candidate, fitted gain, explained share, onset rise, model evidence
+sh tools/bench.sh --resynth --rs-remove 0.1,0.05   # apply it: remove tab notes below relative gain,explained (--rs-add, --rs-onset, --rs-frame)
+sh tools/bench.sh --tta-csv t.csv              # test-time augmentation: votes of the ±1 semitone and half-frame variants per tab note (--tta prints a summary)
+sh tools/bench.sh --stretch 0.75                # time-stretch the recording (WSOLA) before the model, times scaled back (worse: ideas/runde7-resultat.md)
+sh tools/bench.sh --legato-miss                 # every reference hammer-on/pull-off the tab misses, and why
+sh tools/bench.sh --loose-handover 0 --loose-score 0.8   # the loose handover for legato without an attack (0 = off; default 0.25 s, score 0.8)
+sh tools/bench.sh --loose-sweep                 # legato precision/recall over loose-handover window and score
+```
+
+See [benchmark/README.md](benchmark/README.md) for the reference format and scoring.
+
+## Packaging
+
+```bash
+tools/package.sh
+```
+
+The script builds a Release in `build-release/` and runs the tests. It then assembles
+`dist/FretLogic/` (the exe, Qt DLLs and plugins through `windeployqt`, the MinGW runtime,
+ONNX Runtime, both note models, the GeneralUser GS SoundFont, notices and licence texts) and writes
+`dist/FretLogic-<version>-win64.zip`. The folder runs on a clean Windows 10/11 x64
+machine without any installs. Qt stays dynamically linked, as the LGPL requires. Run
+`tools/fetch_guitar_model.sh` and `tools/fetch_soundfont.sh` first; the script warns when
+either big file is missing.
+
+With Inno Setup 6.7+ installed (`tools/setup_toolchain.sh` puts a per-user copy in
+`.toolchain/InnoSetup/`, or `build.cmd package` does it on first use) the script also
+compiles `installer/FretLogic.iss` into `dist/FretLogic-Setup-<version>.exe`: one file to share.
+It installs per user without admin rights (or for all users, chosen in its first dialog), in a
+dark wizard matching the app, in English or Norwegian, with a Start-menu entry, an optional desktop
+icon, the `.fretlogic` file type, "Open with" for WAV/FLAC/MP3 and an uninstaller. The wizard
+images in `resources/installer/` are drawn from the logo code: regenerate them with
+`cmake --build build --target installer_art`.
+
+## Icon
+
+The logo is vector code in `src/gui/icons.cpp` (`appIconImage`). To regenerate
+`resources/fretlogic.ico` and the PNG after changing it, run
+`cmake --build build --target icon`.
+
+## Research workspace
+
+`research/` holds the earlier Python implementation, used as a reference and evaluation
+bench. It contains the listening-test spike (Karplus-Strong vs. FluidSynth with a GM
+SoundFont, written to `research/spikes/out/`) and the Basic Pitch ONNX spike. Nothing in
+it is shipped.
+
+`research/model_eval/` measures pretrained guitar models against the app's chain with
+`fl_bench --notes` (see its README and [ideas/takmaling-resultat.md](ideas/takmaling-resultat.md)).
+Weights, datasets and outputs stay in its gitignored `_weights/`, `_data/`, `_ext/` and `_out/`.
+
+```bash
+cd research && uv run pytest
+```
+
+## Conventions
+
+- C++20. Names are `snake_case` files, `PascalCase` types and `camelCase` functions. The
+  namespace is `fl` and the GUI uses `fl::ui`.
+- The engine never includes Qt. Paths in the model are UTF-8 strings; use `core/paths.h`
+  to convert between them and `std::filesystem::path`.
+- Every change to a `Project` is a function in `app/editing` and is routed through
+  `Controller::edit` so that it can be undone.
+- Third-party code must be MIT, BSD, Apache, zlib, BSL or public domain. LGPL is allowed
+  only when dynamically linked. No GPL, no non-commercial licences.

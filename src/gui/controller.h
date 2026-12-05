@@ -1,0 +1,342 @@
+#pragma once
+// Application controller: owns the session (project, undo history, audio,
+// playback, background jobs) and exposes it to the widgets via signals.
+// Widgets never mutate the Project directly; every change goes through edit().
+
+#include <QObject>
+#include <QStringList>
+#include <QTimer>
+#include <atomic>
+#include <filesystem>
+#include <functional>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <thread>
+
+#include "app/edit_history.h"
+#include "app/clips.h"
+#include "app/editing.h"
+#include "audio/audio_file.h"
+#include "audio_io/audio_output.h"
+#include "core/project.h"
+#include "dsp/peaks.h"
+#include "guitar/fingering.h"
+#include "guitar/playability.h"
+#include "export/pdf_export.h"
+#include "playback/sound.h"
+#include "playback/transport.h"
+#include "playback/voices.h"
+#include "project/autosave.h"
+
+namespace fl {
+class BasicPitchModel;
+class GuitarModel;
+}
+
+namespace fl::ui {
+
+enum class PlaybackMode { Original, Tab, Both, AB };
+
+// Small pool of joinable background threads (joined on destruction).
+class Workers {
+public:
+    ~Workers();
+    void run(std::function<void()> fn);
+
+private:
+    struct Job {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::mutex mutex_;
+    std::list<Job> jobs_;
+};
+
+class Controller : public QObject {
+    Q_OBJECT
+public:
+    explicit Controller(QObject* parent = nullptr);
+    ~Controller() override;
+
+    // ---- session
+    const Project& project() const { return project_; }
+    // The mix of all audio clips (the main recording until clips are edited).
+    bool hasAudio() const { return peaks().sampleRate() > 0; }
+    const WaveformPeaks& peaks() const;
+    double audioDurationS() const { return peaks().durationS(); }
+    double durationS() const;  // timeline length: audio or the tab, whichever is longer
+    const std::optional<std::filesystem::path>& filePath() const { return filePath_; }
+    bool isDirty() const { return !history_.isClean(); }
+    QString displayName() const;
+    bool audioMissing() const { return audioMissing_; }
+
+    void newProject();
+    bool openProject(const QString& path, QString* error);
+    bool saveProject(const QString& path, QString* error);
+    // Asynchronous; analyzeWhenLoaded = start the analysis once the audio is in (a new take).
+    void importAudio(const QString& path, bool analyzeWhenLoaded = false);
+    bool relinkAudio(const QString& path, QString* error);
+    void setEmbedAudio(bool embed);
+    void setTitle(const QString& title);
+
+    // ---- analysis
+    bool analysisRunning() const { return analysisRunning_; }
+    void analyze(std::optional<std::pair<double, double>> range = std::nullopt);
+    void cancelAnalysis();
+    static QString modelPath();
+    static QString guitarModelPath();  // optional; see tools/fetch_guitar_model.sh
+    static bool guitarModelAvailable();
+
+    // ---- editing
+    // mergeKey: edits with the same key in a row are one undo step (see EditHistory::record).
+    bool edit(const QString& label, const std::function<void(Project&)>& fn, const std::string& mergeKey = {});
+    // Alt+wheel over a note (FL Studio): changes the velocity of the hovered note, or of the
+    // whole selection when the note is part of it, by delta (0..1 scale). Notches on the same
+    // notes less than 1.5 s apart are one undo step. Returns the hovered note's new velocity,
+    // or -1 when there is no such note.
+    double nudgeVelocity(const std::string& hoveredId, double delta);
+    void undo();
+    void redo();
+    bool canUndo() const { return history_.canUndo(); }
+    bool canRedo() const { return history_.canRedo(); }
+    QString undoText() const;
+    QString redoText() const;
+
+    // Adds notes that the repetitions of a bar have and this bar lacks, when the audio
+    // supports them (tab/pattern_fill.h), as doubtful notes, and selects them for review.
+    void suggestNotesFromRepeats();
+
+    // ---- audio clips and lanes (app/clips.h); every change can be undone
+    std::vector<AudioClip> clips() const;
+    int laneCount() const;
+    const WaveformPeaks* sourcePeaks(const std::string& take) const;  // null while loading
+    QString clipName(const AudioClip& c) const;  // "Recording", "Take 2", ...
+    const std::string& selectedClip() const { return selectedClip_; }
+    void selectClip(const std::string& id);
+    void splitClips();  // at the playhead: the selected clip, or every clip there
+    void deleteClip(const std::string& id);
+    void setClipMuted(const std::string& id, bool muted);
+    void setClipGain(const std::string& id, double gain);  // linear, 0 ... 16 (+24 dB)
+    // Gain that brings the clip's loudest sample to -1 dBFS (a quiet take made usable).
+    void normalizeClip(const std::string& id);
+    void moveClip(const std::string& id, double startS, int lane);
+    void trimClip(const std::string& id, double startS, double endS);
+    void cutLoopRange();  // removes the audio in the loop range from every lane
+    // A recorded take at startS (Layer: a new lane; Overwrite: replaces lane 0 there).
+    // analyze = re-analyse the take's range once it is mixed in.
+    void addRecordedTake(const QString& path, double startS, TakeMode mode, bool analyze);
+
+    // ---- tuning & capo suggestion (computed in the background after an analysis)
+    const std::optional<InstrumentGuess>& instrumentSuggestion() const { return suggestion_; }
+    void applyInstrumentSuggestion();  // sets tuning + capo; re-analyses if the range got lower
+    void dismissInstrumentSuggestion();
+
+    // ---- playability (hard-to-play notes, judged on the visible tab as written)
+    const NoteDifficulty* difficulty(const std::string& noteId) const;  // null when easy
+    bool isHard(const std::string& noteId) const;
+    bool highlightHard() const { return highlightHard_; }
+    void setHighlightHard(bool on);
+    std::vector<std::string> hardNotes() const;  // ids of the hard notes
+    // ---- review: step through the notes worth a second look (doubtful or hard to play)
+    static constexpr double kDoubtful = 0.7;  // combined confidence below this = doubtful
+    std::vector<std::string> reviewNotes() const;  // visible, in time order
+    // Selects the next (dir > 0) or previous note to review after the selected note (or
+    // the playhead) and auditions it. False when there is none.
+    bool reviewStep(int dir);
+    // Plays the recording around the note, then the tab over the same stretch.
+    void auditionNote(const std::string& noteId);
+    void cancelAudition();
+    // "\nHard to play: <reason>" for tooltips; empty for easy notes.
+    QString difficultyText(const std::string& noteId) const;
+
+    // ---- selection & clipboard
+    const IdSet& selection() const { return selection_; }
+    const std::string& primaryNote() const { return primary_; }
+    const TabNote* primaryTabNote() const;
+    void select(IdSet ids, std::string primary);
+    void clearSelection();
+    void copySelection();
+    bool canPaste() const { return !clipboard_.empty(); }
+    void paste(Tick at);
+
+    // ---- playback
+    void togglePlay();
+    void play();
+    void pause();
+    void stop();
+    void seek(double songS);
+    double positionS() const { return positionS_; }
+    bool isPlaying() const;
+    void setMode(PlaybackMode m);
+    PlaybackMode mode() const { return mode_; }
+    bool abHearingTab() const { return abTab_; }
+    void setLoopRange(std::optional<std::pair<double, double>> r);
+    const std::optional<std::pair<double, double>>& loopRange() const { return loop_; }
+    void setLoopEnabled(bool on);
+    bool loopEnabled() const { return loopEnabled_; }
+    void setMetronome(bool on);
+    bool metronome() const { return metronome_; }
+    void setTrackGain(const std::string& track, float gain);
+    float trackGain(const std::string& track) const;
+    void setTrackMuted(const std::string& track, bool muted);
+    bool trackMuted(const std::string& track) const;
+    void setTrackSoloed(const std::string& track, bool soloed);
+    bool trackSoloed(const std::string& track) const;
+    void setSpeed(double speed);
+    double speed() const { return speed_; }
+    void setVoice(int voiceIndex);
+    int voice() const { return sound_.profile; }
+    // The guitars for SoundSettings::profile: sampled ones first when the SoundFont is
+    // installed (tools/fetch_soundfont.sh), then the built-in synth.
+    QStringList voiceNames() const;
+    static QString soundFontPath();
+    // Guitar, tone and reverb for tab playback (saved as an application preference).
+    // Re-renders the tab track shortly after the last change.
+    void setSound(const SoundSettings& s);
+    // Plays one note at once with the tab's guitar (the piano roll while drawing).
+    void previewNote(int pitch, FretPosition position);
+    const SoundSettings& sound() const { return sound_; }
+    QString audioDeviceDescription() const;
+    bool audioOutputOk() const { return output_.isOpen(); }
+    double outputLatencyS() const { return output_.isOpen() ? output_.info().latencyS : 0.0; }
+
+    // ---- export
+    bool exportPdf(const QString& path, const PdfOptions& options, QString* error);
+    bool exportMidi(const QString& path, QString* error);
+
+    // ---- autosave / recovery / recent files
+    std::vector<RecoveryEntry> pendingRecoveries() const { return autosave_.pendingRecoveries(); }
+    bool recover(const RecoveryEntry& entry, QString* error);
+    void discardRecovery(const RecoveryEntry& entry) { AutosaveStore::remove(entry); }
+    QStringList recentFiles() const;
+    void markShutdownClean();  // removes this session's autosave
+
+signals:
+    void projectChanged();
+    void selectionChanged();
+    void audioChanged();
+    void positionChanged(double songS);
+    void playStateChanged(bool playing);
+    void analysisStarted();
+    void analysisProgress(double fraction);
+    void analysisFinished(bool ok, const QString& message);
+    void busyChanged(const QString& what);  // empty = idle
+    void status(const QString& message, int timeoutMs = 4000);
+    void errorOccurred(const QString& title, const QString& message);
+    void dirtyChanged(bool dirty);
+    void fileChanged();
+    void playbackSettingsChanged();
+    void recentFilesChanged();
+    void highlightChanged();
+    void instrumentSuggestionChanged();
+    void clipSelectionChanged();
+
+private:
+    void resetSession(Project p, std::optional<std::filesystem::path> file);
+    void afterChange(bool tabAudioChanged = true);
+    void setAudioBuffers(std::shared_ptr<const WaveformPeaks> peaks, std::shared_ptr<const TrackBuffer> out);
+    std::string audioKey() const;   // identifies the project's audio source
+    void syncAudioWithProject();    // after undo/redo: load or drop audio to match the project
+    void loadAudioAsync(const std::filesystem::path& path, std::vector<uint8_t> bytes, bool newImport, QString label);
+    void scheduleTabRender();
+    void startTabRender();
+    void startStretch();
+    void applyTrackStates();
+    void pollPosition();
+    void autosaveNow();
+    void addRecentFile(const QString& path);
+    void setBusy(const QString& key, bool on, const QString& text = {});
+    double transportToSong(size_t frames) const;
+    size_t songToTransport(double s) const;
+    TempoMap playbackTempo() const;
+
+    Project project_;
+    EditHistory history_;
+    IdSet velocityIds_;           // the notes of the current velocity-wheel gesture
+    qint64 velocityLastMs_ = 0;
+    int velocityGesture_ = 0;
+    std::optional<std::filesystem::path> filePath_;
+    bool audioMissing_ = false;
+    std::vector<uint8_t> embeddedAudio_;  // bytes of the audio file when embedded
+
+    std::shared_ptr<const WaveformPeaks> peaks_;        // the mix, mono at the file's rate (also used for analysis)
+    // Clip sources ("" = main recording, else take id), decoded at their own rate.
+    std::map<std::string, std::shared_ptr<const AudioData>> sources_;
+    std::map<std::string, std::shared_ptr<const WaveformPeaks>> sourcePeaks_;
+    std::set<std::string> loadingTakes_;
+    std::string mixedSignature_;  // clips + loaded sources of the current mix
+    uint64_t mixGeneration_ = 0;
+    std::optional<std::pair<double, double>> analyzeAfterMix_;
+    std::string selectedClip_;
+    std::string mixSignature() const;
+    void ensureTakeSources();
+    void scheduleMix();
+    std::shared_ptr<const TrackBuffer> originalOut_;    // stereo at the output rate, speed 1
+    std::string loadedAudioKey_;                        // audioKey() of the loaded buffers
+
+    void startInstrumentSuggestion();
+    std::optional<InstrumentGuess> suggestion_;
+    uint64_t suggestionGeneration_ = 0;
+    std::map<std::string, NoteDifficulty> difficulty_;  // notes with any difficulty > 0
+    bool highlightHard_ = true;
+
+    IdSet selection_;
+    std::string primary_;
+    std::vector<TabNote> clipboard_;
+
+    AudioOutput output_;
+    std::unique_ptr<Transport> transport_;
+    int outRate_ = 48000;
+    PlaybackMode mode_ = PlaybackMode::Both;
+    bool abTab_ = false;
+    std::optional<std::pair<double, double>> loop_;
+    bool loopEnabled_ = false;
+    bool metronome_ = false;
+    double speed_ = 1.0;
+    SoundSettings sound_;
+    QTimer soundDebounce_;
+    std::vector<VoiceEntry> voices_;
+    std::shared_ptr<const SoundFont> soundFont_;  // loaded on the first sampled render
+    std::mutex soundFontMutex_;
+    bool soundFontFailed_ = false;
+    struct TrackPrefs {
+        float gain = 1.f;
+        bool muted = false;
+        bool soloed = false;
+    };
+    std::map<std::string, TrackPrefs> prefs_;
+    double positionS_ = 0.0;
+    size_t lastFrame_ = 0;
+    bool wasPlaying_ = false;
+    QTimer positionTimer_;
+
+    QTimer renderDebounce_;
+    uint64_t tabGeneration_ = 0;
+    std::shared_ptr<std::atomic<bool>> stretchCancel_;
+    uint64_t stretchGeneration_ = 0;
+    uint64_t audioGeneration_ = 0;
+    uint64_t sessionGeneration_ = 0;  // bumped by resetSession (drops stale take loads)
+    uint64_t analyzeAfterLoad_ = 0;  // audio generation to analyse when loaded (0 = none)
+
+    std::unique_ptr<BasicPitchModel> model_;
+    std::unique_ptr<GuitarModel> guitarModel_;
+    std::atomic<bool> analysisCancel_{false};
+    bool analysisRunning_ = false;
+
+    AutosaveStore autosave_;
+    QTimer autosaveTimer_;
+    QTimer auditionTimer_;
+    int auditionStage_ = 0;
+    double auditionFromS_ = 0.0, auditionLenS_ = 0.0, auditionNoteS_ = 0.0;
+    PlaybackMode auditionMode_ = PlaybackMode::Original;
+    bool auditionLoop_ = false;
+    bool autosaveDirty_ = false;
+    std::map<QString, QString> busy_;
+
+    Workers workers_;  // last member: joined first on destruction
+};
+
+}  // namespace fl::ui

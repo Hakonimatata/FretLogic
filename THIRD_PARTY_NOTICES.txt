@@ -1,0 +1,53 @@
+FretLogic — third-party software notices
+=========================================
+
+FretLogic includes or dynamically links the following third-party components.
+Full licence texts are in the "licenses" folder of the distribution.
+
+Qt 6 (Core, Gui, Widgets and platform/style/image-format plugins)
+  Copyright (C) The Qt Company Ltd. and other contributors.
+  Licence: GNU Lesser General Public License v3 (licenses/LGPL-3.0.txt, licenses/GPL-3.0.txt).
+  Qt is linked dynamically. Its DLLs are shipped unmodified next to FretLogic.exe
+  and may be replaced by the user with compatible builds. The Qt source code is available
+  from https://download.qt.io/official_releases/qt/ (version 6.10.2) or on request.
+
+ONNX Runtime 1.32.0
+  Copyright (c) Microsoft Corporation.
+  Licence: MIT (licenses/LICENSE-onnxruntime.txt, licenses/ThirdPartyNotices-onnxruntime.txt).
+
+Basic Pitch model (icassp_2022, ONNX)
+  Copyright 2022 Spotify AB.
+  Licence: Apache License 2.0 (licenses/LICENSE-basic-pitch.txt).
+  The model file is distributed unmodified in models/basic_pitch.onnx. FretLogic's
+  decoding code is an independent C++ implementation of the published post-processing.
+
+Guitar transcription model (guitar-gaps, ONNX; "Note model > Guitar (accurate)")
+  Copyright Xavier Riley; architecture and post-processing from piano_transcription_inference,
+  Copyright Qiuqiang Kong.
+  Licence: MIT (licenses/LICENSE-guitar-model.txt). Distributed in models/guitar_gaps.onnx,
+  exported unmodified to ONNX from https://huggingface.co/xavriley/midi-transcription-models.
+
+miniaudio 0.11.26
+  Copyright David Reid.
+  Licence: public domain (Unlicense) or MIT No Attribution (licenses/LICENSE-miniaudio.txt).
+
+GeneralUser GS v2.0.3 SoundFont (optional download, see resources/soundfonts/README.md)
+  Copyright S. Christian Collins.
+  Licence: free to use for music creation and in software projects, private or commercial
+  (soundfonts/LICENSE-GeneralUser-GS.txt). Installed by tools/fetch_soundfont.sh; the sampled
+  guitars in Sound > Instrument play its General MIDI guitar presets.
+
+miniz 3.0.2
+  Copyright 2013-2014 RAD Game Tools and Valve Software; Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC.
+  Licence: MIT (licenses/LICENSE-miniz.txt).
+
+pocketfft (C++ header-only version)
+  Copyright (C) 2010-2018 Max-Planck-Society.
+  Licence: BSD 3-Clause (licenses/LICENSE-pocketfft.txt).
+
+MinGW-w64 / GCC runtime (libgcc_s_seh-1.dll, libstdc++-6.dll, libwinpthread-1.dll)
+  Licence: GCC Runtime Library Exception (libgcc, libstdc++) and MIT/BSD-style
+  (winpthreads). These permit distribution with proprietary applications.
+
+Used only for development and testing (not distributed):
+  Catch2 v3 (Boost Software License 1.0), aqtinstall (MIT), PyMuPDF (AGPL, local PDF preview only).

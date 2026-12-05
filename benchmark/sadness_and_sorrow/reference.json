@@ -1,0 +1,33 @@
+{
+  "title": "Sadness and Sorrow (Naruto OST), fingerstyle arrangement - excerpt bars 1-18",
+  "source": "https://www.youtube.com/watch?v=1e6F_Ud_q4E",
+  "notes": "Reference tab transcribed by hand from the tab strip shown in the video, bars 1-18 only; the benchmark analyses just that excerpt of the recording (clip_s). Each event is a set of simultaneous notes 'string:fret' (string 1 = high E, no capo). Suffix 'h' = hammer-on into the note, 'p' = pull-off into the note, 's' = slide into the note. Grace notes (small digits) are their own event. Natural harmonics at the 12th fret (<12>) are written as fret 12 (same pitch). Strums and rolled chords are one event. The video shows no rhythm notation, so there is no 'rhythm'. Not used to tune any analysis rule (held-out song).",
+  "tuning": ["E2", "A2", "D3", "G3", "B3", "E4"],
+  "tuning_order": "low to high (string 6 first)",
+  "capo": 0,
+  "time_signature": [4, 4],
+  "tempo_bpm": 67,
+  "media": "../media/sadness_and_sorrow.wav",
+  "clip_s": [0.0, 64.45],
+  "duration_s": 64.45,
+  "bars": {
+    "2":  ["6:0", "4:2", "4:4s", "2:3", "3:0", "1:0", "4:4", "6:0"],
+    "3":  ["6:0", "4:2", "4:4s", "2:3", "3:0", "1:0", "4:4"],
+    "4":  ["1:2 6:0", "1:0p", "2:0", "4:2", "4:4s", "2:3", "3:0", "1:0", "6:0", "1:0", "1:3"],
+    "5":  ["1:5s 5:3", "3:0", "1:0 2:0 3:0", "5:3", "2:0 3:0", "5:0"],
+    "6":  ["1:3 2:3 3:2 4:0", "4:0", "3:2", "2:3", "1:2 2:3 3:2 4:0", "1:3", "1:3 2:3", "1:5s 2:5s", "2:3"],
+    "7":  ["1:7 2:0 3:0 4:0", "3:0", "2:12 3:12 4:12", "4:0", "1:5 2:3 3:0 4:0", "4:0", "1:5 3:0", "1:3p", "2:3", "3:0"],
+    "8":  ["1:2 6:0", "1:0p", "2:0", "4:2", "4:4s", "2:3", "3:0", "1:0", "1:0 6:0", "1:3"],
+    "9":  ["1:5s 5:3", "3:0", "1:0 2:0 3:0", "5:3", "2:0 3:0", "5:3", "3:0"],
+    "10": ["1:3 2:3 3:2 4:0", "4:0", "3:2", "2:3", "1:2 2:3 3:2 4:0", "1:3", "1:3 2:3", "1:5s 2:5s", "2:3"],
+    "11": ["2:3 6:0", "2:5s", "4:0", "1:3 2:0 3:0", "1:2", "2:3", "3:0", "4:0"],
+    "12": ["6:0", "4:2", "1:3 2:0 3:0", "1:2", "1:0 3:0", "1:2 3:2", "1:3"],
+    "13": ["1:5 2:0 3:0 4:0 5:3", "1:5", "1:7s", "2:5", "2:5", "2:8s", "4:0", "1:2 2:3 3:2 4:0", "4:0", "1:0 2:0 3:0"],
+    "14": ["6:0", "4:2", "4:4s", "2:3", "3:0", "1:0", "1:12 2:12 3:12", "6:0", "4:0"],
+    "15": ["3:0 5:3", "3:2", "3:0", "3:2h", "3:0p", "4:2", "4:4s", "5:5", "4:4", "3:0", "2:0", "4:0"],
+    "16": ["2:0 3:0 4:0 5:2 6:3", "4:0", "2:0 3:0", "4:0", "1:5 2:3 3:0 4:0", "4:0", "1:5 3:0", "1:3p", "2:3", "3:0"],
+    "17": ["1:5 5:3", "1:5", "1:7s", "2:5", "2:5", "2:8s", "4:0", "1:2 2:3 3:2 4:0", "4:0", "1:0 2:0 3:0"],
+    "18": ["6:0", "4:2", "4:4s", "2:3", "3:0", "1:0", "1:12 2:12 3:12", "6:0"]
+  },
+  "play_order": [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+}

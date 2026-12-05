@@ -1,0 +1,76 @@
+#pragma once
+// The tab editor area: an editing toolbar above three interchangeable views of the
+// same tab - "Timeline" (time-proportional, lines up with the waveform), "Page" (A4
+// sheets exactly as printed) and "Piano Roll" (notes by pitch on the waveform's time
+// axis; the tab fingers them). Timeline and Page share one TabEditor (caret,
+// selection, keyboard commands).
+
+#include <QWidget>
+
+class QAction;
+class QComboBox;
+class QScrollArea;
+class QStackedWidget;
+class QToolBar;
+class QLabel;
+
+namespace fl::ui {
+
+class Controller;
+class PageView;
+class PianoRollView;
+class TabEditor;
+class TabView;
+class TimelineModel;
+
+class TabPane : public QWidget {
+    Q_OBJECT
+public:
+    TabPane(Controller* c, TimelineModel* timeline, QWidget* parent = nullptr);
+    TabEditor* editor() const { return editor_; }
+    TabView* timelineView() const { return tab_; }
+    PageView* pageView() const { return page_; }
+    PianoRollView* pianoRoll() const { return roll_; }
+    bool pageMode() const;
+    void setPageMode(bool page);
+    enum View { TimelineView = 0, PageMode = 1, PianoRoll = 2 };
+    View view() const;
+    void setView(View v);
+    void setFollowPlayhead(bool on);
+    void focusEditor();
+    // Edit > Paste: after the selected note, else at the caret (tab views) or at the
+    // playhead (piano roll, which has no caret).
+    void paste();
+    // "Expand": the editor takes the height the waveform had (the waveform shrinks to a strip).
+    bool expanded() const;
+    void setExpanded(bool on);
+
+signals:
+    void hint(const QString& text);
+    void pageModeChanged(bool page);
+    void expandToggled(bool on);
+
+protected:
+    void resizeEvent(QResizeEvent*) override;
+
+private:
+    void updateActions();
+    Controller* c_;
+    TabEditor* editor_;
+    TabView* tab_;
+    PageView* page_;
+    PianoRollView* roll_;
+    QComboBox* snap_;
+    QAction* rollAct_;
+    QAction* snapAct_;
+    QAction *rowsTallerAct_, *rowsShorterAct_, *expandAct_;
+    QScrollArea* pageScroll_;
+    QStackedWidget* stack_;
+    QToolBar* bar_;
+    QAction *timelineAct_, *pageAct_, *paperAct_, *zoomOutAct_, *zoomInAct_, *fitAct_, *zoomLabelAct_;
+    QList<QAction*> noteActs_;  // enabled only with a selection
+    QLabel* zoomLabel_;
+    bool fitPending_ = true;
+};
+
+}  // namespace fl::ui

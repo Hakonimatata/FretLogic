@@ -1,0 +1,1531 @@
+#include "gui/controller.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
+#include <QSettings>
+#include <algorithm>
+#include <cmath>
+#include <set>
+
+#include "analysis/pipeline.h"
+#include "app/editing.h"
+#include "audio/audio_file.h"
+#include "audio/clip_mix.h"
+#include "core/paths.h"
+#include "dsp/resample.h"
+#include "dsp/timestretch.h"
+#include "export/midi_export.h"
+#include "playback/humanize.h"
+#include "playback/karplus.h"
+#include "playback/metronome.h"
+#include "playback/performance.h"
+#include "project/project_file.h"
+#include "tab/pattern_fill.h"
+#include "tab/quantize.h"
+
+#ifndef FL_VERSION
+#define FL_VERSION "dev"
+#endif
+
+namespace fl::ui {
+
+// ------------------------------------------------------------------ Workers
+
+Workers::~Workers() {
+    std::lock_guard lock(mutex_);
+    for (auto& j : jobs_)
+        if (j.thread.joinable()) j.thread.join();
+}
+
+void Workers::run(std::function<void()> fn) {
+    std::lock_guard lock(mutex_);
+    for (auto it = jobs_.begin(); it != jobs_.end();) {
+        if (it->done->load()) {
+            it->thread.join();
+            it = jobs_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    jobs_.push_back({std::thread([fn = std::move(fn), done] {
+                         fn();
+                         done->store(true);
+                     }),
+                     done});
+}
+
+// ------------------------------------------------------------------ helpers
+
+namespace {
+
+QString qpath(const std::filesystem::path& p) { return QString::fromStdWString(p.wstring()); }
+std::filesystem::path fspath(const QString& s) { return std::filesystem::path(s.toStdWString()); }
+
+std::shared_ptr<const TrackBuffer> toOutput(const AudioData& a, int outRate) {
+    auto buf = std::make_shared<TrackBuffer>();
+    buf->channels = std::min(2, std::max(1, a.channels));
+    std::vector<float> src;
+    if (a.channels <= 2) {
+        src = a.interleaved;
+    } else {  // downmix > 2 channels to stereo (first two channels)
+        src.resize(a.frames() * 2);
+        for (size_t i = 0; i < a.frames(); ++i) {
+            src[2 * i] = a.interleaved[i * static_cast<size_t>(a.channels)];
+            src[2 * i + 1] = a.interleaved[i * static_cast<size_t>(a.channels) + 1];
+        }
+    }
+    buf->samples = resampleInterleaved(src, buf->channels, a.sampleRate, outRate);
+    return buf;
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------ construction
+
+Controller::Controller(QObject* parent) : QObject(parent), autosave_(AutosaveStore::defaultDirectory()) {
+    if (output_.open()) outRate_ = output_.sampleRate();
+    transport_ = std::make_unique<Transport>(outRate_, 2);
+    output_.setTransport(transport_.get());
+    prefs_[track::kOriginal] = {};
+    prefs_[track::kTab] = {0.9f, false, false};
+    prefs_[track::kMetronome] = {0.6f, false, false};
+    applyTrackStates();
+
+    positionTimer_.setInterval(15);
+    connect(&positionTimer_, &QTimer::timeout, this, &Controller::pollPosition);
+    positionTimer_.start();
+
+    renderDebounce_.setSingleShot(true);
+    renderDebounce_.setInterval(140);
+    connect(&renderDebounce_, &QTimer::timeout, this, &Controller::startTabRender);
+
+    autosaveTimer_.setInterval(45000);
+    connect(&autosaveTimer_, &QTimer::timeout, this, &Controller::autosaveNow);
+    autosaveTimer_.start();
+
+    auditionTimer_.setSingleShot(true);
+    connect(&auditionTimer_, &QTimer::timeout, this, [this] {
+        if (auditionStage_ == 1) {  // the original has played: now the tab
+            auditionStage_ = 2;
+            setMode(PlaybackMode::Tab);
+            seek(auditionFromS_);
+            play();
+            auditionTimer_.start(static_cast<int>(1000.0 * auditionLenS_ / std::max(0.1, speed_)));
+        } else {
+            const bool wasLoop = auditionLoop_;
+            const PlaybackMode m = auditionMode_;
+            const double at = auditionNoteS_;
+            cancelAudition();
+            setMode(m);
+            setLoopEnabled(wasLoop);
+            seek(at);
+        }
+    });
+
+    soundDebounce_.setSingleShot(true);
+    soundDebounce_.setInterval(350);
+    connect(&soundDebounce_, &QTimer::timeout, this, &Controller::startTabRender);
+    QSettings s;
+    highlightHard_ = s.value("view/highlightHard", true).toBool();
+    voices_ = voiceCatalog(QFileInfo::exists(soundFontPath()));
+    {
+        // Saved by name (the list depends on whether the SoundFont is installed).
+        const QString name = s.value("playback/voiceName").toString();
+        sound_.profile = 0;
+        for (size_t i = 0; i < voices_.size(); ++i)
+            if (QString::fromStdString(voices_[i].name) == name) sound_.profile = static_cast<int>(i);
+    }
+    {
+        ToneSettings& t = sound_.tone;
+        t.tone = s.value("playback/tone", t.tone).toDouble();
+        t.attack = s.value("playback/attack", t.attack).toDouble();
+        t.body = s.value("playback/body", t.body).toDouble();
+        t.variation = s.value("playback/variation", t.variation).toDouble();
+        t.dynamics = s.value("playback/dynamics", t.dynamics).toDouble();
+        t.sustain = s.value("playback/sustain", t.sustain).toDouble();
+        t.detune = s.value("playback/detune", t.detune).toDouble();
+        t.strum = s.value("playback/strum", t.strum).toDouble();
+        t.timing = s.value("playback/timing", t.timing).toDouble();
+        ReverbSettings& r = sound_.reverb;
+        r.mix = s.value("playback/reverbMix", r.mix).toDouble();
+        r.size = s.value("playback/reverbSize", r.size).toDouble();
+        r.damping = s.value("playback/reverbDamping", r.damping).toDouble();
+        r.preDelayMs = s.value("playback/reverbPreDelay", r.preDelayMs).toDouble();
+        r.width = s.value("playback/reverbWidth", r.width).toDouble();
+    }
+    resetSession(Project{}, std::nullopt);
+}
+
+Controller::~Controller() {
+    analysisCancel_ = true;
+    if (stretchCancel_) stretchCancel_->store(true);
+    output_.setTransport(nullptr);
+    output_.close();
+}
+
+// ------------------------------------------------------------------ session
+
+double Controller::durationS() const {
+    double end = hasAudio() ? audioDurationS() : 0.0;
+    for (const TabNote& n : project_.notes)
+        end = std::max(end, project_.tempoMap.ticksToSeconds(static_cast<double>(n.endTick())) + 1.0);
+    return std::max(end, 8.0);
+}
+
+QString Controller::displayName() const {
+    if (filePath_) return qpath(filePath_->filename());
+    return QString::fromStdString(project_.title);
+}
+
+void Controller::resetSession(Project p, std::optional<std::filesystem::path> file) {
+    stop();
+    project_ = std::move(p);
+    history_.clear();
+    history_.markClean();
+    filePath_ = std::move(file);
+    selection_.clear();
+    primary_.clear();
+    loop_.reset();
+    transport_->clearLoop();
+    suggestion_.reset();
+    ++suggestionGeneration_;
+    emit instrumentSuggestionChanged();
+    audioMissing_ = false;
+    embeddedAudio_.clear();
+    ++audioGeneration_;
+    peaks_.reset();
+    sources_.clear();
+    sourcePeaks_.clear();
+    loadingTakes_.clear();
+    mixedSignature_.clear();
+    ++sessionGeneration_;
+    ++mixGeneration_;
+    analyzeAfterMix_.reset();
+    selectedClip_.clear();
+    originalOut_.reset();
+    loadedAudioKey_.clear();
+    transport_->removeTrack(track::kOriginal);
+    positionS_ = 0;
+    autosaveDirty_ = false;
+    emit audioChanged();
+    emit selectionChanged();
+    emit fileChanged();
+    emit dirtyChanged(false);
+    afterChange();
+}
+
+void Controller::newProject() {
+    resetSession(Project{}, std::nullopt);
+    autosave_.discard();
+}
+
+bool Controller::openProject(const QString& path, QString* error) {
+    try {
+        const auto file = fspath(path);
+        ProjectPackage pkg = readProjectFile(file);
+        std::vector<uint8_t> audioBytes = std::move(pkg.embeddedAudio);
+        resetSession(std::move(pkg.project), file);
+        addRecentFile(path);
+        autosave_.discard();
+        if (project_.audio) {
+            if (project_.audio->embedded) {
+                embeddedAudio_ = audioBytes;
+                loadAudioAsync({}, std::move(audioBytes), false, QString::fromStdString(project_.audio->path));
+            } else if (auto resolved = resolveAudioPath(project_, file)) {
+                loadAudioAsync(*resolved, {}, false, qpath(resolved->filename()));
+            } else {
+                audioMissing_ = true;
+                emit audioChanged();
+                emit status(tr("Audio file not found: %1 — use File › Relink Audio to locate it.")
+                                .arg(QString::fromStdString(project_.audio->path)),
+                            10000);
+            }
+        }
+        emit status(tr("Opened %1").arg(displayName()));
+        return true;
+    } catch (const std::exception& e) {
+        if (error) *error = QString::fromStdString(e.what());
+        return false;
+    }
+}
+
+bool Controller::saveProject(const QString& path, QString* error) {
+    try {
+        const auto file = fspath(path);
+        ProjectPackage pkg{project_, {}};
+        if (project_.audio && project_.audio->embedded) {
+            if (embeddedAudio_.empty() && !project_.audio->absolutePath.empty())
+                embeddedAudio_ = readFileBytes(utf8ToPath(project_.audio->absolutePath));
+            pkg.embeddedAudio = embeddedAudio_;
+        }
+        if (project_.title == "Untitled" || project_.title.empty())
+            pkg.project.title = pathToUtf8(file.stem());
+        writeProjectFile(file, std::move(pkg), FL_VERSION);
+        // Reload the stored metadata (relative paths, timestamps) without touching notes/undo.
+        ProjectPackage saved = readProjectFile(file);
+        project_.audio = saved.project.audio;
+        project_.title = saved.project.title;
+        project_.createdAt = saved.project.createdAt;
+        project_.modifiedAt = saved.project.modifiedAt;
+        filePath_ = file;
+        history_.markClean();
+        autosave_.discard();
+        autosaveDirty_ = false;
+        addRecentFile(path);
+        emit fileChanged();
+        emit dirtyChanged(false);
+        emit status(tr("Saved %1").arg(displayName()));
+        return true;
+    } catch (const std::exception& e) {
+        if (error) *error = QString::fromStdString(e.what());
+        return false;
+    }
+}
+
+void Controller::importAudio(const QString& path, bool analyzeWhenLoaded) {
+    const auto file = fspath(path);
+    if (!isSupportedAudioFile(file)) {
+        emit errorOccurred(tr("Unsupported file"), tr("FretLogic can import WAV, FLAC and MP3 files."));
+        return;
+    }
+    loadAudioAsync(file, {}, true, QFileInfo(path).fileName());
+    analyzeAfterLoad_ = analyzeWhenLoaded ? audioGeneration_ : 0;
+}
+
+bool Controller::relinkAudio(const QString& path, QString* error) {
+    if (!project_.audio) {
+        importAudio(path);
+        return true;
+    }
+    const auto file = fspath(path);
+    if (!isSupportedAudioFile(file)) {
+        if (error) *error = tr("Unsupported audio file.");
+        return false;
+    }
+    edit(tr("Relink audio"), [&](Project& p) {
+        p.audio->path = pathToUtf8(file);
+        p.audio->absolutePath = pathToUtf8(std::filesystem::absolute(file));
+        p.audio->embedded = false;
+    });
+    audioMissing_ = false;
+    loadAudioAsync(file, {}, false, QFileInfo(path).fileName());
+    return true;
+}
+
+void Controller::setEmbedAudio(bool embed) {
+    if (!project_.audio || project_.audio->embedded == embed) return;
+    if (embed && embeddedAudio_.empty()) {
+        try {
+            embeddedAudio_ = readFileBytes(utf8ToPath(project_.audio->absolutePath));
+        } catch (const std::exception& e) {
+            emit errorOccurred(tr("Cannot embed audio"), QString::fromStdString(e.what()));
+            return;
+        }
+    }
+    edit(embed ? tr("Embed audio in project") : tr("Reference external audio"), [&](Project& p) {
+        p.audio->embedded = embed;
+        if (!embed && p.audio->absolutePath.empty()) p.audio->embedded = true;  // nowhere to point to
+    });
+    if (project_.audio && !project_.audio->embedded) embeddedAudio_.clear();
+    emit status(project_.audio->embedded ? tr("Audio will be stored inside the project file")
+                                         : tr("Audio stays an external file reference"));
+}
+
+void Controller::setTitle(const QString& title) {
+    const std::string t = title.trimmed().toStdString();
+    if (t.empty() || t == project_.title) return;
+    edit(tr("Rename"), [&](Project& p) { p.title = t; });
+    emit fileChanged();
+}
+
+void Controller::loadAudioAsync(const std::filesystem::path& path, std::vector<uint8_t> bytes, bool newImport,
+                                QString label) {
+    const uint64_t gen = ++audioGeneration_;
+    const int outRate = outRate_;
+    setBusy("audio", true, tr("Loading %1…").arg(label));
+    workers_.run([this, path, bytes = std::move(bytes), newImport, label, gen, outRate] {
+        try {
+            AudioData a = bytes.empty() ? loadAudioFile(path) : decodeAudioMemory(bytes.data(), bytes.size());
+            if (a.frames() == 0) throw AudioError("The file contains no audio");
+            auto peaks = std::make_shared<const WaveformPeaks>(a.mono(), a.sampleRate);
+            auto out = toOutput(a, outRate);
+            auto source = std::make_shared<const AudioData>(std::move(a));
+            const std::string sha = (newImport && !path.empty()) ? sha256File(path) : std::string();
+            const int sr = source->sampleRate, ch = source->channels;
+            const double dur = source->durationS();
+            QMetaObject::invokeMethod(
+                this,
+                [this, peaks, out, source, gen, newImport, path, sha, sr, ch, dur, label]() mutable {
+                    if (gen != audioGeneration_) return;
+                    setBusy("audio", false);
+                    if (newImport) {
+                        edit(tr("Import audio"), [&](Project& p) {
+                            AudioReference ref;
+                            ref.path = pathToUtf8(path);
+                            ref.absolutePath = pathToUtf8(std::filesystem::absolute(path));
+                            ref.sampleRate = sr;
+                            ref.channels = ch;
+                            ref.durationS = dur;
+                            ref.sha256 = sha;
+                            p.audio = ref;
+                            if (p.title == "Untitled") p.title = pathToUtf8(path.stem());
+                            p.analysis = AnalysisInfo{};
+                        });
+                        embeddedAudio_.clear();
+                        emit fileChanged();
+                    } else if (project_.audio && !project_.audio->sha256.empty() && !path.empty()) {
+                        const std::string now = sha256File(path);
+                        if (!now.empty() && now != project_.audio->sha256)
+                            emit status(tr("Note: the audio file has changed since the project was saved."), 10000);
+                    }
+                    audioMissing_ = false;
+                    sources_[""] = source;
+                    sourcePeaks_[""] = peaks;
+                    if (clipsAreImplicit(project_)) {
+                        mixedSignature_ = mixSignature();
+                        setAudioBuffers(peaks, out);
+                    } else {
+                        loadedAudioKey_ = audioKey();
+                        scheduleMix();
+                    }
+                    emit status(tr("Loaded %1 (%2 Hz, %3 ch, %4 s)").arg(label).arg(sr).arg(ch).arg(dur, 0, 'f', 1));
+                    if (analyzeAfterLoad_ == gen) {
+                        analyzeAfterLoad_ = 0;
+                        analyze();
+                    }
+                },
+                Qt::QueuedConnection);
+        } catch (const std::exception& e) {
+            const QString msg = QString::fromStdString(e.what());
+            QMetaObject::invokeMethod(
+                this,
+                [this, msg, gen] {
+                    if (gen != audioGeneration_) return;
+                    setBusy("audio", false);
+                    emit errorOccurred(tr("Could not load audio"), msg);
+                },
+                Qt::QueuedConnection);
+        }
+    });
+}
+
+std::string Controller::audioKey() const {
+    if (!project_.audio) return {};
+    return project_.audio->absolutePath.empty() ? project_.audio->path : project_.audio->absolutePath;
+}
+
+void Controller::syncAudioWithProject() {
+    const std::string key = audioKey();
+    if (key == loadedAudioKey_) return;
+    if (key.empty()) {
+        ++audioGeneration_;
+        peaks_.reset();
+        sources_.erase("");
+        sourcePeaks_.erase("");
+        mixedSignature_.clear();
+        originalOut_.reset();
+        transport_->removeTrack(track::kOriginal);
+        loadedAudioKey_.clear();
+        audioMissing_ = false;
+        emit audioChanged();
+        return;
+    }
+    if (project_.audio->embedded && !embeddedAudio_.empty()) {
+        loadAudioAsync({}, embeddedAudio_, false, QString::fromStdString(project_.audio->path));
+    } else if (std::filesystem::exists(utf8ToPath(project_.audio->absolutePath))) {
+        const auto p = utf8ToPath(project_.audio->absolutePath);
+        loadAudioAsync(p, {}, false, qpath(p.filename()));
+    } else {
+        audioMissing_ = true;
+        emit audioChanged();
+    }
+}
+
+void Controller::setAudioBuffers(std::shared_ptr<const WaveformPeaks> peaks, std::shared_ptr<const TrackBuffer> out) {
+    loadedAudioKey_ = audioKey();
+    peaks_ = std::move(peaks);
+    originalOut_ = std::move(out);
+    if (!originalOut_) transport_->removeTrack(track::kOriginal);
+    else if (std::abs(speed_ - 1.0) < 1e-6) transport_->setTrack(track::kOriginal, originalOut_);
+    else startStretch();
+    emit audioChanged();
+    afterChange();
+}
+
+const WaveformPeaks& Controller::peaks() const {
+    static const WaveformPeaks empty;
+    return peaks_ ? *peaks_ : empty;
+}
+
+// ------------------------------------------------------------------ audio clips
+
+std::vector<AudioClip> Controller::clips() const { return effectiveClips(project_); }
+
+int Controller::laneCount() const { return fl::laneCount(project_); }
+
+const WaveformPeaks* Controller::sourcePeaks(const std::string& take) const {
+    const auto it = sourcePeaks_.find(take);
+    return it != sourcePeaks_.end() && it->second ? it->second.get() : nullptr;
+}
+
+QString Controller::clipName(const AudioClip& c) const {
+    if (c.take.empty()) return tr("Recording");
+    for (size_t i = 0; i < project_.takes.size(); ++i)
+        if (project_.takes[i].id == c.take) return tr("Take %1").arg(i + 1);
+    return tr("Take");
+}
+
+void Controller::selectClip(const std::string& id) {
+    if (id == selectedClip_) return;
+    selectedClip_ = id;
+    emit clipSelectionChanged();
+}
+
+void Controller::splitClips() {
+    const double t = positionS_;
+    int n = 0;
+    edit(tr("Split clip"), [&](Project& p) {
+        if (!selectedClip_.empty()) {
+            materializeClips(p);
+            n = splitClip(p, selectedClip_, t) ? 1 : 0;
+        }
+        if (n == 0) n = splitAt(p, t);
+    });
+    if (n == 0) emit status(tr("No clip under the playhead to split."), 4000);
+    else emit status(tr("Split %n clip(s) at the playhead", "", n), 3000);
+}
+
+void Controller::deleteClip(const std::string& id) {
+    if (id.empty()) return;
+    edit(tr("Delete clip"), [&](Project& p) { removeClip(p, id); });
+}
+
+void Controller::setClipMuted(const std::string& id, bool muted) {
+    edit(muted ? tr("Mute clip") : tr("Unmute clip"), [&](Project& p) { fl::setClipMuted(p, id, muted); });
+}
+
+void Controller::setClipGain(const std::string& id, double gain) {
+    for (const AudioClip& c : clips())
+        if (c.id == id && std::abs(c.gain - gain) < 1e-9) return;
+    edit(tr("Clip gain"), [&](Project& p) { fl::setClipGain(p, id, gain); });
+}
+
+void Controller::normalizeClip(const std::string& id) {
+    const std::vector<AudioClip> all = clips();
+    const auto clip = std::find_if(all.begin(), all.end(), [&](const AudioClip& c) { return c.id == id; });
+    if (clip == all.end()) return;
+    const auto src = sources_.find(clip->take);
+    if (src == sources_.end() || !src->second || src->second->sampleRate <= 0) {
+        emit status(tr("The clip's audio is not loaded yet."), 3000);
+        return;
+    }
+    const AudioData& a = *src->second;
+    const size_t ch = static_cast<size_t>(std::max(1, a.channels));
+    const size_t f0 = static_cast<size_t>(std::max(0.0, clip->sourceStartS) * a.sampleRate);
+    const size_t f1 = std::min(a.frames(), static_cast<size_t>((clip->sourceStartS + clip->lengthS) * a.sampleRate));
+    float peak = 0.f;
+    for (size_t i = f0 * ch; i < f1 * ch; ++i) peak = std::max(peak, std::abs(a.interleaved[i]));
+    if (peak < 1e-5f) {
+        emit status(tr("The clip is silent."), 3000);
+        return;
+    }
+    const double gain = std::clamp(std::pow(10.0, -1.0 / 20.0) / peak, 0.0, 16.0);
+    setClipGain(id, gain);
+    emit status(tr("Clip gain %1 dB (peak at -1 dB).").arg(20.0 * std::log10(gain), 0, 'f', 1), 4000);
+}
+
+void Controller::moveClip(const std::string& id, double startS, int lane) {
+    edit(tr("Move clip"), [&](Project& p) { fl::moveClip(p, id, startS, lane); });
+}
+
+void Controller::trimClip(const std::string& id, double startS, double endS) {
+    edit(tr("Trim clip"), [&](Project& p) { fl::trimClip(p, id, startS, endS); });
+}
+
+void Controller::cutLoopRange() {
+    if (!loop_) return;
+    const auto [a, b] = *loop_;
+    int n = 0;
+    edit(tr("Cut audio"), [&](Project& p) { n = cutRange(p, a, b); });
+    if (n == 0) emit status(tr("No audio in the loop range."), 4000);
+}
+
+void Controller::addRecordedTake(const QString& path, double startS, TakeMode mode, bool analyzeTake) {
+    AudioTake take;
+    std::shared_ptr<const AudioData> data;
+    try {
+        const auto file = fspath(path);
+        data = std::make_shared<const AudioData>(loadAudioFile(file));
+        if (data->frames() == 0) throw AudioError("The take contains no audio");
+        take.id = newId();
+        take.ref.path = pathToUtf8(file);
+        take.ref.absolutePath = pathToUtf8(std::filesystem::absolute(file));
+        take.ref.sampleRate = data->sampleRate;
+        take.ref.channels = data->channels;
+        take.ref.durationS = data->durationS();
+    } catch (const std::exception& e) {
+        emit errorOccurred(tr("Could not use the take"), QString::fromStdString(e.what()));
+        return;
+    }
+    sources_[take.id] = data;
+    sourcePeaks_[take.id] = std::make_shared<const WaveformPeaks>(data->mono(), data->sampleRate);
+    if (analyzeTake) analyzeAfterMix_ = std::make_pair(startS, startS + take.ref.durationS);
+    std::string clip;
+    edit(mode == TakeMode::Overwrite ? tr("Record over") : tr("Record layer"),
+         [&](Project& p) { clip = addTakeClip(p, take, startS, mode); });
+    selectClip(clip);
+    emit status(mode == TakeMode::Overwrite ? tr("The take replaces the recording from %1 s").arg(startS, 0, 'f', 1)
+                                            : tr("The take is on a new lane from %1 s").arg(startS, 0, 'f', 1),
+                5000);
+}
+
+std::string Controller::mixSignature() const {
+    if (clipsAreImplicit(project_)) return sources_.count("") ? "implicit" : "implicit-none";
+    std::string s = "clips";
+    for (const AudioClip& c : project_.clips) {
+        s += '|' + c.id + ',' + c.take + ',' + std::to_string(c.startS) + ',' + std::to_string(c.sourceStartS) + ',' +
+             std::to_string(c.lengthS) + ',' + std::to_string(c.lane) + (c.muted ? ",m" : ",") +
+             std::to_string(c.gain) + (sources_.count(c.take) ? ",1" : ",0");
+    }
+    return s;
+}
+
+void Controller::ensureTakeSources() {
+    for (const AudioTake& t : project_.takes) {
+        if (sources_.count(t.id) || loadingTakes_.count(t.id)) continue;
+        const auto file = resolveTakePath(t, filePath_ ? *filePath_ : std::filesystem::path());
+        if (!file) {
+            loadingTakes_.insert(t.id);  // do not retry every change
+            emit status(tr("Recorded take not found: %1").arg(QString::fromStdString(t.ref.path)), 8000);
+            continue;
+        }
+        loadingTakes_.insert(t.id);
+        const uint64_t session = sessionGeneration_;
+        const std::string id = t.id;
+        workers_.run([this, file = *file, id, session] {
+            std::shared_ptr<const AudioData> data;
+            std::shared_ptr<const WaveformPeaks> peaks;
+            try {
+                data = std::make_shared<const AudioData>(loadAudioFile(file));
+                peaks = std::make_shared<const WaveformPeaks>(data->mono(), data->sampleRate);
+            } catch (const std::exception&) {
+                data.reset();
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, id, session, data, peaks] {
+                    if (session != sessionGeneration_) return;
+                    if (!data) {
+                        emit status(tr("Could not load a recorded take"), 6000);
+                        return;
+                    }
+                    loadingTakes_.erase(id);
+                    sources_[id] = data;
+                    sourcePeaks_[id] = peaks;
+                    if (mixSignature() != mixedSignature_) scheduleMix();
+                    emit audioChanged();
+                },
+                Qt::QueuedConnection);
+        });
+    }
+}
+
+void Controller::scheduleMix() {
+    mixedSignature_ = mixSignature();  // set now: further changes before the result reschedule
+    const uint64_t gen = ++mixGeneration_;
+    const bool implicit = clipsAreImplicit(project_);
+    const std::vector<AudioClip> clips = effectiveClips(project_);
+    const auto sources = sources_;
+    const auto main = sources_.count("") ? sources_.at("") : nullptr;
+    const auto mainPeaks = sourcePeaks_.count("") ? sourcePeaks_.at("") : nullptr;
+    int rate = main ? main->sampleRate : 0, channels = 1;
+    for (const auto& [id, src] : sources) {
+        if (!src) continue;
+        if (rate == 0) rate = src->sampleRate;
+        channels = std::max(channels, std::min(2, src->channels));
+    }
+    if (rate == 0) return;
+    const int outRate = outRate_;
+    setBusy("mix", true, tr("Mixing audio clips…"));
+    workers_.run([this, gen, implicit, clips, sources, main, mainPeaks, rate, channels, outRate] {
+        std::shared_ptr<const WaveformPeaks> peaks;
+        std::shared_ptr<const TrackBuffer> out;
+        if (implicit && main) {
+            peaks = mainPeaks;
+            out = toOutput(*main, outRate);
+        } else {
+            const AudioData a = mixClips(clips, sources, rate, channels);
+            if (a.frames() > 0) {
+                peaks = std::make_shared<const WaveformPeaks>(a.mono(), a.sampleRate);
+                out = toOutput(a, outRate);
+            }
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, gen, peaks, out] {
+                if (gen != mixGeneration_) return;
+                setBusy("mix", false);
+                setAudioBuffers(peaks, out);
+                if (analyzeAfterMix_ && hasAudio() && !analysisRunning_) {
+                    const auto r = *analyzeAfterMix_;
+                    analyzeAfterMix_.reset();
+                    analyze(std::make_pair(std::max(0.0, r.first), std::min(r.second, audioDurationS())));
+                }
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+// ------------------------------------------------------------------ analysis
+
+QString Controller::modelPath() {
+    return QDir(QCoreApplication::applicationDirPath()).filePath("models/basic_pitch.onnx");
+}
+
+QString Controller::guitarModelPath() {
+    return QDir(QCoreApplication::applicationDirPath()).filePath("models/guitar_gaps.onnx");
+}
+
+bool Controller::guitarModelAvailable() { return QFileInfo::exists(guitarModelPath()); }
+
+void Controller::analyze(std::optional<std::pair<double, double>> range) {
+    if (analysisRunning_) return;
+    if (!hasAudio()) {
+        emit errorOccurred(tr("No audio"), tr("Import a recording first (File › Import Audio)."));
+        return;
+    }
+    analysisRunning_ = true;
+    analysisCancel_ = false;
+    emit analysisStarted();
+    AnalysisRequest req;
+    req.mono = peaks().samples();
+    req.sampleRate = peaks().sampleRate();
+    req.range = range;
+    req.settings = project_.settings.analysis;
+    if (req.settings.noteModel == NoteModel::Guitar && !guitarModelAvailable()) {
+        // The guitar model file is optional: fall back to Basic Pitch rather than fail.
+        req.settings.noteModel = NoteModel::BasicPitch;
+        emit status(tr("The guitar model is not installed, so Basic Pitch is used (see tools/fetch_guitar_model.sh)."),
+                    8000);
+    }
+    req.instrument = project_.instrument;
+    req.modelPath = fspath(modelPath());
+    const std::filesystem::path guitarPath = fspath(guitarModelPath());
+    const double duration = audioDurationS();
+    workers_.run([this, req = std::move(req), duration, guitarPath] {
+        QString err;
+        std::optional<AnalysisResult> result;
+        try {
+            if (!model_) model_ = std::make_unique<BasicPitchModel>(req.modelPath);
+            if (req.settings.noteModel == NoteModel::Guitar && !guitarModel_)
+                guitarModel_ = std::make_unique<GuitarModel>(guitarPath);
+            result = analyzeRecording(
+                req, *model_,
+                [this](double p) {
+                    QMetaObject::invokeMethod(this, [this, p] { emit analysisProgress(p); }, Qt::QueuedConnection);
+                },
+                &analysisCancel_, guitarModel_.get());
+        } catch (const AnalysisCancelled&) {
+            err = "cancelled";
+        } catch (const std::exception& e) {
+            err = QString::fromStdString(e.what());
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, result = std::move(result), err, duration] {
+                analysisRunning_ = false;
+                if (!result) {
+                    const bool cancelled = err == "cancelled";
+                    emit analysisFinished(false, cancelled ? tr("Analysis cancelled") : err);
+                    return;
+                }
+                const bool whole = result->analysedStartS <= 0.01 && result->analysedEndS >= duration - 0.01;
+                edit(whole ? tr("Analyze recording") : tr("Analyze section"),
+                     [&](Project& p) { applyAnalysis(p, *result, duration); });
+                clearSelection();
+                if (whole) startInstrumentSuggestion();
+                emit analysisFinished(true, tr("%1 notes detected · %2 BPM (confidence %3 %)")
+                                                .arg(result->notes.size())
+                                                .arg(project_.tempoMap.averageBpm(), 0, 'f', 1)
+                                                .arg(std::lround(100 * project_.analysis.tempoConfidence)));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void Controller::cancelAnalysis() { analysisCancel_ = true; }
+
+// ------------------------------------------------------------------ editing
+
+bool Controller::edit(const QString& label, const std::function<void(Project&)>& fn, const std::string& mergeKey) {
+    Project before = project_;
+    try {
+        fn(project_);
+    } catch (const std::exception& e) {
+        project_ = std::move(before);
+        emit status(QString::fromStdString(e.what()), 5000);
+        return false;
+    }
+    if (project_ == before) return true;
+    const bool wasClean = history_.isClean();
+    history_.record(label.toStdString(), std::move(before), mergeKey);
+    autosaveDirty_ = true;
+    // Drop selected ids that no longer exist.
+    IdSet keep;
+    for (const auto& id : selection_)
+        if (findNote(project_, id)) keep.insert(id);
+    if (keep != selection_) {
+        selection_ = keep;
+        if (!findNote(project_, primary_)) primary_ = selection_.empty() ? std::string() : *selection_.begin();
+        emit selectionChanged();
+    }
+    if (wasClean) emit dirtyChanged(true);
+    afterChange();
+    return true;
+}
+
+double Controller::nudgeVelocity(const std::string& hoveredId, double delta) {
+    if (!findNote(project_, hoveredId)) return -1;
+    const IdSet ids = selection_.count(hoveredId) ? selection_ : IdSet{hoveredId};
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (ids != velocityIds_ || now - velocityLastMs_ > 1500) ++velocityGesture_;
+    velocityIds_ = ids;
+    velocityLastMs_ = now;
+    edit(
+        ids.size() > 1 ? tr("Change velocities") : tr("Change velocity"),
+        [&](Project& p) {
+            for (const auto& id : ids)
+                if (const TabNote* n = findNote(p, id)) setVelocity(p, {id}, n->velocity + delta);
+        },
+        "velocity:" + std::to_string(velocityGesture_));
+    const TabNote* n = findNote(project_, hoveredId);
+    return n ? n->velocity : -1;
+}
+
+void Controller::undo() {
+    if (!history_.canUndo()) return;
+    const QString label = undoText();
+    project_ = history_.undo(project_);
+    autosaveDirty_ = true;
+    syncAudioWithProject();
+    emit status(tr("Undo: %1").arg(label), 2500);
+    emit dirtyChanged(isDirty());
+    emit fileChanged();
+    afterChange();
+}
+
+void Controller::redo() {
+    if (!history_.canRedo()) return;
+    const QString label = redoText();
+    project_ = history_.redo(project_);
+    autosaveDirty_ = true;
+    syncAudioWithProject();
+    emit status(tr("Redo: %1").arg(label), 2500);
+    emit dirtyChanged(isDirty());
+    emit fileChanged();
+    afterChange();
+}
+
+QString Controller::undoText() const { return QString::fromStdString(history_.undoLabel()); }
+QString Controller::redoText() const { return QString::fromStdString(history_.redoLabel()); }
+
+void Controller::afterChange(bool tabAudioChanged) {
+    IdSet keep;
+    for (const auto& id : selection_)
+        if (findNote(project_, id)) keep.insert(id);
+    if (keep != selection_) {
+        selection_ = keep;
+        if (!findNote(project_, primary_)) primary_ = selection_.empty() ? std::string() : *selection_.begin();
+        emit selectionChanged();
+    }
+    // How hard each visible note is to play as written (cheap: one pass over the notes).
+    difficulty_.clear();
+    {
+        const std::vector<TabNote> shown = visibleNotes(project_);
+        const std::vector<NoteDifficulty> d = assessPlayability(shown, project_.instrument);
+        for (size_t i = 0; i < shown.size(); ++i)
+            if (d[i].difficulty > 0) difficulty_[shown[i].id] = d[i];
+    }
+    if (!selectedClip_.empty()) {
+        const std::vector<AudioClip> all = clips();
+        if (std::none_of(all.begin(), all.end(), [&](const AudioClip& c) { return c.id == selectedClip_; })) {
+            selectedClip_.clear();
+            emit clipSelectionChanged();
+        }
+    }
+    ensureTakeSources();
+    if (mixSignature() != mixedSignature_ && !sources_.empty()) scheduleMix();
+    emit projectChanged();
+    if (tabAudioChanged) scheduleTabRender();
+}
+
+// ------------------------------------------------------------------ notes from repeated bars
+
+void Controller::suggestNotesFromRepeats() {
+    if (!hasAudio() || project_.notes.empty()) {
+        emit status(tr("Analyze a recording first."), 5000);
+        return;
+    }
+    PatternFillSettings s;
+    s.confidence = 0.35;  // shown as doubtful until you keep it (benchmark: about half are right)
+    std::set<std::string> before;
+    for (const TabNote& n : project_.notes) before.insert(n.id);
+    int added = 0;
+    edit(tr("Suggest notes from repeated bars"), [&](Project& p) {
+        added = fillFromPatterns(p, peaks().samples(), peaks().sampleRate(), 0.0, 0.0, audioDurationS(), s);
+        if (added > 0) reoptimizeFingering(p);
+    });
+    if (added == 0) {
+        emit status(tr("No missing notes found: the repeated bars agree with the audio."), 6000);
+        return;
+    }
+    IdSet ids;
+    for (const TabNote& n : project_.notes)
+        if (!before.count(n.id)) ids.insert(n.id);
+    select(ids, ids.empty() ? std::string() : *ids.begin());
+    emit status(tr("%n note(s) suggested from repeated bars and selected - listen, then keep them or press Delete. "
+                   "About half of such suggestions are right on the benchmark.",
+                   nullptr, added),
+                12000);
+}
+
+// ------------------------------------------------------------------ tuning & capo suggestion
+
+void Controller::startInstrumentSuggestion() {
+    const uint64_t gen = ++suggestionGeneration_;
+    if (suggestion_) {
+        suggestion_.reset();
+        emit instrumentSuggestionChanged();
+    }
+    std::vector<TabNote> notes = visibleNotes(project_);
+    for (TabNote& n : notes) n.locked = false;
+    const Instrument inst = project_.instrument;
+    const FingeringWeights w = weightsFor(project_.settings.fingering, project_.settings.targetPosition);
+    workers_.run([this, gen, notes = std::move(notes), inst, w] {
+        std::optional<InstrumentGuess> s = suggestInstrument(notes, inst, w);
+        QMetaObject::invokeMethod(
+            this,
+            [this, gen, s = std::move(s), inst] {
+                // Only if nothing changed the instrument meanwhile.
+                if (gen != suggestionGeneration_ || !(project_.instrument == inst)) return;
+                suggestion_ = s;
+                emit instrumentSuggestionChanged();
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void Controller::applyInstrumentSuggestion() {
+    if (!suggestion_) return;
+    const InstrumentGuess g = *suggestion_;
+    const int lowestBefore = project_.instrument.lowestPitch();
+    suggestion_.reset();
+    ++suggestionGeneration_;
+    emit instrumentSuggestionChanged();
+    edit(tr("Suggested tuning and capo"), [&](Project& p) {
+        setTuning(p, g.tuning);
+        setCapo(p, g.capo);
+    });
+    // A lower tuning can play notes the analysis left out (below the old lowest string).
+    if (project_.instrument.lowestPitch() < lowestBefore && hasAudio() && !analysisRunning_) {
+        emit status(tr("The new tuning goes lower: analysing again to find the low notes."), 6000);
+        analyze();
+    }
+}
+
+void Controller::dismissInstrumentSuggestion() {
+    ++suggestionGeneration_;
+    if (!suggestion_) return;
+    suggestion_.reset();
+    emit instrumentSuggestionChanged();
+}
+
+// ------------------------------------------------------------------ playability
+
+const NoteDifficulty* Controller::difficulty(const std::string& noteId) const {
+    const auto it = difficulty_.find(noteId);
+    return it == difficulty_.end() ? nullptr : &it->second;
+}
+
+bool Controller::isHard(const std::string& noteId) const {
+    const NoteDifficulty* d = difficulty(noteId);
+    return d && d->difficulty >= kHardNote;
+}
+
+void Controller::setHighlightHard(bool on) {
+    if (on == highlightHard_) return;
+    highlightHard_ = on;
+    QSettings().setValue("view/highlightHard", on);
+    emit highlightChanged();
+}
+
+QString Controller::difficultyText(const std::string& noteId) const {
+    if (!isHard(noteId)) return {};
+    const NoteDifficulty* d = difficulty(noteId);
+    return tr("\nHard to play: %1 (%2)").arg(tr(describe(d->issue)), QString::fromStdString(d->detail));
+}
+
+std::vector<std::string> Controller::hardNotes() const {
+    std::vector<std::string> ids;
+    for (const TabNote& n : project_.notes)
+        if (isHard(n.id)) ids.push_back(n.id);
+    return ids;
+}
+
+std::vector<std::string> Controller::reviewNotes() const {
+    std::vector<const TabNote*> notes;
+    for (const TabNote& n : project_.notes) {
+        if (!isVisible(project_, n)) continue;
+        const bool doubtful = n.source == NoteSource::Detected && n.confidence < kDoubtful;
+        if (doubtful || isHard(n.id)) notes.push_back(&n);
+    }
+    std::stable_sort(notes.begin(), notes.end(), [](const TabNote* a, const TabNote* b) { return a->onsetS < b->onsetS; });
+    std::vector<std::string> ids;
+    for (const TabNote* n : notes) ids.push_back(n->id);
+    return ids;
+}
+
+bool Controller::reviewStep(int dir) {
+    const std::vector<std::string> ids = reviewNotes();
+    if (ids.empty()) return false;
+    double from = positionS_;
+    std::string current;
+    if (const TabNote* p = primaryTabNote()) {
+        from = p->onsetS;
+        current = p->id;
+    }
+    const TabNote* pick = nullptr;
+    for (const std::string& id : ids) {
+        const TabNote* n = findNote(project_, id);
+        if (!n || n->id == current) continue;
+        const bool after = n->onsetS > from + 1e-6 || (std::abs(n->onsetS - from) <= 1e-6 && n->id > current);
+        const bool before = n->onsetS < from - 1e-6 || (std::abs(n->onsetS - from) <= 1e-6 && n->id < current);
+        if (dir > 0 && after && (!pick || n->onsetS < pick->onsetS)) pick = n;
+        if (dir < 0 && before && (!pick || n->onsetS > pick->onsetS)) pick = n;
+    }
+    if (!pick) pick = findNote(project_, dir > 0 ? ids.front() : ids.back());  // wrap around
+    if (!pick) return false;
+    const std::string id = pick->id;
+    select(IdSet{id}, id);
+    auditionNote(id);
+    return true;
+}
+
+void Controller::auditionNote(const std::string& noteId) {
+    const TabNote* n = findNote(project_, noteId);
+    if (!n) return;
+    if (auditionStage_ == 0) {
+        auditionMode_ = mode_;
+        auditionLoop_ = loopEnabled_;
+    }
+    auditionTimer_.stop();
+    auditionNoteS_ = n->onsetS;
+    auditionFromS_ = std::max(0.0, n->onsetS - 0.35);
+    auditionLenS_ = 0.35 + std::clamp(n->durationS, 0.4, 1.2);
+    if (!hasAudio()) {  // nothing to compare with: just the tab
+        auditionStage_ = 1;
+        auditionTimer_.start(0);
+        return;
+    }
+    if (loopEnabled_) setLoopEnabled(false);
+    auditionStage_ = 1;
+    setMode(PlaybackMode::Original);
+    seek(auditionFromS_);
+    play();
+    auditionTimer_.start(static_cast<int>(1000.0 * auditionLenS_ / std::max(0.1, speed_)));
+}
+
+void Controller::cancelAudition() {
+    if (auditionStage_ == 0) return;
+    auditionTimer_.stop();
+    auditionStage_ = 0;
+    pause();
+}
+
+// ------------------------------------------------------------------ selection & clipboard
+
+const TabNote* Controller::primaryTabNote() const { return primary_.empty() ? nullptr : findNote(project_, primary_); }
+
+void Controller::select(IdSet ids, std::string primary) {
+    if (!primary.empty() && !ids.count(primary)) ids.insert(primary);
+    if (primary.empty() && !ids.empty()) primary = *ids.begin();
+    if (ids == selection_ && primary == primary_) return;
+    selection_ = std::move(ids);
+    primary_ = std::move(primary);
+    emit selectionChanged();
+}
+
+void Controller::clearSelection() { select({}, {}); }
+
+void Controller::copySelection() {
+    clipboard_.clear();
+    for (const TabNote& n : project_.notes)
+        if (selection_.count(n.id)) clipboard_.push_back(n);
+    if (!clipboard_.empty()) emit status(tr("Copied %1 note(s)").arg(clipboard_.size()), 2000);
+}
+
+void Controller::paste(Tick at) {
+    if (clipboard_.empty()) return;
+    std::vector<std::string> ids;
+    edit(tr("Paste"), [&](Project& p) { ids = pasteNotes(p, clipboard_, at); });
+    select(IdSet(ids.begin(), ids.end()), ids.empty() ? std::string() : ids.front());
+}
+
+// ------------------------------------------------------------------ playback
+
+double Controller::transportToSong(size_t frames) const {
+    return static_cast<double>(frames) / outRate_ * speed_;
+}
+
+size_t Controller::songToTransport(double s) const {
+    return static_cast<size_t>(std::max(0.0, s / speed_ * outRate_));
+}
+
+TempoMap Controller::playbackTempo() const {
+    if (std::abs(speed_ - 1.0) < 1e-6) return project_.tempoMap;
+    std::vector<double> beats = project_.tempoMap.beatTimes();
+    for (double& b : beats) b /= speed_;
+    return TempoMap(std::move(beats), project_.tempoMap.timeSignature());
+}
+
+bool Controller::isPlaying() const { return transport_->playing(); }
+
+void Controller::togglePlay() {
+    if (auditionStage_ != 0) {  // stop the review snippet, back to the listening mode
+        const PlaybackMode m = auditionMode_;
+        const bool loop = auditionLoop_;
+        cancelAudition();
+        setMode(m);
+        setLoopEnabled(loop);
+        return;
+    }
+    if (isPlaying()) pause();
+    else play();
+}
+
+void Controller::play() {
+    if (!output_.isOpen()) {
+        emit errorOccurred(tr("No audio output"), tr("No audio output device is available: %1")
+                                                      .arg(QString::fromStdString(output_.error())));
+        return;
+    }
+    if (transport_->lengthFrames() == 0) {
+        emit status(tr("Nothing to play yet — import audio or add notes."), 3000);
+        return;
+    }
+    transport_->play();
+    emit playStateChanged(true);
+}
+
+void Controller::pause() {
+    transport_->pause();
+    emit playStateChanged(false);
+}
+
+void Controller::stop() {
+    if (!transport_) return;
+    transport_->stop();
+    positionS_ = transportToSong(transport_->position());
+    emit playStateChanged(false);
+    emit positionChanged(positionS_);
+}
+
+void Controller::seek(double songS) {
+    transport_->seek(static_cast<long>(songToTransport(std::max(0.0, songS))));
+    positionS_ = transportToSong(transport_->position());
+    lastFrame_ = transport_->position();
+    emit positionChanged(positionS_);
+}
+
+void Controller::pollPosition() {
+    const bool playing = transport_->playing();
+    if (playing != wasPlaying_) {
+        wasPlaying_ = playing;
+        emit playStateChanged(playing);
+    }
+    if (!playing) return;
+    const size_t frame = transport_->position();
+    // A/B: alternate between original and tab on every loop pass (or every two bars).
+    if (mode_ == PlaybackMode::AB) {
+        bool flip = false;
+        if (loopEnabled_ && loop_ && frame < lastFrame_) flip = true;
+        if (!(loopEnabled_ && loop_)) {
+            const double bars = project_.tempoMap.secondsToTicks(transportToSong(frame)) /
+                                static_cast<double>(project_.tempoMap.timeSignature().ticksPerBar());
+            const bool tabHalf = static_cast<long>(std::floor(bars / 2.0)) % 2 != 0;
+            flip = tabHalf != abTab_;
+        }
+        if (flip) {
+            abTab_ = !abTab_;
+            applyTrackStates();
+            emit playbackSettingsChanged();
+        }
+    }
+    lastFrame_ = frame;
+    const double audible = output_.audiblePositionS() * speed_;
+    positionS_ = audible;
+    emit positionChanged(positionS_);
+}
+
+void Controller::applyTrackStates() {
+    bool origOn = true, tabOn = true;
+    switch (mode_) {
+        case PlaybackMode::Original: tabOn = false; break;
+        case PlaybackMode::Tab: origOn = false; break;
+        case PlaybackMode::Both: break;
+        case PlaybackMode::AB:
+            origOn = !abTab_;
+            tabOn = abTab_;
+            break;
+    }
+    auto apply = [&](const std::string& name, bool modeOn) {
+        const TrackPrefs& p = prefs_[name];
+        transport_->setGain(name, p.gain);
+        transport_->setMuted(name, p.muted || !modeOn);
+        transport_->setSoloed(name, p.soloed);
+    };
+    apply(track::kOriginal, origOn);
+    apply(track::kTab, tabOn);
+    apply(track::kMetronome, metronome_);
+}
+
+void Controller::setMode(PlaybackMode m) {
+    mode_ = m;
+    abTab_ = false;
+    applyTrackStates();
+    emit playbackSettingsChanged();
+}
+
+void Controller::setLoopRange(std::optional<std::pair<double, double>> r) {
+    if (r && r->second - r->first < 0.05) r.reset();
+    loop_ = r;
+    if (r) transport_->setLoop(songToTransport(r->first), songToTransport(r->second));
+    else transport_->clearLoop();
+    if (r && !loopEnabled_) setLoopEnabled(true);
+    emit playbackSettingsChanged();
+}
+
+void Controller::setLoopEnabled(bool on) {
+    loopEnabled_ = on;
+    transport_->setLoopEnabled(on);
+    emit playbackSettingsChanged();
+}
+
+void Controller::setMetronome(bool on) {
+    metronome_ = on;
+    applyTrackStates();
+    emit playbackSettingsChanged();
+}
+
+void Controller::setTrackGain(const std::string& t, float g) {
+    prefs_[t].gain = g;
+    applyTrackStates();
+}
+float Controller::trackGain(const std::string& t) const { return prefs_.count(t) ? prefs_.at(t).gain : 1.f; }
+void Controller::setTrackMuted(const std::string& t, bool m) {
+    prefs_[t].muted = m;
+    applyTrackStates();
+    emit playbackSettingsChanged();
+}
+bool Controller::trackMuted(const std::string& t) const { return prefs_.count(t) && prefs_.at(t).muted; }
+void Controller::setTrackSoloed(const std::string& t, bool s) {
+    prefs_[t].soloed = s;
+    applyTrackStates();
+    emit playbackSettingsChanged();
+}
+bool Controller::trackSoloed(const std::string& t) const { return prefs_.count(t) && prefs_.at(t).soloed; }
+
+void Controller::setSpeed(double speed) {
+    speed = std::clamp(speed, 0.25, 1.5);
+    if (std::abs(speed - speed_) < 1e-6) return;
+    const double song = positionS_;
+    const bool wasPlaying = isPlaying();
+    pause();
+    speed_ = speed;
+    if (originalOut_) startStretch();
+    startTabRender();
+    setLoopRange(loop_);
+    seek(song);
+    if (wasPlaying) play();
+    emit playbackSettingsChanged();
+}
+
+QStringList Controller::voiceNames() const {
+    QStringList out;
+    for (const VoiceEntry& v : voices_) out << QString::fromStdString(v.name);
+    return out;
+}
+
+QString Controller::soundFontPath() {
+    return QDir(QCoreApplication::applicationDirPath()).filePath("soundfonts/GeneralUser-GS.sf2");
+}
+
+void Controller::setVoice(int voiceIndex) {
+    SoundSettings s = sound_;
+    s.profile = voiceIndex;
+    setSound(s);
+}
+
+void Controller::setSound(const SoundSettings& in) {
+    SoundSettings s = in;
+    s.profile = std::clamp(s.profile, 0, static_cast<int>(voices_.size()) - 1);
+    if (s == sound_) return;
+    sound_ = s;
+    QSettings q;
+    q.setValue("playback/voiceName", QString::fromStdString(voices_[static_cast<size_t>(s.profile)].name));
+    q.setValue("playback/tone", s.tone.tone);
+    q.setValue("playback/attack", s.tone.attack);
+    q.setValue("playback/body", s.tone.body);
+    q.setValue("playback/variation", s.tone.variation);
+    q.setValue("playback/dynamics", s.tone.dynamics);
+    q.setValue("playback/sustain", s.tone.sustain);
+    q.setValue("playback/detune", s.tone.detune);
+    q.setValue("playback/strum", s.tone.strum);
+    q.setValue("playback/timing", s.tone.timing);
+    q.setValue("playback/reverbMix", s.reverb.mix);
+    q.setValue("playback/reverbSize", s.reverb.size);
+    q.setValue("playback/reverbDamping", s.reverb.damping);
+    q.setValue("playback/reverbPreDelay", s.reverb.preDelayMs);
+    q.setValue("playback/reverbWidth", s.reverb.width);
+    soundDebounce_.start();
+    emit playbackSettingsChanged();
+}
+
+QString Controller::audioDeviceDescription() const {
+    if (!output_.isOpen()) return tr("No audio output (%1)").arg(QString::fromStdString(output_.error()));
+    return QString::fromStdString(output_.info().describe());
+}
+
+void Controller::startStretch() {
+    if (!originalOut_) return;
+    if (stretchCancel_) stretchCancel_->store(true);
+    if (std::abs(speed_ - 1.0) < 1e-6) {
+        transport_->setTrack(track::kOriginal, originalOut_);
+        return;
+    }
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    stretchCancel_ = cancel;
+    const uint64_t gen = ++stretchGeneration_;
+    const double speed = speed_;
+    const int rate = outRate_;
+    auto src = originalOut_;
+    setBusy("stretch", true, tr("Preparing original at %1 %…").arg(std::lround(speed * 100)));
+    workers_.run([this, src, speed, rate, cancel, gen] {
+        auto buf = std::make_shared<TrackBuffer>();
+        buf->channels = src->channels;
+        buf->samples = timeStretch(src->samples, src->channels, rate, speed, cancel.get());
+        if (cancel->load()) return;
+        QMetaObject::invokeMethod(
+            this,
+            [this, buf, gen] {
+                if (gen != stretchGeneration_) return;
+                setBusy("stretch", false);
+                transport_->setTrack(track::kOriginal, buf);
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void Controller::scheduleTabRender() { renderDebounce_.start(); }
+
+void Controller::startTabRender() {
+    renderDebounce_.stop();
+    const uint64_t gen = ++tabGeneration_;
+    const TempoMap tempo = playbackTempo();
+    const Instrument inst = project_.instrument;
+    const std::vector<TabNote> notes = visibleNotes(project_);
+    const int rate = outRate_;
+    const SoundSettings sound = sound_;
+    const double total = durationS() / speed_ + 1.0;
+    soundDebounce_.stop();
+    setBusy("tab", true, tr("Rendering tab audio…"));
+    const VoiceEntry entry = voices_[static_cast<size_t>(std::clamp(sound.profile, 0, static_cast<int>(voices_.size()) - 1))];
+    workers_.run([this, gen, tempo, inst, notes, rate, sound, total, entry] {
+        auto tab = std::make_shared<TrackBuffer>();
+        tab->channels = 2;
+        bool fellBack = false;
+        if (!notes.empty()) {
+            std::shared_ptr<const SoundFont> font;
+            if (entry.sampled()) {
+                std::lock_guard lock(soundFontMutex_);
+                if (!soundFont_ && !soundFontFailed_) {
+                    try {
+                        soundFont_ = loadSoundFont(fspath(soundFontPath()));
+                    } catch (const std::exception&) {
+                        soundFontFailed_ = true;
+                    }
+                }
+                font = soundFont_;
+            }
+            std::unique_ptr<GuitarVoice> v = makeVoice(entry, font, rate, sound.tone);
+            if (!v) {
+                fellBack = true;
+                v = makeVoice(VoiceEntry{"", 0}, nullptr, rate, sound.tone);
+            }
+            const std::vector<float> mono =
+                renderPerformance(humanize(tabToPerformance(notes, inst, tempo), sound.tone), *v, inst.stringCount(), 0.0);
+            tab->samples = applyReverb(mono, rate, sound.reverb);
+        }
+        if (fellBack)
+            QMetaObject::invokeMethod(
+                this,
+                [this] {
+                    emit status(tr("The sampled guitars need soundfonts/GeneralUser-GS.sf2 "
+                                   "(tools/fetch_soundfont.sh); playing the built-in synth instead"),
+                                8000);
+                },
+                Qt::QueuedConnection);
+        auto click = std::make_shared<TrackBuffer>();
+        click->channels = 1;
+        click->samples = renderMetronome(tempo, total, rate);
+        QMetaObject::invokeMethod(
+            this,
+            [this, gen, tab, click] {
+                if (gen != tabGeneration_) return;
+                setBusy("tab", false);
+                if (tab->samples.empty()) transport_->removeTrack(track::kTab);
+                else transport_->setTrack(track::kTab, tab);
+                transport_->setTrack(track::kMetronome, click);
+                applyTrackStates();
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+// ------------------------------------------------------------------ export
+
+bool Controller::exportPdf(const QString& path, const PdfOptions& options, QString* error) {
+    try {
+        PdfOptions o = options;
+        o.appVersion = FL_VERSION;
+        const PdfResult r = fl::exportPdf(project_, fspath(path), o);
+        emit status(tr("Exported PDF: %1 bar(s) on %2 page(s)").arg(r.bars).arg(r.pages), 5000);
+        return true;
+    } catch (const std::exception& e) {
+        if (error) *error = QString::fromStdString(e.what());
+        return false;
+    }
+}
+
+bool Controller::exportMidi(const QString& path, QString* error) {
+    try {
+        fl::exportMidi(project_, fspath(path));
+        emit status(tr("Exported MIDI: %1").arg(QFileInfo(path).fileName()), 5000);
+        return true;
+    } catch (const std::exception& e) {
+        if (error) *error = QString::fromStdString(e.what());
+        return false;
+    }
+}
+
+// ------------------------------------------------------------------ autosave, recovery, recent files
+
+void Controller::autosaveNow() {
+    if (!autosaveDirty_ || !isDirty()) return;
+    try {
+        ProjectPackage pkg{project_, {}};
+        if (project_.audio && project_.audio->embedded) pkg.embeddedAudio = embeddedAudio_;
+        if (pkg.project.audio && pkg.project.audio->embedded && pkg.embeddedAudio.empty()) pkg.project.audio->embedded = false;
+        autosave_.save(pkg, filePath_ ? pathToUtf8(*filePath_) : std::string(), FL_VERSION);
+        autosaveDirty_ = false;
+    } catch (const std::exception& e) {
+        emit status(tr("Autosave failed: %1").arg(QString::fromStdString(e.what())), 6000);
+    }
+}
+
+bool Controller::recover(const RecoveryEntry& entry, QString* error) {
+    try {
+        ProjectPackage pkg = readProjectFile(entry.autosaveFile);
+        std::optional<std::filesystem::path> original;
+        if (!entry.originalPath.empty()) original = utf8ToPath(entry.originalPath);
+        std::vector<uint8_t> bytes = std::move(pkg.embeddedAudio);
+        Project p = std::move(pkg.project);
+        resetSession(Project{}, original);
+        // Make the recovered state an undoable, unsaved change on top of an empty session.
+        edit(tr("Recover autosave"), [&](Project& cur) { cur = p; });
+        AutosaveStore::remove(entry);
+        if (project_.audio) {
+            if (project_.audio->embedded && !bytes.empty()) {
+                embeddedAudio_ = bytes;
+                loadAudioAsync({}, std::move(bytes), false, tr("embedded audio"));
+            } else if (auto resolved = resolveAudioPath(project_, original ? *original : entry.autosaveFile)) {
+                loadAudioAsync(*resolved, {}, false, qpath(resolved->filename()));
+            } else if (!project_.audio->absolutePath.empty() &&
+                       std::filesystem::exists(utf8ToPath(project_.audio->absolutePath))) {
+                loadAudioAsync(utf8ToPath(project_.audio->absolutePath), {}, false, tr("audio"));
+            } else {
+                audioMissing_ = true;
+                emit audioChanged();
+            }
+        }
+        emit fileChanged();
+        emit status(tr("Recovered unsaved work from %1").arg(QString::fromStdString(entry.savedAt)), 8000);
+        return true;
+    } catch (const std::exception& e) {
+        if (error) *error = QString::fromStdString(e.what());
+        return false;
+    }
+}
+
+void Controller::markShutdownClean() { autosave_.discard(); }
+
+QStringList Controller::recentFiles() const {
+    QStringList out;
+    for (const QString& f : QSettings().value("recentFiles").toStringList())
+        if (QFileInfo::exists(f)) out << f;
+    return out;
+}
+
+void Controller::addRecentFile(const QString& path) {
+    QSettings s;
+    QStringList list = s.value("recentFiles").toStringList();
+    const QString abs = QFileInfo(path).absoluteFilePath();
+    list.removeAll(abs);
+    list.prepend(abs);
+    while (list.size() > 10) list.removeLast();
+    s.setValue("recentFiles", list);
+    emit recentFilesChanged();
+}
+
+void Controller::setBusy(const QString& key, bool on, const QString& text) {
+    if (on) busy_[key] = text;
+    else busy_.erase(key);
+    emit busyChanged(busy_.empty() ? QString() : busy_.begin()->second);
+}
+
+}  // namespace fl::ui
+
+namespace fl::ui {
+
+void Controller::previewNote(int pitch, FretPosition position) {
+    if (!output_.isOpen() || voices_.empty()) return;
+    const VoiceEntry entry = voices_[static_cast<size_t>(std::clamp(sound_.profile, 0, static_cast<int>(voices_.size()) - 1))];
+    std::shared_ptr<const SoundFont> font;
+    {
+        std::lock_guard lock(soundFontMutex_);  // loaded by the first tab render; the synth until then
+        font = soundFont_;
+    }
+    std::unique_ptr<GuitarVoice> v = makeVoice(entry, font, outRate_, sound_.tone);
+    if (!v) v = makeVoice(VoiceEntry{"", 0}, nullptr, outRate_, sound_.tone);
+    PerformanceNote n;
+    n.pitch = pitch;
+    n.string = position.string;
+    n.fret = position.fret;
+    n.durationS = 0.45;
+    n.velocity = 0.75;
+    std::vector<float> mono = v->renderNote(n, project_.instrument.stringCount());
+    mono.resize(std::min(mono.size(), static_cast<size_t>(0.9 * outRate_)));
+    for (size_t i = 0; i < mono.size(); ++i) {  // fade out the tail
+        const double left = static_cast<double>(mono.size() - i) / (0.1 * outRate_);
+        if (left < 1.0) mono[i] *= static_cast<float>(left);
+    }
+    auto buf = std::make_shared<TrackBuffer>();
+    buf->channels = 1;
+    buf->samples = std::move(mono);
+    transport_->playPreview(buf, trackGain(track::kTab));
+}
+
+}  // namespace fl::ui

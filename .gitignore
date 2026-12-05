@@ -1,0 +1,30 @@
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+# Local spike outputs and downloaded third-party archives
+research/spikes/out/
+research/spikes/_downloads/
+# Local test audio that is not part of the repo
+*.local.wav
+.toolchain/
+build-release/
+*.log
+# Benchmark media (downloaded with benchmark/fetch_media.sh, not redistributed)
+benchmark/media/
+benchmark/out/
+# Model evaluation (research/model_eval): third-party code, weights, datasets, outputs
+research/model_eval/_ext/
+research/model_eval/_weights/
+research/model_eval/_data/
+research/model_eval/_out/
+research/model_eval/*/.venv/
+# The guitar model (about 99 MB) is created locally by tools/fetch_guitar_model.sh
+resources/models/guitar_gaps.onnx
+# The SoundFont (32 MB) is installed locally by tools/fetch_soundfont.sh
+resources/soundfonts/*.sf2

@@ -1,0 +1,116 @@
+#pragma once
+// Page layout and engraving of tablature on A4 pages.
+//
+// One implementation serves both the PDF export and the on-screen page view, so
+// the page view shows exactly what will be printed. Layout units are millimetres
+// on an A4 page (210 x 297). Painting scales them to any device.
+//
+// Engraving follows common printed-tab conventions: six lines with a TAB clef,
+// fret numbers knocked out of the lines, stems/beams/flags below the staff,
+// bar numbers, h/p slurs with a letter, slide lines, bend arrows ("full", "1/2"),
+// natural harmonics as <12> and "let ring" with a dashed extender.
+
+#include <QColor>
+#include <functional>
+#include <optional>
+#include <vector>
+
+#include "core/project.h"
+#include "tab/rhythm.h"
+
+class QPainter;
+
+namespace fl {
+
+struct LayoutOptions {
+    int firstBar = 0;  // 0-based, inclusive
+    int lastBar = -1;  // inclusive; -1 = last bar
+    bool header = true;
+};
+
+struct EngraveStyle {
+    QColor paper{255, 255, 255};
+    QColor ink{0, 0, 0};
+    QColor staff{70, 70, 70};
+    QColor muted{90, 90, 90};
+    QColor faint{120, 120, 120};
+    QColor pageBorder{0, 0, 0, 0};          // transparent = no border
+    std::function<QColor(const TabNote&)> noteInk;        // default: ink
+    std::function<QColor(const TabNote&)> noteHighlight;  // box behind the number; transparent = none
+};
+
+class TabLayout {
+public:
+    static constexpr double kPageW = 210.0, kPageH = 297.0;
+
+    // notes: the notes to engrave (any order; typically visibleNotes(project)).
+    TabLayout(const Project& project, std::vector<TabNote> notes, const LayoutOptions& options = {});
+
+    int pageCount() const { return static_cast<int>(pages_.size()); }
+    int barCount() const { return static_cast<int>(measureIdx_.size()); }
+    int systemCount() const { return static_cast<int>(systems_.size()); }
+    const std::vector<TabNote>& notes() const { return notes_; }
+
+    // Paints one page with its top-left at the painter origin; pxPerMm scales mm to device units.
+    void paintPage(QPainter& p, int page, double pxPerMm, const EngraveStyle& style) const;
+
+    struct NoteBox {
+        size_t note = 0;  // index into notes()
+        int page = 0;
+        double x = 0, y = 0;  // centre (mm)
+        double w = 0;         // width of the number (mm)
+    };
+    const std::vector<NoteBox>& noteBoxes() const { return boxes_; }
+
+    struct PagePos {
+        int page = 0;
+        double x = 0, y = 0;         // mm
+        double top = 0, bottom = 0;  // staff top/bottom of the system (mm)
+    };
+    // Where a musical position lies on the pages (interpolated between events).
+    std::optional<PagePos> position(double ticks, int string = 1) const;
+    // Musical position (ticks, not snapped) and string under a point on a page.
+    std::optional<std::pair<double, int>> hit(int page, double xMm, double yMm, double* rowEndTicks = nullptr) const;
+
+    double lineSpacing() const { return kLine; }
+
+private:
+    static constexpr double kLine = 2.4;  // string spacing (mm)
+
+    struct LaidEvent {
+        size_t event = 0;  // index in the measure
+        double x = 0;      // stem/number centre
+    };
+    struct LaidMeasure {
+        size_t measure = 0;  // index into measures_
+        double x0 = 0, x1 = 0;
+        std::vector<LaidEvent> events;
+    };
+    struct System {
+        int page = 0;
+        double top = 0;  // staff top (mm)
+        double x0 = 0, xEnd = 0, contentX = 0;
+        bool showTimeSig = false;
+        bool last = false;
+        std::vector<LaidMeasure> measures;
+    };
+    struct Page {
+        std::vector<size_t> systems;
+    };
+
+    void layout(const LayoutOptions& o);
+    double staffH() const { return kLine * (strings_ - 1); }
+
+    Project meta_;  // title, instrument and tempo of the engraved project
+    std::vector<TabNote> notes_;
+    std::vector<Measure> measures_;
+    std::vector<size_t> measureIdx_;
+    std::vector<System> systems_;
+    std::vector<Page> pages_;
+    std::vector<NoteBox> boxes_;
+    int strings_ = 6;
+    int firstBar_ = 0, lastBar_ = 0;
+    bool header_ = true;
+};
+
+}  // namespace fl

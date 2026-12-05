@@ -1,0 +1,400 @@
+#include "gui/page_view.h"
+
+#include <QContextMenuEvent>
+#include <QKeyEvent>
+#include <QMenu>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QWheelEvent>
+#include <algorithm>
+#include <cmath>
+
+#include "app/editing.h"
+#include "core/pitch.h"
+#include "export/tab_layout.h"
+#include "gui/controller.h"
+#include "gui/tab_editor.h"
+#include "gui/theme.h"
+
+namespace fl::ui {
+
+namespace {
+constexpr double kGap = 24.0;  // pixels between pages
+constexpr double kTop = 20.0;
+}  // namespace
+
+PageView::PageView(Controller* c, TabEditor* editor, QWidget* parent) : QWidget(parent), c_(c), ed_(editor) {
+    setFocusPolicy(Qt::StrongFocus);
+    setMouseTracking(true);
+    setAttribute(Qt::WA_OpaquePaintEvent);
+    connect(c_, &Controller::projectChanged, this, &PageView::rebuild);
+    connect(c_, &Controller::selectionChanged, this, qOverload<>(&QWidget::update));
+    connect(c_, &Controller::highlightChanged, this, qOverload<>(&QWidget::update));
+    connect(ed_, &TabEditor::caretChanged, this, qOverload<>(&QWidget::update));
+    connect(ed_, &TabEditor::ensureVisible, this, [this](Tick t) {
+        if (isVisible()) showTick(t);
+    });
+    connect(c_, &Controller::positionChanged, this, [this](double s) {
+        update();
+        if (!follow_ || !c_->isPlaying() || !layout_ || !isVisible()) return;
+        const auto pos = layout_->position(c_->project().tempoMap.secondsToTicks(s));
+        if (!pos) return;
+        if (pos->page != lastPlayPage_ || std::abs(pos->top - lastPlayTop_) > 0.1) {
+            lastPlayPage_ = pos->page;
+            lastPlayTop_ = pos->top;
+            const QPointF a = toWidget(pos->page, 0, pos->top - 12);
+            const QPointF b = toWidget(pos->page, TabLayout::kPageW, pos->bottom + 40);
+            emit requestVisible(QRectF(a, b).toRect());
+        }
+    });
+    rebuild();
+}
+
+PageView::~PageView() = default;
+
+void PageView::rebuild() {
+    layout_ = std::make_unique<TabLayout>(c_->project(), visibleNotes(c_->project()));
+    updateGeometry();
+    resize(sizeHint());
+    update();
+}
+
+double PageView::pxPerMm() const { return zoomPercent_ / 100.0 * 96.0 / 25.4; }
+
+QSize PageView::sizeHint() const {
+    const int pages = layout_ ? std::max(1, layout_->pageCount()) : 1;
+    const double w = TabLayout::kPageW * pxPerMm() + 2 * kGap;
+    const double h = kTop + pages * (TabLayout::kPageH * pxPerMm() + kGap);
+    return QSize(static_cast<int>(w), static_cast<int>(h));
+}
+
+void PageView::setPaper(bool paper) {
+    paper_ = paper;
+    update();
+}
+
+void PageView::setZoom(double percent) {
+    percent = std::clamp(percent, 40.0, 250.0);
+    if (std::abs(percent - zoomPercent_) < 0.01) return;
+    zoomPercent_ = percent;
+    updateGeometry();
+    resize(sizeHint());
+    update();
+    emit zoomChanged(zoomPercent_);
+}
+
+void PageView::fitWidth(int viewportWidth) {
+    const double mm = TabLayout::kPageW;
+    setZoom(std::max(40.0, (viewportWidth - 2 * kGap - 4) / mm / (96.0 / 25.4) * 100.0));
+}
+
+QRectF PageView::pageRect(int page) const {
+    const double w = TabLayout::kPageW * pxPerMm(), h = TabLayout::kPageH * pxPerMm();
+    const double x = std::max(kGap, (width() - w) / 2);
+    return QRectF(x, kTop + page * (h + kGap), w, h);
+}
+
+QPointF PageView::toWidget(int page, double xMm, double yMm) const {
+    const QRectF r = pageRect(page);
+    return {r.left() + xMm * pxPerMm(), r.top() + yMm * pxPerMm()};
+}
+
+int PageView::pageAt(QPointF pos, QPointF* mm) const {
+    if (!layout_) return -1;
+    for (int pg = 0; pg < layout_->pageCount(); ++pg) {
+        const QRectF r = pageRect(pg);
+        if (r.adjusted(0, 0, 0, kGap).contains(pos)) {
+            if (mm) *mm = QPointF((pos.x() - r.left()) / pxPerMm(), (pos.y() - r.top()) / pxPerMm());
+            return pg;
+        }
+    }
+    return -1;
+}
+
+QRectF PageView::noteRectWidget(size_t i) const {
+    const auto& b = layout_->noteBoxes()[i];
+    const QPointF c = toWidget(b.page, b.x, b.y);
+    const double w = (b.w + 1.0) * pxPerMm(), h = 2.6 * pxPerMm();
+    return QRectF(c.x() - w / 2, c.y() - h / 2, w, h);
+}
+
+const TabNote* PageView::noteAt(QPointF pos) const {
+    if (!layout_) return nullptr;
+    for (size_t i = 0; i < layout_->noteBoxes().size(); ++i)
+        if (noteRectWidget(i).adjusted(-2, -1, 2, 1).contains(pos))
+            return findNote(c_->project(), layout_->notes()[layout_->noteBoxes()[i].note].id);
+    return nullptr;
+}
+
+std::optional<std::pair<Tick, int>> PageView::caretAt(QPointF pos) const {
+    if (!layout_ || layout_->pageCount() == 0) return std::nullopt;
+    // Clicks in the grey area beside a page count as the page's margin: left of a row
+    // puts the caret at the row's start, right of it at its last position.
+    const QRectF r0 = pageRect(0);
+    pos.setX(std::clamp(pos.x(), r0.left() + 1.0, r0.right() - 1.0));
+    QPointF mm;
+    const int pg = pageAt(pos, &mm);
+    if (pg < 0) return std::nullopt;
+    double rowEnd = 0;
+    const auto h = layout_->hit(pg, mm.x(), mm.y(), &rowEnd);
+    if (!h) return std::nullopt;
+    const Tick g = gridTicks(c_->project().settings.grid);
+    Tick t = std::max<Tick>(0, static_cast<Tick>(std::floor(h->first / static_cast<double>(g) + 0.5)) * g);
+    // The end of a row is the start of the next one: stay on the clicked row.
+    if (t >= static_cast<Tick>(rowEnd) && rowEnd > g) t = static_cast<Tick>(rowEnd) - g;
+    return std::make_pair(t, h->second);
+}
+
+bool PageView::playheadHit(QPointF pos) const {
+    if (!layout_) return false;
+    const auto p = layout_->position(c_->project().tempoMap.secondsToTicks(c_->positionS()));
+    if (!p) return false;
+    const QPointF a = toWidget(p->page, p->x, p->top - 4.5), b = toWidget(p->page, p->x, p->bottom + 2.0);
+    return std::abs(pos.x() - a.x()) <= 5 && pos.y() >= a.y() - 4 && pos.y() <= b.y() && !noteAt(pos);
+}
+
+void PageView::showTick(Tick t) {
+    if (!layout_) return;
+    const auto p = layout_->position(static_cast<double>(t), ed_->caretString());
+    if (!p) return;
+    const QPointF a = toWidget(p->page, p->x - 15, p->top - 10), b = toWidget(p->page, p->x + 15, p->bottom + 14);
+    emit requestVisible(QRectF(a, b).toRect());
+}
+
+// ------------------------------------------------------------------ painting
+
+void PageView::paintEvent(QPaintEvent* ev) {
+    const Palette& pal = colors();
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setRenderHint(QPainter::TextAntialiasing);
+    p.fillRect(rect(), paper_ ? pal.backdrop : pal.window);
+    if (!layout_) return;
+    const Project& proj = c_->project();
+
+    EngraveStyle st;
+    if (!paper_) {
+        st.paper = pal.surface;
+        st.ink = pal.text;
+        st.staff = pal.staffLine;
+        st.muted = pal.textMuted;
+        st.faint = pal.textFaint;
+    }
+    const auto& sel = c_->selection();
+    const double play = c_->positionS();
+    const bool playing = c_->isPlaying();
+    st.noteInk = [&](const TabNote& n) {
+        if (sel.count(n.id)) return paper_ ? QColor(0, 0, 0) : pal.onAccent;
+        if (n.source != NoteSource::Detected) return paper_ ? QColor(30, 90, 170) : pal.edited;
+        if (n.confidence >= 0.85) return st.ink;
+        const QColor c = confidenceColor(n.confidence);
+        return paper_ ? c.darker(140) : c;
+    };
+    st.noteHighlight = [&](const TabNote& n) {
+        if (sel.count(n.id)) return pal.accent;
+        if (c_->highlightHard() && c_->isHard(n.id)) {
+            QColor warn = pal.record;  // hard to play as written
+            warn.setAlpha(paper_ ? 70 : 95);
+            return warn;
+        }
+        const double ns = proj.tempoMap.ticksToSeconds(static_cast<double>(n.startTick));
+        const double ne = proj.tempoMap.ticksToSeconds(static_cast<double>(n.endTick()));
+        if ((playing || play > 0) && play >= ns && play < ne) return paper_ ? QColor(255, 222, 160) : pal.playingBg;
+        return QColor(0, 0, 0, 0);
+    };
+
+    for (int pg = 0; pg < layout_->pageCount(); ++pg) {
+        const QRectF r = pageRect(pg);
+        if (!r.intersects(ev->rect())) continue;
+        p.fillRect(r.translated(3, 3), QColor(0, 0, 0, 70));  // drop shadow
+        p.save();
+        p.translate(r.topLeft());
+        p.setClipRect(QRectF(0, 0, r.width(), r.height()));
+        layout_->paintPage(p, pg, pxPerMm(), st);
+        p.restore();
+    }
+
+    // Caret
+    if (hasFocus() && sel.empty()) {
+        if (const auto c = layout_->position(static_cast<double>(ed_->caretTick()), ed_->caretString())) {
+            const QPointF w = toWidget(c->page, c->x, c->y);
+            const double s = pxPerMm();
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(pal.accent, 1.4, Qt::DashLine));
+            p.drawRoundedRect(QRectF(w.x() - 1.3 * s, w.y() - 1.4 * s, 2.6 * s, 2.8 * s), 2, 2);
+            if (!ed_->digitBuffer().isEmpty()) {
+                p.setPen(pal.accent);
+                p.setFont(uiFont(9, true));
+                p.drawText(QRectF(w.x() - 10, w.y() - 3.8 * s, 20, 2 * s), Qt::AlignCenter, ed_->digitBuffer());
+            }
+        }
+    }
+    // Where a click would put the caret (faint), so you can aim before clicking.
+    if (hover_ && drag_ == Drag::None) {
+        if (const auto c = layout_->position(static_cast<double>(hover_->first), hover_->second)) {
+            const QPointF w = toWidget(c->page, c->x, c->y);
+            const double s = pxPerMm();
+            QColor faint = pal.accent;
+            faint.setAlpha(110);
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(faint, 1.1, Qt::DotLine));
+            p.drawRoundedRect(QRectF(w.x() - 1.3 * s, w.y() - 1.4 * s, 2.6 * s, 2.8 * s), 2, 2);
+        }
+    }
+    // Playhead inside the current system
+    if (const auto ph = layout_->position(proj.tempoMap.secondsToTicks(play))) {
+        const QPointF a = toWidget(ph->page, ph->x, ph->top - 4.0), b = toWidget(ph->page, ph->x, ph->bottom + 1.5);
+        p.setPen(QPen(pal.accent, drag_ == Drag::Playhead ? 2.2 : 1.6));
+        p.drawLine(a, b);
+        p.setPen(Qt::NoPen);
+        p.setBrush(pal.accent);
+        p.drawPolygon(QPolygonF({{a.x() - 5, a.y() - 4}, {a.x() + 5, a.y() - 4}, {a.x(), a.y() + 3}}));
+    }
+    if (drag_ == Drag::Rubber) {
+        QColor fill = pal.accent;
+        fill.setAlpha(40);
+        p.setBrush(fill);
+        p.setPen(QPen(pal.accent, 1));
+        p.drawRect(rubber_);
+    }
+    if (proj.notes.empty()) {
+        p.setPen(QColor(120, 120, 120));
+        p.setFont(uiFont(10));
+        const QRectF r = pageRect(0);
+        p.drawText(QRectF(r.left(), r.top() + 60 * pxPerMm(), r.width(), 30), Qt::AlignCenter,
+                   tr("Empty page - click on a staff line and type fret numbers, or analyze a recording."));
+    }
+}
+
+// ------------------------------------------------------------------ mouse & keys
+
+void PageView::mousePressEvent(QMouseEvent* e) {
+    setFocus();
+    if (e->button() != Qt::LeftButton) return;
+    pressPos_ = e->position();
+    const bool ctrl = e->modifiers() & Qt::ControlModifier, shift = e->modifiers() & Qt::ShiftModifier;
+    if (playheadHit(pressPos_)) {
+        drag_ = Drag::Playhead;
+        return;
+    }
+    toggleNote_.clear();
+    rubberBase_ = (ctrl || shift) ? c_->selection() : IdSet{};
+    const TabNote* n = noteAt(pressPos_);
+    if (n && !ctrl) {
+        ed_->selectNote(n->id, shift, false);
+        drag_ = Drag::None;
+        return;
+    }
+    // Empty space, or Ctrl on a note: a rectangle selects (Ctrl/Shift add); a Ctrl+click
+    // without dragging toggles the note.
+    if (n) {
+        toggleNote_ = n->id;
+    } else {
+        if (!ctrl && !shift) c_->clearSelection();
+        if (const auto c = caretAt(pressPos_)) ed_->setCaret(c->first, c->second);
+    }
+    drag_ = Drag::Rubber;
+    rubber_ = QRectF(pressPos_, pressPos_);
+    update();
+}
+
+void PageView::mouseMoveEvent(QMouseEvent* e) {
+    if (drag_ == Drag::None) {
+        const TabNote* n = noteAt(e->position());
+        setCursor(n ? Qt::PointingHandCursor : playheadHit(e->position()) ? Qt::SizeHorCursor : Qt::IBeamCursor);
+        if (n)
+            setToolTip(QString("%1 - string %2 fret %3 - confidence %4 %")
+                           .arg(QString::fromStdString(noteName(n->pitch)))
+                           .arg(n->position.string)
+                           .arg(n->position.fret)
+                           .arg(std::lround(n->confidence * 100)) +
+                       c_->difficultyText(n->id));
+        else
+            setToolTip({});
+        const auto h = n ? std::nullopt : caretAt(e->position());
+        if (h != hover_) {
+            hover_ = h;
+            update();
+        }
+        return;
+    }
+    if (drag_ == Drag::Playhead) {
+        QPointF mm;
+        const int pg = pageAt(e->position(), &mm);
+        if (pg >= 0)
+            if (const auto h = layout_->hit(pg, mm.x(), mm.y()))
+                c_->seek(std::max(0.0, c_->project().tempoMap.ticksToSeconds(h->first)));
+        return;
+    }
+    rubber_ = QRectF(pressPos_, e->position()).normalized();
+    if (rubber_.width() > 3 || rubber_.height() > 3) {
+        IdSet ids = rubberBase_;
+        for (size_t i = 0; i < layout_->noteBoxes().size(); ++i)
+            if (rubber_.intersects(noteRectWidget(i))) ids.insert(layout_->notes()[layout_->noteBoxes()[i].note].id);
+        c_->select(ids, ids.empty() ? std::string() : *ids.begin());
+    }
+    update();
+}
+
+void PageView::mouseReleaseEvent(QMouseEvent* e) {
+    if (e->button() != Qt::LeftButton) return;
+    if (drag_ == Drag::Rubber && rubber_.width() <= 3 && rubber_.height() <= 3) {
+        if (!toggleNote_.empty()) {
+            ed_->selectNote(toggleNote_, false, true);  // Ctrl+click toggles the note
+        } else if (!c_->isPlaying()) {
+            if (const auto c = caretAt(pressPos_))
+                c_->seek(c_->project().tempoMap.ticksToSeconds(static_cast<double>(c->first)));
+        }
+    }
+    toggleNote_.clear();
+    drag_ = Drag::None;
+    update();
+}
+
+void PageView::mouseDoubleClickEvent(QMouseEvent* e) {
+    if (e->button() != Qt::LeftButton || noteAt(e->position())) return;
+    if (const auto c = caretAt(e->position())) ed_->addNoteAt(c->first, c->second);
+    drag_ = Drag::None;
+}
+
+void PageView::keyPressEvent(QKeyEvent* e) {
+    if (!ed_->handleKey(e)) QWidget::keyPressEvent(e);
+}
+
+void PageView::contextMenuEvent(QContextMenuEvent* e) {
+    const TabNote* hit = noteAt(e->pos());
+    if (hit && !c_->selection().count(hit->id)) ed_->selectNote(hit->id, false, false);
+    if (!hit)
+        if (const auto c = caretAt(e->pos())) ed_->setCaret(c->first, c->second);
+    QMenu m(this);
+    ed_->fillContextMenu(m, hit);
+    m.exec(e->globalPos());
+}
+
+void PageView::wheelEvent(QWheelEvent* e) {
+    if (ed_->velocityWheel(noteAt(e->position()), e)) {
+        endAltWheel(this, e);
+        e->accept();
+        return;
+    }
+    if (e->modifiers() & Qt::ControlModifier) {
+        setZoom(zoomPercent_ * std::pow(1.0012, e->angleDelta().y()));
+        e->accept();
+        return;
+    }
+    e->ignore();  // let the scroll area scroll
+}
+
+void PageView::focusInEvent(QFocusEvent*) { update(); }
+void PageView::leaveEvent(QEvent*) {
+    if (hover_) {
+        hover_.reset();
+        update();
+    }
+}
+void PageView::focusOutEvent(QFocusEvent*) {
+    ed_->clearDigits();
+    update();
+}
+
+}  // namespace fl::ui
