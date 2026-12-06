@@ -13,6 +13,7 @@
 #include "core/pitch.h"
 #include "export/tab_layout.h"
 #include "gui/controller.h"
+#include "gui/recorder.h"
 #include "gui/tab_editor.h"
 #include "gui/theme.h"
 
@@ -31,6 +32,11 @@ PageView::PageView(Controller* c, TabEditor* editor, QWidget* parent) : QWidget(
     connect(c_, &Controller::selectionChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::highlightChanged, this, qOverload<>(&QWidget::update));
     connect(ed_, &TabEditor::caretChanged, this, qOverload<>(&QWidget::update));
+    // The live notes of a take being recorded: the playhead's line, about ten times a second.
+    connect(c_->recorder(), &Recorder::liveUpdated, this, [this, n = 0]() mutable {
+        if (++n % 3 == 0) update(lastSysRect_.isNull() ? rect() : lastSysRect_);
+    });
+    connect(c_->recorder(), &Recorder::stateChanged, this, qOverload<>(&QWidget::update));
     connect(ed_, &TabEditor::ensureVisible, this, [this](Tick t) {
         if (isVisible()) showTick(t);
     });
@@ -261,6 +267,23 @@ void PageView::paintEvent(QPaintEvent* ev) {
         p.setPen(Qt::NoPen);
         p.setBrush(pal.accent);
         p.drawPolygon(QPolygonF({{a.x() - 5, a.y() - 4}, {a.x() + 5, a.y() - 4}, {a.x(), a.y() + 3}}));
+    }
+    // While recording: the notes heard so far, red outlines on their strings.
+    if (c_->recorder()->active()) {
+        const double s = pxPerMm();
+        p.setFont(uiFont(8, true));
+        for (const LiveNote& n : c_->recorder()->liveNotes()) {
+            const auto pos = layout_->position(proj.tempoMap.secondsToTicks(n.onsetS), n.position.string);
+            if (!pos) continue;
+            const QPointF w = toWidget(pos->page, pos->x, pos->y);
+            const QRectF r(w.x() - 1.4 * s, w.y() - 1.3 * s, 2.8 * s, 2.6 * s);
+            if (!r.intersects(ev->rect())) continue;
+            p.setBrush(st.paper);
+            p.setPen(QPen(pal.record, 1.2));
+            p.drawRoundedRect(r, 2, 2);
+            p.setPen(pal.record);
+            p.drawText(r, Qt::AlignCenter, QString::number(n.position.fret));
+        }
     }
     if (drag_ == Drag::Rubber) {
         QColor fill = pal.accent;

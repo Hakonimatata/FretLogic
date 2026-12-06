@@ -10,6 +10,23 @@ New entries go under **Unreleased**. `build.cmd release X.Y.Z` turns that headin
 
 ## Unreleased
 
+### Recording in the timeline
+- The Record window is gone: recording happens in the timeline. Arm a lane with the ring in its gutter (or leave it: a new lane), press the record button in the transport bar (Ctrl+Shift+N), and play after the count-in.
+- The take's waveform grows in its lane and the notes you play appear in the tab and the page view (red outlines) while you record.
+- Space, Stop or the record button keeps the take as a clip from where you started, over what the armed lane had there or on a new lane. One Ctrl+Z removes it. Esc throws it away.
+- The arrow on the record button holds the input, channel, boost with a level meter, count-in (off, 1 or 2 bars), play along and *Analyze the take when it is done*.
+
+### Playback
+- An imported file plays sooner: resampling is about 4× faster and clip edits no longer resample the audio again. While audio loads, the play button shows a turning ring, and Play starts by itself once the audio is in.
+- Fixed: sound could go missing after a new project and an import (a lost track volume or mute, Hear Tab or A/B with no tab yet, an old loop range or speed change from the last project, an output device Windows had stopped).
+- A/B mode no longer shows an "Original" text that shifts the bar: the Original or Tab button lights up instead.
+
+### Editing
+- A slide (or hammer-on/pull-off) can always be removed: also when the note before it no longer fits or has gone, from the note it starts on, and by clicking the slide line or slur itself (it selects the note; press / or H).
+
+### PDF export
+- *Write repeated bars once, with repeat signs*: repeated passages print once between repeat signs with "3x", with first and second endings when the last bar differs. Optionally nearly alike bars (1 or 2 notes different) fold too, marked ≈. The dialog shows how many bars will print.
+
 ## 1.0.0 - 2026-12-06
 
 ### Piano roll and editing (FL Studio workflow)

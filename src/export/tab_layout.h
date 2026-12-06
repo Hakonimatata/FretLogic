@@ -8,7 +8,8 @@
 // Engraving follows common printed-tab conventions: six lines with a TAB clef,
 // fret numbers knocked out of the lines, stems/beams/flags below the staff,
 // bar numbers, h/p slurs with a letter, slide lines, bend arrows ("full", "1/2"),
-// natural harmonics as <12> and "let ring" with a dashed extender.
+// natural harmonics as <12> and "let ring" with a dashed extender. With condenseRepeats,
+// bars that print alike are written once between repeat signs (tab/repeats.h).
 
 #include <QColor>
 #include <functional>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "core/project.h"
+#include "tab/repeats.h"
 #include "tab/rhythm.h"
 
 class QPainter;
@@ -26,6 +28,8 @@ struct LayoutOptions {
     int firstBar = 0;  // 0-based, inclusive
     int lastBar = -1;  // inclusive; -1 = last bar
     bool header = true;
+    bool condenseRepeats = false;  // |: :| for bars that repeat (the PDF option)
+    int repeatTolerance = 0;       // notes a folded bar may differ in (0 = exactly alike)
 };
 
 struct EngraveStyle {
@@ -47,7 +51,9 @@ public:
     TabLayout(const Project& project, std::vector<TabNote> notes, const LayoutOptions& options = {});
 
     int pageCount() const { return static_cast<int>(pages_.size()); }
-    int barCount() const { return static_cast<int>(measureIdx_.size()); }
+    int barCount() const { return static_cast<int>(measureIdx_.size()); }  // printed bars
+    int songBarCount() const { return lastBar_ - firstBar_ + 1; }        // bars of the range played
+    const std::vector<PrintedBar>& printed() const { return printed_; }
     int systemCount() const { return static_cast<int>(systems_.size()); }
     const std::vector<TabNote>& notes() const { return notes_; }
 
@@ -83,6 +89,7 @@ private:
     };
     struct LaidMeasure {
         size_t measure = 0;  // index into measures_
+        PrintedBar bar;      // repeat signs and endings
         double x0 = 0, x1 = 0;
         std::vector<LaidEvent> events;
     };
@@ -105,6 +112,7 @@ private:
     std::vector<TabNote> notes_;
     std::vector<Measure> measures_;
     std::vector<size_t> measureIdx_;
+    std::vector<PrintedBar> printed_;  // parallel to measureIdx_
     std::vector<System> systems_;
     std::vector<Page> pages_;
     std::vector<NoteBox> boxes_;

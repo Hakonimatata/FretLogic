@@ -1,16 +1,27 @@
 #include "gui/transport_bar.h"
 
 #include <QButtonGroup>
+#include <QCheckBox>
+#include <QFormLayout>
+#include <QMenu>
+#include <QSlider>
+#include <QWidgetAction>
 #include <QComboBox>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QPainter>
+#include <QPixmap>
+#include <QTimer>
 #include <QSignalBlocker>
 #include <QStyle>
 #include <QToolButton>
+#include <algorithm>
 #include <cmath>
 
 #include "gui/controller.h"
 #include "gui/icons.h"
+#include "gui/motion.h"
+#include "gui/recorder.h"
 #include "gui/theme.h"
 #include "playback/karplus.h"
 
@@ -34,12 +45,178 @@ QToolButton* textButton(const QString& text, const QString& tip) {
     b->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     return b;
 }
+// The play button while audio loads: the play (or pause) symbol inside a turning ring.
+QIcon loadingIcon(const QString& base, int angle, bool pending) {
+    const qreal dpr = 2.0;
+    QPixmap pm(QSize(22, 22) * dpr);
+    pm.fill(Qt::transparent);
+    pm.setDevicePixelRatio(dpr);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    icon(base).paint(&p, QRect(5, 5, 12, 12));
+    QColor ring = pending ? colors().accent : colors().textMuted;
+    QColor track = ring;
+    track.setAlpha(50);
+    p.setPen(QPen(track, 2.0));
+    p.drawEllipse(QRectF(1.5, 1.5, 19, 19));
+    p.setPen(QPen(ring, 2.0, Qt::SolidLine, Qt::RoundCap));
+    p.drawArc(QRectF(1.5, 1.5, 19, 19), -angle * 16, 100 * 16);
+    return QIcon(pm);
+}
+
 QFrame* vline() {
     auto* f = new QFrame;
     f->setFixedWidth(1);
     f->setObjectName("vline");  // coloured by the theme
     return f;
 }
+
+// The input level in the record menu: a thin bar, red near clipping.
+class LevelMeter : public QWidget {
+public:
+    explicit LevelMeter(Recorder* r) : r_(r) {
+        setFixedHeight(8);
+        setMinimumWidth(160);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QRectF all = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        p.setPen(Qt::NoPen);
+        p.setBrush(colors().window);  // darker than the menu around it
+        p.drawRoundedRect(all, 3, 3);
+        // A dB scale (-60 ... 0 dB) reads like a mixer meter.
+        const float lv = r_->level();
+        const double db = lv > 1e-6f ? 20.0 * std::log10(lv) : -60.0;
+        const double f = std::clamp((db + 60.0) / 60.0, 0.0, 1.0);
+        QRectF bar = all;
+        bar.setWidth(all.width() * f);
+        p.setBrush(r_->clipping() ? colors().record : db > -6.0 ? colors().midConfidence : colors().accent);
+        p.drawRoundedRect(bar, 3, 3);
+    }
+
+private:
+    Recorder* r_;
+};
+
+// The record button's menu: input, channel, boost, level, count-in and where the take goes.
+// It sits in a QWidgetAction so the controls stay open while they are used.
+class RecordPanel : public QWidget {
+public:
+    explicit RecordPanel(Controller* c) : c_(c), r_(c->recorder()) {
+        auto* form = new QFormLayout(this);
+        form->setContentsMargins(12, 8, 12, 8);
+        form->setHorizontalSpacing(10);
+        form->setVerticalSpacing(6);
+        auto* title = new QLabel(tr("RECORD"));
+        title->setObjectName("subsection");
+        form->addRow(title);
+
+        target_ = new QComboBox;
+        target_->setToolTip(tr("The lane the take goes to. A lane with audio is recorded over from the playhead;\n"
+                               "you can also arm a lane with the circle at its left in the timeline."));
+        QObject::connect(target_, &QComboBox::activated, this, [this] {
+            const int want = target_->currentData().toInt();
+            if (r_->armedLane() != want) r_->armLane(want);
+        });
+        form->addRow(tr("Into"), target_);
+
+        device_ = new QComboBox;
+        device_->setMinimumWidth(220);
+        QObject::connect(device_, &QComboBox::activated, this, [this](int i) { r_->setInputDevice(i); });
+        form->addRow(tr("Input"), device_);
+
+        channel_ = new QComboBox;
+        channel_->addItem(tr("Both channels (mix)"), static_cast<int>(InputChannel::Mix));
+        channel_->addItem(tr("Left / input 1"), static_cast<int>(InputChannel::Left));
+        channel_->addItem(tr("Right / input 2"), static_cast<int>(InputChannel::Right));
+        channel_->setToolTip(tr("A guitar in input 1 of an audio interface is on the left channel only"));
+        QObject::connect(channel_, &QComboBox::activated, this,
+                         [this] { r_->setChannel(static_cast<InputChannel>(channel_->currentData().toInt())); });
+        form->addRow(tr("Channel"), channel_);
+
+        auto* boostRow = new QHBoxLayout;
+        boost_ = new QSlider(Qt::Horizontal);
+        boost_->setRange(0, 30);
+        boost_->setToolTip(tr("Boost a quiet input (a guitar straight into the interface). Red on the meter: too loud."));
+        boostText_ = new QLabel;
+        boostText_->setMinimumWidth(44);
+        QObject::connect(boost_, &QSlider::valueChanged, this, [this](int db) {
+            r_->setBoostDb(db);
+            boostText_->setText(tr("+%1 dB").arg(db));
+        });
+        boostRow->addWidget(boost_, 1);
+        boostRow->addWidget(boostText_);
+        form->addRow(tr("Boost"), boostRow);
+        meter_ = new LevelMeter(r_);
+        form->addRow(tr("Level"), meter_);
+        QObject::connect(r_, &Recorder::levelChanged, meter_, qOverload<>(&QWidget::update));
+
+        countIn_ = new QComboBox;
+        countIn_->addItem(tr("Off"), 0);
+        countIn_->addItem(tr("1 bar"), 1);
+        countIn_->addItem(tr("2 bars"), 2);
+        countIn_->setToolTip(tr("Clicks before the take starts at the playhead"));
+        QObject::connect(countIn_, &QComboBox::activated, this, [this] { r_->setCountInBars(countIn_->currentData().toInt()); });
+        form->addRow(tr("Count-in"), countIn_);
+
+        playAlong_ = new QCheckBox(tr("Hear the song while recording"));
+        QObject::connect(playAlong_, &QCheckBox::toggled, this, [this](bool on) { r_->setPlayAlong(on); });
+        form->addRow(playAlong_);
+        analyze_ = new QCheckBox(tr("Analyze the take when it is done"));
+        QObject::connect(analyze_, &QCheckBox::toggled, this, [this](bool on) { r_->setAnalyzeAfter(on); });
+        form->addRow(analyze_);
+        auto* hint = new QLabel(tr("Space stops and keeps the take, Esc throws it away. Ctrl+Z removes a kept take."));
+        hint->setObjectName("muted");
+        hint->setWordWrap(true);
+        form->addRow(hint);
+    }
+
+    void sync() {
+        {
+            const QSignalBlocker b(target_);
+            target_->clear();
+            target_->addItem(tr("Automatic: %1").arg(automaticText()), -1);
+            const int lanes = c_->laneCount();
+            for (int i = 0; i < lanes; ++i) target_->addItem(tr("%1 (record over)").arg(c_->laneName(i)), i);
+            target_->addItem(tr("A new lane"), lanes);
+            target_->setCurrentIndex(std::max(0, target_->findData(std::min(r_->armedLane(), lanes))));
+        }
+        {
+            const QSignalBlocker b(device_);
+            device_->clear();
+            const QStringList names = r_->inputDevices();
+            device_->addItems(names);
+            if (names.isEmpty()) device_->addItem(tr("No recording device found"));
+            device_->setCurrentIndex(std::clamp(r_->inputDevice(), 0, std::max(0, device_->count() - 1)));
+        }
+        const QSignalBlocker b1(channel_), b2(boost_), b3(countIn_), b4(playAlong_), b5(analyze_);
+        channel_->setCurrentIndex(channel_->findData(static_cast<int>(r_->channel())));
+        boost_->setValue(r_->boostDb());
+        boostText_->setText(tr("+%1 dB").arg(r_->boostDb()));
+        countIn_->setCurrentIndex(countIn_->findData(r_->countInBars()));
+        playAlong_->setChecked(r_->playAlong());
+        analyze_->setChecked(r_->analyzeAfter());
+        const bool idle = !r_->active();
+        for (QWidget* w : std::initializer_list<QWidget*>{target_, device_, channel_, countIn_}) w->setEnabled(idle);
+    }
+
+private:
+    QString automaticText() const {
+        // What the take does with nothing armed (targetText() follows the armed lane).
+        return c_->clips().empty() ? tr("the first lane") : tr("a new lane");
+    }
+
+    Controller* c_;
+    Recorder* r_;
+    QComboBox *target_, *device_, *channel_, *countIn_;
+    QSlider* boost_;
+    QLabel* boostText_;
+    LevelMeter* meter_;
+    QCheckBox *playAlong_, *analyze_;
+};
 }  // namespace
 
 TransportBar::TransportBar(Controller* c, QWidget* parent) : QFrame(parent), c_(c) {
@@ -55,8 +232,28 @@ TransportBar::TransportBar(Controller* c, QWidget* parent) : QFrame(parent), c_(
     connect(stop, &QToolButton::clicked, c_, &Controller::stop);
     loop_ = toolButton("loop", tr("Loop the selected range (L) — right-drag in the waveform to set it"), true);
     connect(loop_, &QToolButton::toggled, c_, &Controller::setLoopEnabled);
+    // Record into the timeline: the button records from the playhead, its arrow opens the
+    // input settings (no window of its own).
+    record_ = toolButton("record", QString());
+    record_->setObjectName("recordButton");
+    record_->setPopupMode(QToolButton::MenuButtonPopup);
+    auto* recordMenu = new QMenu(record_);
+    auto* recordPanel = new RecordPanel(c_);
+    auto* recordAction = new QWidgetAction(recordMenu);
+    recordAction->setDefaultWidget(recordPanel);
+    recordMenu->addAction(recordAction);
+    record_->setMenu(recordMenu);
+    connect(recordMenu, &QMenu::aboutToShow, this, [this, recordPanel] {
+        recordPanel->sync();
+        c_->recorder()->setMonitoring(true);  // the meter shows the input while the menu is open
+    });
+    connect(recordMenu, &QMenu::aboutToHide, this, [this] { c_->recorder()->setMonitoring(false); });
+    connect(record_, &QToolButton::clicked, c_->recorder(), &Recorder::toggle);
+    connect(c_->recorder(), &Recorder::stateChanged, this, &TransportBar::refreshRecord);
+    connect(c_->recorder(), &Recorder::armChanged, this, &TransportBar::refreshRecord);
     h->addWidget(play_);
     h->addWidget(stop);
+    h->addWidget(record_);
     h->addWidget(loop_);
     return_ = toolButton("return", tr("Return to start: stopping with Space puts the playhead back where playback "
                                       "started (as in FL Studio)"), true);
@@ -92,10 +289,6 @@ TransportBar::TransportBar(Controller* c, QWidget* parent) : QFrame(parent), c_(
         h->addWidget(modes_[i]);
     }
     connect(group, &QButtonGroup::idClicked, this, [this](int id) { c_->setMode(static_cast<PlaybackMode>(id)); });
-    hearing_ = new QLabel;
-    hearing_->setObjectName("hearing");
-    hearing_->hide();  // only in A/B mode
-    h->addWidget(hearing_);
     h->addWidget(vline());
 
     metronome_ = toolButton("metronome", tr("Metronome (Ctrl+K)"), true);
@@ -134,13 +327,64 @@ TransportBar::TransportBar(Controller* c, QWidget* parent) : QFrame(parent), c_(
     connect(c_, &Controller::analysisStarted, this, &TransportBar::refresh);
     connect(c_, &Controller::analysisFinished, this, &TransportBar::refresh);
     connect(c_, &Controller::positionChanged, this, &TransportBar::updatePosition);
+    spin_ = new QTimer(this);
+    spin_->setInterval(70);
+    connect(spin_, &QTimer::timeout, this, &TransportBar::updateLoading);
+    connect(c_, &Controller::busyChanged, this, &TransportBar::updateLoading);
     refresh();
     updatePosition(0);
 }
 
+void TransportBar::refreshRecord() {
+    const Recorder* r = c_->recorder();
+    const QString state = r->state() == Recorder::State::CountIn     ? QStringLiteral("countin")
+                          : r->state() == Recorder::State::Recording ? QStringLiteral("recording")
+                                                                     : QString();
+    if (record_->property("recording").toString() != state) {
+        record_->setProperty("recording", state);
+        record_->style()->unpolish(record_);
+        record_->style()->polish(record_);
+    }
+    if (r->active())
+        record_->setToolTip(tr("Recording into %1 - click, Space or Stop to keep the take, Esc to discard it")
+                                .arg(r->targetText()));
+    else
+        record_->setToolTip(tr("Record from the playhead into %1 (Ctrl+Shift+N)\n"
+                               "The arrow: input, boost, count-in and which lane")
+                                .arg(r->targetText()));
+}
+
+void TransportBar::updateLoading() {
+    const bool loading = c_->audioLoading() || c_->playPending();
+    const QString base = c_->isPlaying() ? "pause" : "play";
+    if (!loading) {
+        spin_->stop();
+        if (showingSpinner_) {
+            showingSpinner_ = false;
+            setIcon(play_, base);
+            play_->setToolTip(tr("Play / Pause (Space)"));
+        }
+        return;
+    }
+    showingSpinner_ = true;
+    if (motion::enabled()) {
+        if (!spin_->isActive()) spin_->start();
+        spinAngle_ = (spinAngle_ + 30) % 360;
+    } else {
+        spin_->stop();  // View > Animations off: a still ring
+        spinAngle_ = 90;
+    }
+    play_->setIcon(loadingIcon(base, spinAngle_, c_->playPending()));
+    const QString what = c_->busyText().isEmpty() ? tr("Loading audio…") : c_->busyText();
+    play_->setToolTip(c_->playPending() ? tr("%1\nPlayback starts by itself when it is ready (Space again: do not start)").arg(what)
+                                        : tr("%1\nPlay now plays what is ready; the rest joins when loaded").arg(what));
+}
+
 void TransportBar::refresh() {
     const bool playing = c_->isPlaying();
-    setIcon(play_, playing ? "pause" : "play");
+    refreshRecord();
+    if (!showingSpinner_) setIcon(play_, playing ? "pause" : "play");
+    updateLoading();
     {
         const QSignalBlocker b(loop_);
         loop_->setChecked(c_->loopEnabled());
@@ -157,18 +401,19 @@ void TransportBar::refresh() {
     for (int i = 0; i < 4; ++i) modes_[i]->setChecked(static_cast<int>(c_->mode()) == i);
     speed_->setCurrentIndex(speed_->findData(c_->speed()));
     if (speed_->currentIndex() < 0) speed_->setCurrentIndex(6);
-    if (c_->mode() == PlaybackMode::AB) {
-        const bool tab = c_->abHearingTab();
-        hearing_->setText(tab ? tr("▶ Tab") : tr("▶ Original"));
-        if (hearing_->property("tab").toBool() != tab) {  // colour from the theme style sheet
-            hearing_->setProperty("tab", tab);
-            hearing_->style()->unpolish(hearing_);
-            hearing_->style()->polish(hearing_);
-        }
-        hearing_->show();
-    } else {
-        hearing_->hide();
+    // A/B: the Original or Tab button lights up while that source is heard. Only colours
+    // change (the theme style sheet), never a text or a width, so nothing in the bar moves.
+    const bool ab = c_->mode() == PlaybackMode::AB;
+    const QString heard = !ab ? QString() : c_->abHearingTab() ? QStringLiteral("tab") : QStringLiteral("original");
+    for (int i = 0; i < 2; ++i) {
+        const QString want = heard == (i == 0 ? QStringLiteral("original") : QStringLiteral("tab")) ? heard : QString();
+        if (modes_[i]->property("hearing").toString() == want) continue;
+        modes_[i]->setProperty("hearing", want);
+        modes_[i]->style()->unpolish(modes_[i]);
+        modes_[i]->style()->polish(modes_[i]);
     }
+    modes_[3]->setToolTip(ab ? (c_->abHearingTab() ? tr("A/B: hearing the tab now (Ctrl+4)") : tr("A/B: hearing the recording now (Ctrl+4)"))
+                             : tr("Alternate between recording and tab on every loop pass, or every 2 bars (Ctrl+4)"));
     const bool has = c_->hasAudio();
     split_->setEnabled(has);
     analyze_->setEnabled(has && !c_->analysisRunning());

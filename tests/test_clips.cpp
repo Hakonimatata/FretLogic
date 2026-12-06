@@ -192,3 +192,26 @@ TEST_CASE("a take that began before the song starts is trimmed at 0 s") {
     CHECK(c->sourceStartS == Approx(0.25));
     CHECK(c->lengthS == Approx(2.75));
 }
+
+TEST_CASE("a take recorded on an armed lane replaces only that lane") {
+    Project p = withRecording(10);
+    const std::string layer = addTakeClip(p, take("t1", 6.0), 2.0, TakeMode::Layer);  // lane 1: 2-8 s
+    REQUIRE(findClip(p, layer)->lane == 1);
+    // Punch in on lane 1 from 4 s for 2 s: lane 1 keeps 2-4 and 6-8, lane 0 is untouched.
+    const std::string punch = addTakeClip(p, take("t2", 2.0), 4.0, TakeMode::Overwrite, 1);
+    CHECK(findClip(p, punch)->lane == 1);
+    double lane0 = 0, lane1 = 0;
+    for (const AudioClip& c : p.clips) {
+        if (c.lane == 0) lane0 += c.lengthS;
+        if (c.lane == 1 && c.id != punch) {
+            lane1 += c.lengthS;
+            CHECK((c.endS() <= 4.0 + 1e-9 || c.startS >= 6.0 - 1e-9));
+        }
+    }
+    CHECK(lane0 == Approx(10.0));
+    CHECK(lane1 == Approx(4.0));
+    // Armed on a new lane (the lane count): the take goes there; far past it is clamped.
+    const std::string fresh = addTakeClip(p, take("t3", 1.0), 0.0, TakeMode::Overwrite, laneCount(p));
+    CHECK(findClip(p, fresh)->lane == 2);
+    CHECK(laneCount(p) == 3);
+}

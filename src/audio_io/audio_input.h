@@ -31,10 +31,14 @@ public:
     // Starts recording from devices()[index] (-1 = the system default) at the
     // device's native rate. Clears the previous recording. False + error() on failure.
     bool start(int deviceIndex = -1, InputChannel channel = InputChannel::Mix);
+    // A stand-in device for tests and smoke checks: plays `mono` into the recording in real
+    // time (10 ms blocks from a thread), as if it came from a microphone.
+    bool startSimulated(std::vector<float> mono, int sampleRate);
     void stop();
     bool isRecording() const;
     const std::string& error() const { return error_; }
     int sampleRate() const;     // valid after start()
+    double latencyS() const;    // the device's buffering (captured audio arrives this late)
     std::string deviceName() const;
 
     size_t frames() const;  // mono samples recorded so far

@@ -60,6 +60,12 @@ public:
     bool playing() const;
     size_t position() const;
     void play();
+    // Plays `clicks` first (a count-in) with the position held, then runs on from it. Also
+    // starts when there is no material yet (the first take of an empty project).
+    void playWithCountIn(std::shared_ptr<const TrackBuffer> clicks);
+    bool countingIn() const;
+    // Recording: the position runs on past the end of the material (and ignores the loop).
+    void setFreeRun(bool on);
     void pause();
     void stop();  // stop and return to loop start (if looping) or the beginning
     void seek(long frame);
@@ -91,6 +97,9 @@ private:
     size_t previewPos_ = 0;
     float previewGain_ = 1.f;
     std::optional<size_t> lengthOverride_;
+    std::shared_ptr<const TrackBuffer> countIn_;
+    size_t countInPos_ = 0;
+    bool freeRun_ = false;
 };
 
 }  // namespace fl

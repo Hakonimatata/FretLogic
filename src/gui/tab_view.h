@@ -59,6 +59,9 @@ private:
     int stringAtY(double y) const;
     QRectF noteRect(const TabNote& n) const;
     const TabNote* noteAt(QPointF pos) const;
+    // The note whose slide or slur mark (drawn before it) is under pos: a click on the mark
+    // selects that note, so / or H removes the mark.
+    const TabNote* techniqueNoteAt(QPointF pos) const;
     bool playheadHit(QPointF pos) const;
 
     void rebuildRhythm();

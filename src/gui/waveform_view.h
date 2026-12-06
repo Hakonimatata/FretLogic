@@ -32,6 +32,7 @@ public:
     WaveformView(Controller* controller, TimelineModel* timeline, QWidget* parent = nullptr);
     QSize sizeHint() const override { return {800, 150}; }
     QSize minimumSizeHint() const override { return {200, 90}; }
+    QPointF armCenter(int lane) const;  // the record-arm ring in the lane gutter
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -54,7 +55,11 @@ private:
 
     double snap(double t, bool force) const;
     bool nearPlayhead(double x) const;
-    int lanesShown() const;  // lanes + one empty lane while moving a clip
+    int lanesShown() const;  // lanes + one empty lane while moving a clip or recording to a new lane
+    bool recordsNewLane() const;
+    void paintLiveTake(QPainter& p, const QRect& dirty);  // the take growing while recording
+    QRect liveTakeRect() const;
+    QRect lastLiveRect_;
     double laneHeight() const;
     double laneTop(int lane) const;
     int laneAt(double y) const;

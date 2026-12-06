@@ -29,6 +29,10 @@ public:
     bool open();
     void close();
     bool isOpen() const;
+    // Watchdog: true while the device runs. A device Windows stopped (driver reset, another
+    // app took it, the output was switched) is started again; false when that fails too, then
+    // open() it again.
+    bool ensureRunning();
     const OutputDeviceInfo& info() const { return info_; }
     const std::string& error() const { return error_; }
     int sampleRate() const { return info_.sampleRate; }

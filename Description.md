@@ -205,4 +205,15 @@ Avslutt med en oppsummering til meg: hva som ble kjørt, hvilke tall som kom ut,
 
 ## Runde 13
 
+- Opptak skal ikke ha eget vindu, men skje direkte i timelinen: arm et spor (eller nytt spor), trykk record i transportlinja (start fra spillehodet med innteller), se bølgeformen vokse i sporet og live-notene i taben mens jeg spiller. Ved stopp blir opptaket et klipp (overskriv eller nytt lag etter valgt spor), som kan angres. Inngang og boost flyttes til Mix-panelet eller en liten meny ved record-knappen.
 
+- Det tar litt tid før jeg kan spille av opptaket etter å ha importert det. Det er litt lag og jeg forventer at det skal fungere hvis det ikke er noe loading symbol. Se over dette og fiks.
+
+- Noen ganger mister jeg lyden. Det skjer typisk når jeg lager et nytt prosjekt og importerer en ny fil
+
+- Når jeg bruker A/B for å høre på opptaket kommer det fram en "original" tekst som flytter på gui og er veldig forstyrrende. Lag en indikator som ikke flytter på GUI.
+
+- Kan ikke fjerne en slide ved å klikke på slide. Noen ganger funker det ikke.
+
+
+- Mulighet for å ta det som repiterer seg og kondensere pdf man lager. Undersøke hvordan vi kan ha en repeat funksjon?

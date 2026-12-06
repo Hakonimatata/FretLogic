@@ -86,10 +86,11 @@ int scopeLane(const Project& p, const AnalysisScope& scope);
 
 enum class TakeMode {
     Layer,      // on a new lane under the others
-    Overwrite,  // replaces what lane 0 has in the take's range
+    Overwrite,  // replaces what `lane` has in the take's range (punch-in on an armed lane)
 };
 // Adds a recorded take (with its id set) and its clip at `startS` (a negative start drops
-// the take's beginning). Returns the clip id.
-std::string addTakeClip(Project& p, const AudioTake& take, double startS, TakeMode mode);
+// the take's beginning). Overwrite records onto `lane` (also a lane that is empty or new).
+// Returns the clip id.
+std::string addTakeClip(Project& p, const AudioTake& take, double startS, TakeMode mode, int lane = 0);
 
 }  // namespace fl

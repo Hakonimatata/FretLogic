@@ -7,9 +7,11 @@
 #include <QAction>
 #include <QFile>
 #include <QFileInfo>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QSettings>
 #include <QTimer>
+#include <QToolButton>
 #include <QWheelEvent>
 #include <QStatusBar>
 #include <QScrollArea>
@@ -29,7 +31,7 @@
 #include "gui/main_window.h"
 #include "gui/midi_import_dialog.h"
 #include "gui/piano_roll.h"
-#include "gui/record_dialog.h"
+#include "gui/recorder.h"
 #include "gui/tab_editor.h"
 #include "gui/waveform_view.h"
 
@@ -737,6 +739,140 @@ void runSectionsSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QStrin
     analyzeClip(third);
 }
 
+// Recording into the timeline (Description.md "Runde 13"): a simulated input plays plucked
+// notes in real time. Real mouse clicks arm and disarm lane 1 with its gutter ring and press
+// the record button. The take starts at 2 s (an empty project: 0 s) after a one-bar count-in, records for about 5 s
+// (screenshot <png>_live.png with the growing clip and the live notes), and then stops with
+// the record button again. The log checks the new clip (lane, start, length), the live notes,
+// and that one undo removes the take. The record settings are put back afterwards.
+void runRecordSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString& png, const QString& log) {
+    auto report = std::make_shared<QStringList>();
+    fl::ui::Recorder* rec = c.recorder();
+    auto* wave = w.findChild<fl::ui::WaveformView*>();
+    QToolButton* button = w.findChild<QToolButton*>("recordButton");
+    if (!wave || !button) {
+        QApplication::exit(1);
+        return;
+    }
+    auto click = [](QWidget* target, QPointF pos) {
+        for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+            QMouseEvent ev(type, pos, target->mapToGlobal(pos), Qt::LeftButton,
+                           type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(target, &ev);
+        }
+        QApplication::processEvents();
+    };
+    // Plucked notes (A2, C3, E3, A3, ... one every 0.5 s) with a few harmonics and a decay.
+    const int rate = 44100;
+    std::vector<float> input(static_cast<size_t>(rate * 20), 0.f);
+    const int pitches[] = {45, 48, 52, 57, 55, 52, 48, 50};
+    for (int k = 0; k < 40; ++k) {
+        const double f = 440.0 * std::pow(2.0, (pitches[k % 8] - 69) / 12.0);
+        const size_t start = static_cast<size_t>(rate * (1.0 + 0.5 * k));
+        for (size_t i = 0; i < static_cast<size_t>(rate * 0.48) && start + i < input.size(); ++i) {
+            const double t = static_cast<double>(i) / rate;
+            const double env = std::exp(-t * 4.0) * std::min(1.0, t / 0.003);
+            const double ph = 2.0 * 3.14159265358979 * f * t;
+            const double v = std::sin(ph) + 0.5 * std::sin(2 * ph) + 0.25 * std::sin(3 * ph);
+            input[start + i] += static_cast<float>(0.3 * env * v);
+        }
+    }
+    rec->simulateInput(std::move(input), rate);
+    const int savedCount = rec->countInBars();
+    const bool savedAnalyze = rec->analyzeAfter();
+    rec->setCountInBars(1);
+    rec->setAnalyzeAfter(false);  // the take only (an analysis would take a while)
+    auto restore = [rec, savedCount, savedAnalyze] {
+        rec->setCountInBars(savedCount);
+        rec->setAnalyzeAfter(savedAnalyze);
+    };
+
+    // The record button's menu (input, boost, meter, count-in, lane): <png>_menu.png.
+    if (QMenu* menu = button->menu()) {
+        QTimer::singleShot(600, &w, [menu, png] {
+            if (!png.isEmpty()) menu->grab().save(QString(png).replace(".png", "_menu.png"));
+            menu->close();
+        });
+        button->showMenu();  // runs until the timer closes it
+        *report << QString("record menu shown and closed; monitoring level %1").arg(rec->level(), 0, 'f', 3);
+    }
+
+    const int lanesBefore = c.laneCount();
+    const size_t clipsBefore = c.clips().size();
+    // Arm lane 1 with its ring, click again to disarm; then arm a new lane (as the menu does).
+    click(wave, wave->armCenter(0));
+    *report << QString("ring click on lane 1: armed=%1").arg(rec->armedLane());
+    click(wave, wave->armCenter(0));
+    *report << QString("ring click again: armed=%1").arg(rec->armedLane());
+    if (clipsBefore > 0) rec->armLane(c.laneCount());
+    *report << QString("target: %1 (lane %2)").arg(rec->targetText()).arg(rec->targetLane() + 1);
+    const int target = rec->targetLane();
+    c.seek(2.0);
+    const double wantStart = c.positionS();  // an empty project: 0 (the playhead stays in the song)
+    // The main part of the button (its arrow opens the menu).
+    click(button, QPointF(button->width() * 0.3, button->height() / 2.0));
+    *report << QString("after the record click: state=%1 (1 = count-in), playing=%2")
+                   .arg(static_cast<int>(rec->state()))
+                   .arg(c.isPlaying());
+    const auto& tm = c.project().tempoMap;
+    const double countInS = 60.0 / std::max(1.0, tm.averageBpm()) * tm.timeSignature().numerator;
+    const int liveAt = static_cast<int>((countInS + 4.0) * 1000);
+    QTimer::singleShot(liveAt, &w, [&c, &w, rec, report, png] {
+        const auto notes = rec->liveNotes();
+        *report << QString("while recording: state=%1 (2 = recording), take %2 s, live notes %3, playhead %4 s")
+                       .arg(static_cast<int>(rec->state()))
+                       .arg(rec->takeLengthS(), 0, 'f', 2)
+                       .arg(notes.size())
+                       .arg(c.positionS(), 0, 'f', 2);
+        QStringList first;
+        for (size_t i = 0; i < std::min<size_t>(notes.size(), 6); ++i)
+            first << QString("%1 s pitch %2").arg(notes[i].onsetS, 0, 'f', 2).arg(notes[i].pitch);
+        *report << "first live notes: " + first.join(", ");
+        if (!png.isEmpty()) w.grab().save(QString(png).replace(".png", "_live.png"));
+    });
+    QTimer::singleShot(liveAt + 1200, &w, [&c, &w, rec, report, png, log, button, click, target, lanesBefore,
+                                           clipsBefore, restore, wantStart] {
+        click(button, QPointF(button->width() * 0.3, button->height() / 2.0));
+        *report << QString("after the second click: state=%1, playing=%2, playhead %3 s")
+                       .arg(static_cast<int>(rec->state()))
+                       .arg(c.isPlaying())
+                       .arg(c.positionS(), 0, 'f', 2);
+        const auto clips = c.clips();
+        const fl::AudioClip* take = nullptr;
+        for (const auto& clip : clips)
+            if (clip.id == c.selectedClip()) take = &clip;
+        bool ok = take && take->lane == target && std::abs(take->startS - wantStart) < 1e-6 && take->lengthS > 3.0;
+        if (take)
+            *report << QString("take clip: lane %1 (want %2), start %3 s, length %4 s; lanes %5 -> %6, clips %7 -> %8")
+                           .arg(take->lane + 1)
+                           .arg(target + 1)
+                           .arg(take->startS, 0, 'f', 3)
+                           .arg(take->lengthS, 0, 'f', 2)
+                           .arg(lanesBefore)
+                           .arg(c.laneCount())
+                           .arg(clipsBefore)
+                           .arg(clips.size());
+        else
+            *report << "FAILED: no take clip selected";
+        *report << QString("undo text: %1").arg(c.undoText());
+        if (!png.isEmpty()) w.grab().save(png);
+        c.undo();
+        const bool undone = c.clips().size() == clipsBefore && c.laneCount() == lanesBefore;
+        *report << QString("after undo: clips %1, lanes %2 (%3)")
+                       .arg(c.clips().size())
+                       .arg(c.laneCount())
+                       .arg(undone ? "removed" : "NOT removed");
+        ok = ok && undone;
+        *report << (ok ? "RESULT ok" : "RESULT FAILED");
+        restore();
+        if (!log.isEmpty()) {
+            QFile f(log);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(report->join('\n').toUtf8() + '\n');
+        }
+        QApplication::exit(ok ? 0 : 1);
+    });
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -767,7 +903,10 @@ int main(int argc, char* argv[]) {
     QCommandLineOption smokeSound("smoke-sound-dialog", "Developer: screenshot the window (sound panel) and quit", "png");
     QCommandLineOption smokeTheme("smoke-theme", "Developer: with --smoke-sound-dialog, switch to this theme first", "theme");
     QCommandLineOption smokeGuitar("smoke-guitar-model", "Developer: analyze with the guitar model");
-    QCommandLineOption smokeRecord("smoke-record", "Developer: record 3 s with live notes, screenshot and quit", "png");
+    QCommandLineOption smokeRecord("smoke-record",
+                                   "Developer: record a simulated take into the timeline (optional project argument), "
+                                   "screenshot, undo and quit",
+                                   "png");
     QCommandLineOption smokeLayer("smoke-layer", "Developer: add this WAV as a take on a new lane and split", "wav");
     QCommandLineOption smokeMidi("smoke-midi", "Developer: import this MIDI file (dialog defaults), screenshot and quit", "mid");
     QCommandLineOption smokeView("smoke-view",
@@ -789,8 +928,14 @@ int main(int argc, char* argv[]) {
     window.show();
 
     if (cli.isSet(smokeRecord)) {
-        auto* dlg = new fl::ui::RecordDialog(&controller, &window);
-        dlg->runSmokeTest(3.0, cli.value(smokeRecord), cli.value(smokeLog));
+        const QString png = cli.value(smokeRecord), log = cli.value(smokeLog);
+        const QString project =
+            cli.positionalArguments().isEmpty() ? QString() : QDir::fromNativeSeparators(cli.positionalArguments().first());
+        QTimer::singleShot(0, &window, [&window, &controller, png, log, project] {
+            if (!project.isEmpty()) window.openFromCommandLine(project);
+            // Wait for the audio to load and mix (the record button waits for nothing).
+            QTimer::singleShot(2500, &window, [&window, &controller, png, log] { runRecordSmoke(controller, window, png, log); });
+        });
     } else if (cli.isSet(smokeSound)) {
         // The sound controls live in the right panel: a shot of the whole window and one of the
         // right column (<png>_right.png). With --smoke-log, a knob drag and an envelope-zone drag

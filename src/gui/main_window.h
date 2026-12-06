@@ -50,6 +50,7 @@ private:
     void openPath(const QString& path);
     void importAudio(bool reference = false);
     void record();
+    void recordLayer();
     void relinkAudio();
     void exportPdf();
     void exportMidi();

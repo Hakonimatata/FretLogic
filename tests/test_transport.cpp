@@ -74,3 +74,48 @@ TEST_CASE("transport stops at the end, seeks and loops") {
     t.setLengthOverride(500);
     CHECK(t.lengthFrames() == 500);
 }
+
+TEST_CASE("a recording plays a count-in first and runs past the end") {
+    Transport t(1000, 1);
+    t.setTrack(track::kOriginal, ramp(100));
+    t.seek(40);
+    auto clicks = std::make_shared<TrackBuffer>();
+    clicks->channels = 1;
+    clicks->samples.assign(30, 0.25f);
+    t.setFreeRun(true);
+    t.playWithCountIn(clicks);
+    CHECK(t.countingIn());
+    std::vector<float> out(50);
+    t.render(out.data(), 20);  // all count-in: the song waits at 40
+    CHECK(out[0] == 0.25f);
+    CHECK(t.position() == 40);
+    t.render(out.data(), 20);  // 10 more clicks, then the song from 40 in the same buffer
+    CHECK(out[9] == 0.25f);
+    CHECK(out[10] == 40.f);
+    CHECK_FALSE(t.countingIn());
+    CHECK(t.position() == 50);
+    t.render(out.data(), 50);  // free run: on past the end (100) with silence
+    t.render(out.data(), 50);
+    CHECK(t.playing());
+    CHECK(t.position() == 150);
+    CHECK(out[49] == 0.f);
+    t.pause();
+    t.setFreeRun(false);
+    t.seek(1000000);
+    CHECK(t.position() == 100);  // clamped again
+}
+
+TEST_CASE("removing a track keeps its volume, mute and solo") {
+    Transport t(1000, 1);
+    t.setTrack(track::kOriginal, ramp(10));
+    t.setGain(track::kOriginal, 0.5f);
+    t.setMuted(track::kTab, true);
+    t.removeTrack(track::kOriginal);  // a new project: the recording goes, the fader stays
+    CHECK_FALSE(t.hasTrack(track::kOriginal));
+    t.setTrack(track::kOriginal, ramp(10));
+    t.setTrack(track::kTab, ramp(10));
+    t.play();
+    std::vector<float> out(4);
+    t.render(out.data(), 4);
+    CHECK(out[2] == 1.f);  // 2 * 0.5, the tab still muted
+}

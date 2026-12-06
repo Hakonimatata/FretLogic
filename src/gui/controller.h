@@ -38,6 +38,8 @@ class GuitarModel;
 
 namespace fl::ui {
 
+class Recorder;
+
 enum class PlaybackMode { Original, Tab, Both, AB };
 
 // Small pool of joinable background threads (joined on destruction).
@@ -149,6 +151,21 @@ public:
     // A recorded take at startS (Layer: a new lane; Overwrite: replaces lane 0 there).
     // analyze = re-analyse the take's range once it is mixed in.
     void addRecordedTake(const QString& path, double startS, TakeMode mode, bool analyze);
+    // A take recorded in the timeline (gui/recorder.h), already in memory and saved at path:
+    // a clip at startS on `lane`, replacing what the lane has there (a lane past the last
+    // one is a new lane). analyze = transcribe that clip once it is mixed in. One undo step.
+    void addRecordedTake(std::shared_ptr<const AudioData> data, const QString& path, double startS, int lane,
+                         bool analyze);
+
+    // ---- recording into the timeline (gui/recorder.h)
+    Recorder* recorder() const { return recorder_.get(); }
+    // The transport for a take at startS: the count-in clicks first, then on from startS
+    // past the end of the song; hearSong = false keeps the recording and the tab silent.
+    void beginRecordingPlayback(double startS, std::shared_ptr<const TrackBuffer> countIn, bool hearSong);
+    void endRecordingPlayback(double returnToS);
+    double transportPositionS() const;  // where the transport is (not latency-compensated)
+    bool countingIn() const { return transport_->countingIn(); }
+    int outputRate() const { return outRate_; }
 
     // ---- tuning & capo suggestion (computed in the background after an analysis)
     const std::optional<InstrumentGuess>& instrumentSuggestion() const { return suggestion_; }
@@ -182,6 +199,13 @@ public:
     void copySelection();
     bool canPaste() const { return !clipboard_.empty(); }
     void paste(Tick at);
+
+    // ---- loading: audio still being decoded, mixed or time-stretched. Play pressed meanwhile
+    // waits and starts by itself once the audio is in (playPending()); the transport bar shows
+    // a loading symbol on the play button for as long as audioLoading() holds.
+    bool audioLoading() const;
+    bool playPending() const { return playWhenReady_; }
+    QString busyText() const { return busy_.empty() ? QString() : busy_.begin()->second; }
 
     // ---- playback
     void togglePlay();
@@ -311,11 +335,17 @@ private:
     std::string mixedSignature_;  // clips + loaded sources of the current mix
     uint64_t mixGeneration_ = 0;
     std::optional<std::pair<double, double>> analyzeAfterMix_;
+    std::optional<AnalysisScope> analyzeScopeAfterMix_;  // a recorded take's clip
+    bool recordingMutesSong_ = false;  // recording without playing along
+    std::unique_ptr<Recorder> recorder_;
     std::string selectedClip_;
     int selectedLane_ = -1;  // picked in the lane gutter (without a clip)
     std::string mixSignature() const;
     void ensureTakeSources();
     void scheduleMix();
+    // The clip sources converted to the output rate (at most 2 channels), so a clip edit
+    // re-mixes by adding samples instead of resampling the whole mix again.
+    std::map<std::string, std::shared_ptr<const AudioData>> outSources_;
     std::shared_ptr<const TrackBuffer> originalOut_;    // stereo at the output rate, speed 1
     std::string loadedAudioKey_;                        // audioKey() of the loaded buffers
 
@@ -355,6 +385,10 @@ private:
     double positionS_ = 0.0;
     size_t lastFrame_ = 0;
     bool wasPlaying_ = false;
+    bool playWhenReady_ = false;  // Play was pressed while the audio was still loading
+    int watchdogTicks_ = 0;       // the output device is checked about once a second
+    void checkOutputDevice();
+    void resetListening();        // a new session starts audible: no solo, no mute, hear both
     QTimer positionTimer_;
 
     QTimer renderDebounce_;

@@ -12,13 +12,17 @@ namespace fl {
 struct PdfOptions {
     int firstBar = 0;   // 0-based, inclusive
     int lastBar = -1;   // inclusive; -1 = last bar
+    // Bars that print exactly alike are written once between repeat signs (tab/repeats.h).
+    bool condenseRepeats = false;
+    int repeatTolerance = 0;  // also fold bars that differ in at most this many notes
     std::string appVersion;
 };
 
 struct PdfResult {
     int pages = 0;
-    int bars = 0;
+    int bars = 0;  // bars of the song (or range)
     int systems = 0;
+    int printedBars = 0;  // fewer than bars when repeats were condensed
 };
 
 // Requires a QGuiApplication. Throws std::runtime_error on failure.

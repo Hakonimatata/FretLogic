@@ -85,6 +85,12 @@ void AudioOutput::close() {
 
 bool AudioOutput::isOpen() const { return impl_->deviceOk; }
 
+bool AudioOutput::ensureRunning() {
+    if (!impl_->deviceOk) return false;
+    if (ma_device_get_state(&impl_->device) == ma_device_state_started) return true;
+    return ma_device_start(&impl_->device) == MA_SUCCESS;
+}
+
 void AudioOutput::setTransport(Transport* transport) { impl_->transport.store(transport, std::memory_order_release); }
 
 double AudioOutput::audiblePositionS() const {

@@ -84,6 +84,7 @@ add_library(fl_engine STATIC
     src/tab/beat_track.cpp
     src/tab/rhythm.cpp
     src/tab/repetition.cpp
+    src/tab/repeats.cpp
     src/tab/pattern_fill.cpp
     src/playback/performance.cpp
     src/playback/karplus.cpp
@@ -139,7 +140,7 @@ qt_add_executable(FretLogic WIN32
     src/gui/motion.cpp
     src/gui/knob.cpp
     src/gui/sound_views.cpp
-    src/gui/record_dialog.cpp
+    src/gui/recorder.cpp
     src/gui/midi_import_dialog.cpp
     src/gui/controller.cpp
     src/gui/main_window.cpp
@@ -242,7 +243,8 @@ if(FRETLOGIC_BUILD_TESTS)
     tests/test_round11.cpp
     tests/test_round12.cpp
     tests/test_clip_tempo.cpp
-    tests/test_midi_import.cpp)
+    tests/test_midi_import.cpp
+    tests/test_round13.cpp)
     target_link_libraries(fl_tests PRIVATE fl_io catch2_main)
     target_include_directories(fl_tests PRIVATE tests)
     target_compile_definitions(fl_tests PRIVATE FL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

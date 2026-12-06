@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 
 namespace fl {
 
@@ -63,10 +64,13 @@ Kernel makeKernel(int srIn, int srOut) {
     return k;
 }
 
-void resampleStrided(const float* in, size_t inFrames, size_t inStride, float* out, size_t outFrames,
+// Output frames [j0, j1) of one channel. Every output sample is computed on its own, so
+// ranges can run on different threads with identical results.
+void resampleStrided(const float* in, size_t inFrames, size_t inStride, float* out, size_t j0, size_t j1,
                      size_t outStride, const Kernel& k) {
     const int taps = 2 * k.halfWidth;
-    for (size_t j = 0; j < outFrames; ++j) {
+    const long n = static_cast<long>(inFrames);
+    for (size_t j = j0; j < j1; ++j) {
         // Position in input samples = j * M / L (exact rational arithmetic).
         const uint64_t num = static_cast<uint64_t>(j) * static_cast<uint64_t>(k.M);
         const long base = static_cast<long>(num / static_cast<uint64_t>(k.L));
@@ -74,13 +78,41 @@ void resampleStrided(const float* in, size_t inFrames, size_t inStride, float* o
         const float* row = &k.table[static_cast<size_t>(phase) * static_cast<size_t>(taps)];
         double acc = 0.0;
         const long first = base - k.halfWidth + 1;
-        for (int t = 0; t < taps; ++t) {
-            const long idx = first + t;
-            if (idx < 0 || idx >= static_cast<long>(inFrames)) continue;
-            acc += static_cast<double>(row[t]) * in[static_cast<size_t>(idx) * inStride];
+        if (first >= 0 && first + taps <= n) {  // inside the signal: no bounds checks
+            const float* src = in + static_cast<size_t>(first) * inStride;
+            for (int t = 0; t < taps; ++t) acc += static_cast<double>(row[t]) * src[static_cast<size_t>(t) * inStride];
+        } else {
+            for (int t = 0; t < taps; ++t) {
+                const long idx = first + t;
+                if (idx < 0 || idx >= n) continue;
+                acc += static_cast<double>(row[t]) * in[static_cast<size_t>(idx) * inStride];
+            }
         }
         out[j * outStride] = static_cast<float>(acc);
     }
+}
+
+// Splits the output of every channel over the CPU cores (a long recording converts in a
+// fraction of the time; short ones stay on the calling thread).
+void resampleParallel(const float* in, size_t inFrames, int channels, float* out, size_t outFrames, const Kernel& k) {
+    const size_t ch = static_cast<size_t>(channels);
+    const size_t work = outFrames * ch;
+    const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+    const size_t threads = work < 400000 ? 1 : std::min<size_t>(cores, 16);
+    if (threads <= 1) {
+        for (size_t c = 0; c < ch; ++c) resampleStrided(in + c, inFrames, ch, out + c, 0, outFrames, ch, k);
+        return;
+    }
+    const size_t chunk = (outFrames + threads - 1) / threads;
+    std::vector<std::thread> pool;
+    for (size_t t = 0; t < threads; ++t) {
+        const size_t j0 = t * chunk, j1 = std::min(outFrames, j0 + chunk);
+        if (j0 >= j1) break;
+        pool.emplace_back([=, &k] {
+            for (size_t c = 0; c < ch; ++c) resampleStrided(in + c, inFrames, ch, out + c, j0, j1, ch, k);
+        });
+    }
+    for (std::thread& th : pool) th.join();
 }
 
 size_t outputLength(size_t n, int srIn, int srOut) {
@@ -94,7 +126,7 @@ std::vector<float> resampleMono(const std::vector<float>& x, int srIn, int srOut
     if (srIn == srOut) return x;
     const Kernel k = makeKernel(srIn, srOut);
     std::vector<float> y(outputLength(x.size(), srIn, srOut));
-    resampleStrided(x.data(), x.size(), 1, y.data(), y.size(), 1, k);
+    resampleParallel(x.data(), x.size(), 1, y.data(), y.size(), k);
     return y;
 }
 
@@ -105,9 +137,7 @@ std::vector<float> resampleInterleaved(const std::vector<float>& x, int channels
     const size_t inFrames = x.size() / static_cast<size_t>(channels);
     const size_t outFrames = outputLength(inFrames, srIn, srOut);
     std::vector<float> y(outFrames * static_cast<size_t>(channels));
-    for (int c = 0; c < channels; ++c)
-        resampleStrided(x.data() + c, inFrames, static_cast<size_t>(channels), y.data() + c, outFrames,
-                        static_cast<size_t>(channels), k);
+    resampleParallel(x.data(), inFrames, channels, y.data(), outFrames, k);
     return y;
 }
 

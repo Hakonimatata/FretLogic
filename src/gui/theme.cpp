@@ -433,6 +433,8 @@ QSlider::groove:horizontal { height: 4px; background: @groove@; border-radius: 2
 QSlider::sub-page:horizontal { background: @accent@; border-radius: 2px; }
 QSlider::handle:horizontal { background: @handle@; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }
 QSlider::handle:horizontal:hover { background: @handleHover@; }
+/* In a menu (the record button's): the groove on the menu's raised background needs more contrast */
+QMenu QSlider::groove:horizontal { background: @window@; }
 QScrollBar:horizontal { background: transparent; height: 10px; margin: 0; }
 QScrollBar::handle:horizontal { background: @scroll@; min-width: 30px; border-radius: 3px; margin: 2px; }
 QScrollBar::handle:horizontal:hover { background: @strong@; }
@@ -466,8 +468,12 @@ QToolBar#editorBar QToolButton { padding: 3px 4px; }
 QSplitter#editorSplit::handle { background: @strong@; border-top: 2px solid @window@; border-bottom: 2px solid @window@; }
 QSplitter#editorSplit::handle:hover { background: @accent@; }
 QFrame#vline { background: @border@; border: none; }
-QLabel#hearing { font-weight: 600; color: @info@; }
-QLabel#hearing[tab="true"] { color: @accent@; }
+/* A/B: the source heard right now lights up (no text appears, so nothing moves) */
+QFrame#transport QToolButton[hearing="original"] { background: @info36@; border-color: @info@; color: @info@; }
+QFrame#transport QToolButton[hearing="tab"] { background: @accent36@; border-color: @accent@; color: @accent@; }
+/* Recording: the record button glows red (count-in: only its border) */
+QFrame#transport QToolButton#recordButton[recording="recording"] { background: @record36@; border: 1px solid @record@; }
+QFrame#transport QToolButton#recordButton[recording="countin"] { border: 1px solid @record@; }
 QLabel#subsection { color: @faint@; font-size: 7pt; font-weight: 700; letter-spacing: 1px; padding-top: 4px; }
 QLabel#pluginTitle { color: @text@; font-size: 8.5pt; font-weight: 800; letter-spacing: 2px; background: transparent; }
 QLabel#pluginSub { color: @muted@; font-size: 7pt; background: transparent; }
@@ -513,7 +519,9 @@ QLabel#mixHint { color: @faint@; font-size: 7pt; }
         {"@groove@", groove.name()},
         {"@scroll@", scroll.name()},
         {"@pageBackdrop@", c.backdrop.name()},
+        {"@info36@", rgba(c.info, 36)},
         {"@info@", c.info.name()},
+        {"@record36@", rgba(c.record, 46)},
         {"@lcd@", (c.dark ? c.window.darker(125) : c.surface).name()},
     };
     for (const auto& [k, v] : tokens) qss.replace(k, v);

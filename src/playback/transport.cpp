@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace fl {
 
@@ -15,7 +16,9 @@ void Transport::setTrack(const std::string& name, std::shared_ptr<const TrackBuf
 
 void Transport::removeTrack(const std::string& name) {
     std::lock_guard lock(mutex_);
-    tracks_.erase(name);
+    // Only the audio goes: the gain, mute and solo stay, so a track that comes back (the next
+    // recording, a re-rendered tab) is heard as the mixer says.
+    if (auto it = tracks_.find(name); it != tracks_.end()) it->second.buffer.reset();
 }
 
 bool Transport::hasTrack(const std::string& name) const {
@@ -83,20 +86,43 @@ void Transport::play() {
     playing_ = true;
 }
 
+void Transport::playWithCountIn(std::shared_ptr<const TrackBuffer> clicks) {
+    std::lock_guard lock(mutex_);
+    // Unlike play(), an empty project may count in and run (a first recording): the length
+    // then follows the position (render keeps going while counting or recording).
+    if (loopEnabled_ && loop_ && (position_ < loop_->first || position_ >= loop_->second)) position_ = loop_->first;
+    countIn_ = clicks && clicks->frames() > 0 ? std::move(clicks) : nullptr;
+    countInPos_ = 0;
+    playing_ = true;
+}
+
+bool Transport::countingIn() const {
+    std::lock_guard lock(mutex_);
+    return playing_ && countIn_ != nullptr;
+}
+
+void Transport::setFreeRun(bool on) {
+    std::lock_guard lock(mutex_);
+    freeRun_ = on;
+}
+
 void Transport::pause() {
     std::lock_guard lock(mutex_);
     playing_ = false;
+    countIn_.reset();
 }
 
 void Transport::stop() {
     std::lock_guard lock(mutex_);
     playing_ = false;
+    countIn_.reset();
     position_ = (loopEnabled_ && loop_) ? loop_->first : 0;
 }
 
 void Transport::seek(long frame) {
     std::lock_guard lock(mutex_);
-    position_ = static_cast<size_t>(std::clamp(frame, 0L, static_cast<long>(lengthLocked())));
+    position_ = freeRun_ ? static_cast<size_t>(std::max(frame, 0L))
+                         : static_cast<size_t>(std::clamp(frame, 0L, static_cast<long>(lengthLocked())));
 }
 
 void Transport::setLoop(size_t start, size_t end) {
@@ -184,12 +210,30 @@ void Transport::render(float* out, size_t frames) {
         if (previewPos_ >= b.frames()) preview_.reset();
     }
     if (!playing_) return;
+    size_t written = 0;
+    if (countIn_) {
+        // The count-in clicks first; the song position waits until they are done, then
+        // starts within this same buffer (sample accurate).
+        const TrackBuffer& b = *countIn_;
+        const size_t n = std::min(frames, b.frames() - std::min(b.frames(), countInPos_));
+        for (size_t i = 0; i < n; ++i)
+            for (int c = 0; c < channels_; ++c) {
+                const int src = b.channels == 1 ? 0 : std::min(c, b.channels - 1);
+                out[i * static_cast<size_t>(channels_) + static_cast<size_t>(c)] +=
+                    b.samples[(countInPos_ + i) * static_cast<size_t>(b.channels) + static_cast<size_t>(src)];
+            }
+        countInPos_ += n;
+        written = n;
+        if (countInPos_ >= b.frames()) countIn_.reset();
+        if (written >= frames) return;
+    }
     std::vector<const TrackState*> active;
     active.reserve(tracks_.size());
     for (const auto& [name, t] : tracks_) active.push_back(&t);
-    const size_t length = lengthLocked();
-    const auto loop = loopEnabled_ ? loop_ : std::nullopt;
-    size_t pos = position_, written = 0;
+    // Free run (recording): the position keeps going past the end of the material.
+    const size_t length = freeRun_ ? std::numeric_limits<size_t>::max() / 4 : lengthLocked();
+    const auto loop = loopEnabled_ && !freeRun_ ? loop_ : std::nullopt;
+    size_t pos = position_;
     while (written < frames) {
         const size_t segEnd = (loop && pos >= loop->first && pos < loop->second) ? loop->second : length;
         if (segEnd <= pos) {

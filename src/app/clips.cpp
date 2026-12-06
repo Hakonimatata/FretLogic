@@ -218,7 +218,7 @@ int nextFreeLane(const Project& p) {
     return n;
 }
 
-std::string addTakeClip(Project& p, const AudioTake& take, double startS, TakeMode mode) {
+std::string addTakeClip(Project& p, const AudioTake& take, double startS, TakeMode mode, int lane) {
     materializeClips(p);
     p.takes.push_back(take);
     AudioClip c;
@@ -232,8 +232,9 @@ std::string addTakeClip(Project& p, const AudioTake& take, double startS, TakeMo
         c.startS = 0.0;
     }
     if (mode == TakeMode::Overwrite) {
-        cutRange(p, c.startS, c.endS(), 0);
-        c.lane = 0;
+        lane = std::clamp(lane, 0, 63);
+        cutRange(p, c.startS, c.endS(), lane);
+        c.lane = lane;
     } else {
         c.lane = std::max(1, nextFreeLane(p));
     }

@@ -8,6 +8,7 @@
 
 class QComboBox;
 class QLabel;
+class QTimer;
 class QToolButton;
 
 namespace fl::ui {
@@ -25,6 +26,12 @@ signals:
 private:
     void refresh();
     void updatePosition(double s);
+    void updateLoading();  // the loading ring on the play button
+    void refreshRecord();  // the record button: lit while recording, its tooltip says where
+    QToolButton* record_ = nullptr;
+    QTimer* spin_ = nullptr;
+    int spinAngle_ = 0;
+    bool showingSpinner_ = false;
     Controller* c_;
     QToolButton* play_;
     QToolButton* loop_;
@@ -35,7 +42,6 @@ private:
     QLabel* tempo_;
     QToolButton* modes_[4];
     QComboBox* speed_;
-    QLabel* hearing_;
     QToolButton* split_;
     QToolButton* analyze_;
 };

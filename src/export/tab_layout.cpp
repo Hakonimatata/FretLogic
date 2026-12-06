@@ -25,6 +25,7 @@ constexpr double kTimeSigW = 5.0;
 constexpr double kHeaderH = 30.0;
 constexpr double kFooterH = 8.0;
 constexpr double kMeasurePad = 2.6;
+constexpr double kRepeatSignW = 2.4;  // a repeat sign inside a bar (|: or :|)
 
 double eventWidth(const RhythmEvent& e) {
     const double beats = static_cast<double>(e.duration) / static_cast<double>(kPPQ);
@@ -162,16 +163,19 @@ void TabLayout::layout(const LayoutOptions& o) {
     lastBar_ = o.lastBar < 0 ? static_cast<int>(measures_.size()) - 1
                              : std::min(o.lastBar, static_cast<int>(measures_.size()) - 1);
     firstBar_ = std::clamp(o.firstBar, 0, std::max(0, lastBar_));
-    for (int m = firstBar_; m <= lastBar_; ++m) measureIdx_.push_back(static_cast<size_t>(m));
+    if (lastBar_ >= firstBar_) printed_ = printedBars(measures_, notes_, firstBar_, lastBar_, o.condenseRepeats, o.repeatTolerance);
+    for (const PrintedBar& b : printed_) measureIdx_.push_back(static_cast<size_t>(b.measure));
     if (measureIdx_.empty()) return;
 
     const double systemH = kAbove + staffH() + kRhythmDepth + kSystemGap;
     const double contentW = kPageW - 2 * kMarginX;
-    std::vector<double> minWidth(measures_.size(), 0.0);
-    for (size_t m : measureIdx_) {
+    // Room for the repeat signs (thick and thin line with two dots) inside the bar.
+    auto signPad = [](const PrintedBar& b) { return (b.repeatStart ? kRepeatSignW : 0.0) + (b.repeatEnd ? kRepeatSignW : 0.0); };
+    std::vector<double> minWidth(measureIdx_.size(), 0.0);
+    for (size_t k = 0; k < measureIdx_.size(); ++k) {
         double w = kMeasurePad;
-        for (const auto& e : measures_[m].events) w += eventWidth(e);
-        minWidth[m] = std::max(w, 14.0);
+        for (const auto& e : measures_[measureIdx_[k]].events) w += eventWidth(e);
+        minWidth[k] = std::max(w, 14.0) + signPad(printed_[k]);
     }
     // Systems: fill lines with measures, then justify.
     for (size_t i = 0; i < measureIdx_.size();) {
@@ -179,10 +183,10 @@ void TabLayout::layout(const LayoutOptions& o) {
         s.showTimeSig = systems_.empty();
         const double avail = contentW - kClefW - (s.showTimeSig ? kTimeSigW : 0.0);
         double used = 0;
-        std::vector<size_t> ms;
-        while (i < measureIdx_.size() && (ms.empty() || used + minWidth[measureIdx_[i]] <= avail)) {
-            used += minWidth[measureIdx_[i]];
-            ms.push_back(measureIdx_[i]);
+        std::vector<size_t> ks;  // positions in measureIdx_
+        while (i < measureIdx_.size() && (ks.empty() || used + minWidth[i] <= avail)) {
+            used += minWidth[i];
+            ks.push_back(i);
             ++i;
         }
         s.last = i >= measureIdx_.size();
@@ -192,16 +196,19 @@ void TabLayout::layout(const LayoutOptions& o) {
         s.x0 = kMarginX;
         s.contentX = s.x0 + kClefW + (s.showTimeSig ? kTimeSigW : 0.0);
         double x = s.contentX;
-        for (size_t m : ms) {
+        for (size_t k : ks) {
+            const size_t m = measureIdx_[k];
             LaidMeasure lm;
             lm.measure = m;
+            lm.bar = printed_[k];
             lm.x0 = x;
-            const double mw = minWidth[m] * scale;
+            const double mw = minWidth[k] * scale;
             lm.x1 = x + mw;
+            const double startPad = lm.bar.repeatStart ? kRepeatSignW : 0.0;
             double minW = kMeasurePad;
             for (const auto& e : measures_[m].events) minW += eventWidth(e);
-            const double inner = (mw - kMeasurePad) / std::max(1e-6, minW - kMeasurePad);
-            double ex = x + kMeasurePad;
+            const double inner = (mw - kMeasurePad - signPad(lm.bar)) / std::max(1e-6, minW - kMeasurePad);
+            double ex = x + kMeasurePad + startPad;
             for (size_t ei = 0; ei < measures_[m].events.size(); ++ei) {
                 lm.events.push_back({ei, ex + 1.6});
                 ex += eventWidth(measures_[m].events[ei]) * inner;
@@ -331,6 +338,12 @@ void TabLayout::paintPage(QPainter& painter, int pg, double pxPerMm, const Engra
         if (firstBar_ > 0 || lastBar_ < static_cast<int>(measures_.size()) - 1)
             sub += QString::fromUtf8("    Bars %1–%2").arg(firstBar_ + 1).arg(lastBar_ + 1);
         g.text(kPageW / 2, sy + 16, sub, g.font(9), Qt::AlignHCenter, st.muted);
+        if (barCount() < songBarCount()) {
+            const bool varies = std::any_of(printed_.begin(), printed_.end(), [](const PrintedBar& b) { return b.varies; });
+            QString note = QString("%1 bars, repeats written once").arg(songBarCount());
+            if (varies) note += QString::fromUtf8(" (≈: the repeat differs a little from what is written)");
+            g.text(kMarginX, sy + 23, note, g.font(7), Qt::AlignLeft, st.faint);
+        }
         g.text(kPageW - kMarginX, sy + 23, "Transcribed with FretLogic", g.font(7), Qt::AlignRight, st.faint);
     } else {
         g.text(kMarginX, kMarginTop + 2, title, g.font(8), Qt::AlignLeft, st.faint);
@@ -416,9 +429,37 @@ void TabLayout::paintPage(QPainter& painter, int pg, double pxPerMm, const Engra
                     g.text(stemX[ei], bottom + kRhythmDepth + 0.9, "3", smallFont, Qt::AlignHCenter | Qt::AlignVCenter, st.ink);
                 }
             }
-            g.line(lm.x1, top, lm.x1, bottom, 0.22, st.ink);
+            // Repeat signs: a thick and a thin line with two dots in the middle spaces.
+            const double dotA = top + staffH() / 2 - kLine, dotB = top + staffH() / 2 + kLine;
+            if (lm.bar.repeatStart) {
+                g.line(lm.x0 + 0.35, top, lm.x0 + 0.35, bottom, 0.6, st.ink);
+                g.line(lm.x0 + 1.15, top, lm.x0 + 1.15, bottom, 0.2, st.ink);
+                g.dot(lm.x0 + 1.9, dotA + kLine / 2, 0.38, st.ink);
+                g.dot(lm.x0 + 1.9, dotB - kLine / 2, 0.38, st.ink);
+            }
+            if (lm.bar.repeatEnd) {
+                g.dot(lm.x1 - 1.9, dotA + kLine / 2, 0.38, st.ink);
+                g.dot(lm.x1 - 1.9, dotB - kLine / 2, 0.38, st.ink);
+                g.line(lm.x1 - 1.15, top, lm.x1 - 1.15, bottom, 0.2, st.ink);
+                g.line(lm.x1 - 0.35, top, lm.x1 - 0.35, bottom, 0.6, st.ink);
+                if (lm.bar.times > 2 || lm.bar.varies) {
+                    QString label = lm.bar.times > 2 ? QString("%1x").arg(lm.bar.times) : QString();
+                    if (lm.bar.varies) label = QString::fromUtf8("≈ ") + (label.isEmpty() ? QString("2x") : label);
+                    g.text(lm.x1 - 0.2, top - 1.6, label, smallFont, Qt::AlignRight, st.ink);
+                }
+            } else {
+                g.line(lm.x1, top, lm.x1, bottom, 0.22, st.ink);
+            }
+            // First and second endings: a bracket over the bar with its number.
+            if (lm.bar.ending > 0) {
+                const double y = top - kAbove + 0.9;
+                g.line(lm.x0 + 0.4, y, lm.x1 - 0.6, y, 0.18, st.ink);
+                g.line(lm.x0 + 0.4, y, lm.x0 + 0.4, y + 2.2, 0.18, st.ink);
+                if (lm.bar.ending == 1) g.line(lm.x1 - 0.6, y, lm.x1 - 0.6, y + 2.2, 0.18, st.ink);
+                g.text(lm.x0 + 1.0, y + 2.3, QString("%1.").arg(lm.bar.ending), smallFont, Qt::AlignLeft, st.ink);
+            }
         }
-        if (s.last) {
+        if (s.last && !(!s.measures.empty() && s.measures.back().bar.repeatEnd)) {
             g.line(s.xEnd - 0.9, top, s.xEnd - 0.9, bottom, 0.2, st.ink);
             g.line(s.xEnd - 0.2, top, s.xEnd - 0.2, bottom, 0.6, st.ink);
         }

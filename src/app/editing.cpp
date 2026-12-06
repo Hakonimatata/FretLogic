@@ -178,36 +178,82 @@ int deleteHiddenNotes(Project& p) {
 }
 
 namespace {
-// Previous note on the same string that ends near (or overlaps) the start of n.
+// The visible note before n on the same string (what the editors draw a slide or slur from;
+// a note hidden by the confidence filter does not count).
 const TabNote* previousOnString(const Project& p, const TabNote& n) {
     const TabNote* best = nullptr;
     for (const TabNote& o : p.notes) {
-        if (&o == &n || o.position.string != n.position.string || o.startTick >= n.startTick) continue;
+        if (&o == &n || o.position.string != n.position.string || o.startTick >= n.startTick || !isVisible(p, o)) continue;
         if (!best || o.startTick > best->startTick) best = &o;
     }
     return best;
 }
+TabNote* nextOnString(Project& p, const TabNote& n) {
+    TabNote* best = nullptr;
+    for (TabNote& o : p.notes) {
+        if (&o == &n || o.position.string != n.position.string || o.startTick <= n.startTick || !isVisible(p, o)) continue;
+        if (!best || o.startTick < best->startTick) best = &o;
+    }
+    return best;
+}
+// A hammer-on and a pull-off are one key (H): either counts as "has it".
+bool hasTechnique(const TabNote& n, Technique t) {
+    if (t == Technique::HammerOn || t == Technique::PullOff)
+        return n.technique == Technique::HammerOn || n.technique == Technique::PullOff;
+    return n.technique == t;
+}
+void putTechnique(TabNote& n, Technique t) {
+    n.technique = t;
+    if (t == Technique::Bend && n.bendSemitones == 0) n.bendSemitones = 2;
+    if (t != Technique::Bend) n.bendSemitones = 0;
+    if (n.source == NoteSource::Detected) n.source = NoteSource::Edited;
+}
 }  // namespace
 
 void setTechnique(Project& p, const IdSet& ids, Technique t) {
-    for (const auto& id : ids) {
-        TabNote* n = findNote(p, id);
-        if (!n) continue;
-        Technique applied = t;
-        if (t == Technique::HammerOn || t == Technique::PullOff) {
-            const TabNote* prev = previousOnString(p, *n);
-            if (!prev) throw EditError("Hammer-on/pull-off needs an earlier note on the same string");
-            if (prev->pitch == n->pitch) throw EditError("Hammer-on/pull-off needs a different fret than the previous note");
-            applied = n->pitch > prev->pitch ? Technique::HammerOn : Technique::PullOff;
-        } else if (t == Technique::Slide) {
-            const TabNote* prev = previousOnString(p, *n);
-            if (!prev || prev->pitch == n->pitch) throw EditError("A slide needs an earlier note on the same string at another fret");
-        }
-        n->technique = n->technique == applied && t != Technique::None ? Technique::None : applied;
-        if (n->technique == Technique::Bend && n->bendSemitones == 0) n->bendSemitones = 2;
-        if (n->technique != Technique::Bend) n->bendSemitones = 0;
-        if (n->source == NoteSource::Detected) n->source = NoteSource::Edited;
+    std::vector<TabNote*> notes;
+    for (const auto& id : ids)
+        if (TabNote* n = findNote(p, id)) notes.push_back(n);
+    if (notes.empty()) return;
+    // A toggle: when every selected note has it already, it is removed, whatever the notes
+    // around them are now (a removal never needs a valid previous note).
+    if (t == Technique::None ||
+        std::all_of(notes.begin(), notes.end(), [&](const TabNote* n) { return hasTechnique(*n, t); })) {
+        for (TabNote* n : notes) putTechnique(*n, Technique::None);
+        return;
     }
+    const bool legato = t == Technique::HammerOn || t == Technique::PullOff || t == Technique::Slide;
+    std::vector<TabNote*> removeFrom;
+    std::string error;
+    int changed = 0;
+    for (TabNote* n : notes) {
+        if (hasTechnique(*n, t)) continue;
+        if (!legato) {
+            putTechnique(*n, t);
+            ++changed;
+            continue;
+        }
+        const TabNote* prev = previousOnString(p, *n);
+        if (prev && prev->pitch != n->pitch) {
+            putTechnique(*n, t == Technique::Slide      ? Technique::Slide
+                             : n->pitch > prev->pitch ? Technique::HammerOn
+                                                      : Technique::PullOff);
+            ++changed;
+            continue;
+        }
+        // The note a slide or slur starts from: the mark is drawn between it and the next
+        // note, so the key on either end removes it.
+        TabNote* next = nextOnString(p, *n);
+        if (next && hasTechnique(*next, t) && !ids.count(next->id)) {
+            removeFrom.push_back(next);
+            continue;
+        }
+        error = t == Technique::Slide ? "A slide needs an earlier note on the same string at another fret"
+                : !prev               ? "Hammer-on/pull-off needs an earlier note on the same string"
+                                      : "Hammer-on/pull-off needs a different fret than the previous note";
+    }
+    for (TabNote* n : removeFrom) putTechnique(*n, Technique::None);
+    if (changed == 0 && removeFrom.empty() && !error.empty()) throw EditError(error);
 }
 
 void toggleLetRing(Project& p, const IdSet& ids) {

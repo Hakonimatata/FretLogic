@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <chrono>
 #include <mutex>
+#include <thread>
 
 #include "miniaudio.h"
 
@@ -20,8 +22,12 @@ struct AudioInput::Impl {
     bool deviceOk = false;
     InputChannel channel = InputChannel::Mix;
     int sampleRate = 0;  // kept after stop (ma_device_uninit clears the device)
+    double latencyS = 0.0;
     std::string name;
     std::vector<ma_device_id> ids;  // from the last devices() call
+    // The simulated device (startSimulated): a thread feeding samples in real time.
+    std::thread simThread;
+    std::atomic<bool> simRunning{false};
 
     mutable std::mutex mutex;
     std::vector<std::unique_ptr<float[]>> chunks;
@@ -128,6 +134,8 @@ bool AudioInput::start(int deviceIndex, InputChannel channel) {
     impl_->deviceOk = true;
     impl_->sampleRate = static_cast<int>(impl_->device.sampleRate);
     impl_->name = impl_->device.capture.name;
+    impl_->latencyS = static_cast<double>(impl_->device.capture.internalPeriodSizeInFrames) *
+                      impl_->device.capture.internalPeriods / std::max(1u, impl_->device.capture.internalSampleRate);
     if (ma_device_start(&impl_->device) != MA_SUCCESS) {
         error_ = "Could not start recording";
         stop();
@@ -137,14 +145,55 @@ bool AudioInput::start(int deviceIndex, InputChannel channel) {
     return true;
 }
 
+bool AudioInput::startSimulated(std::vector<float> mono, int sampleRate) {
+    stop();
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->chunks.clear();
+        impl_->frames = 0;
+    }
+    impl_->peak = 0.f;
+    impl_->channel = InputChannel::Mix;
+    impl_->sampleRate = sampleRate;
+    impl_->latencyS = 0.0;
+    impl_->name = "Simulated input";
+    impl_->simRunning = true;
+    impl_->simThread = std::thread([this, mono = std::move(mono), sampleRate] {
+        const size_t block = static_cast<size_t>(sampleRate / 100);
+        const auto t0 = std::chrono::steady_clock::now();
+        size_t pos = 0;
+        while (impl_->simRunning) {
+            // Everything due by now (real time), then wait for the next block.
+            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            const size_t due = static_cast<size_t>(elapsed * sampleRate);
+            while (pos + block <= due) {
+                float buf[4800];
+                const size_t n = std::min(block, sizeof(buf) / sizeof(float));
+                for (size_t i = 0; i < n; ++i) buf[i] = pos + i < mono.size() ? mono[pos + i] : 0.f;
+                impl_->append(buf, static_cast<ma_uint32>(n), 1);
+                pos += n;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+    error_.clear();
+    return true;
+}
+
 void AudioInput::stop() {
     if (impl_->deviceOk) {
         ma_device_uninit(&impl_->device);  // stops the device and waits for the callback
         impl_->deviceOk = false;
     }
+    if (impl_->simThread.joinable()) {
+        impl_->simRunning = false;
+        impl_->simThread.join();
+    }
 }
 
-bool AudioInput::isRecording() const { return impl_->deviceOk; }
+bool AudioInput::isRecording() const { return impl_->deviceOk || impl_->simRunning; }
+
+double AudioInput::latencyS() const { return impl_->latencyS; }
 
 int AudioInput::sampleRate() const { return impl_->sampleRate; }
 

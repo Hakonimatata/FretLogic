@@ -17,6 +17,8 @@ PdfResult exportPdf(const Project& project, const std::filesystem::path& file, c
     LayoutOptions lo;
     lo.firstBar = options.firstBar;
     lo.lastBar = options.lastBar;
+    lo.condenseRepeats = options.condenseRepeats;
+    lo.repeatTolerance = options.repeatTolerance;
     // Notes hidden by the confidence filter are not printed.
     const TabLayout layout(project, soundingNotes(project), lo);  // muted notes are left out
     if (layout.barCount() == 0) throw std::runtime_error("Nothing to export");
@@ -38,7 +40,7 @@ PdfResult exportPdf(const Project& project, const std::filesystem::path& file, c
     }
     painter.end();
     if (!QFile::exists(QString::fromStdWString(file.wstring()))) throw std::runtime_error("PDF was not written");
-    return PdfResult{layout.pageCount(), layout.barCount(), layout.systemCount()};
+    return PdfResult{layout.pageCount(), layout.songBarCount(), layout.systemCount(), layout.barCount()};
 }
 
 }  // namespace fl

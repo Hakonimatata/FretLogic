@@ -25,6 +25,7 @@
 #include "project/project_file.h"
 #include "tab/pattern_fill.h"
 #include "tab/quantize.h"
+#include "gui/recorder.h"
 
 #ifndef FL_VERSION
 #define FL_VERSION "dev"
@@ -65,20 +66,29 @@ namespace {
 QString qpath(const std::filesystem::path& p) { return QString::fromStdWString(p.wstring()); }
 std::filesystem::path fspath(const QString& s) { return std::filesystem::path(s.toStdWString()); }
 
-std::shared_ptr<const TrackBuffer> toOutput(const AudioData& a, int outRate) {
-    auto buf = std::make_shared<TrackBuffer>();
-    buf->channels = std::min(2, std::max(1, a.channels));
-    std::vector<float> src;
+// The audio at the output rate with at most two channels (the first two of a wider file).
+AudioData atOutputRate(const AudioData& a, int outRate) {
+    AudioData r;
+    r.sampleRate = outRate;
+    r.channels = std::min(2, std::max(1, a.channels));
     if (a.channels <= 2) {
-        src = a.interleaved;
-    } else {  // downmix > 2 channels to stereo (first two channels)
-        src.resize(a.frames() * 2);
-        for (size_t i = 0; i < a.frames(); ++i) {
-            src[2 * i] = a.interleaved[i * static_cast<size_t>(a.channels)];
-            src[2 * i + 1] = a.interleaved[i * static_cast<size_t>(a.channels) + 1];
-        }
+        r.interleaved = resampleInterleaved(a.interleaved, r.channels, a.sampleRate, outRate);
+        return r;
     }
-    buf->samples = resampleInterleaved(src, buf->channels, a.sampleRate, outRate);
+    std::vector<float> src(a.frames() * 2);
+    for (size_t i = 0; i < a.frames(); ++i) {
+        src[2 * i] = a.interleaved[i * static_cast<size_t>(a.channels)];
+        src[2 * i + 1] = a.interleaved[i * static_cast<size_t>(a.channels) + 1];
+    }
+    r.interleaved = resampleInterleaved(src, 2, a.sampleRate, outRate);
+    return r;
+}
+
+std::shared_ptr<const TrackBuffer> toOutput(const AudioData& a, int outRate) {
+    AudioData r = atOutputRate(a, outRate);
+    auto buf = std::make_shared<TrackBuffer>();
+    buf->channels = r.channels;
+    buf->samples = std::move(r.interleaved);
     return buf;
 }
 
@@ -160,9 +170,11 @@ Controller::Controller(QObject* parent) : QObject(parent), autosave_(AutosaveSto
         r.width = s.value("playback/reverbWidth", r.width).toDouble();
     }
     resetSession(Project{}, std::nullopt);
+    recorder_ = std::make_unique<Recorder>(this);
 }
 
 Controller::~Controller() {
+    recorder_.reset();  // stops a recording and its live-note thread
     analysisCancel_ = true;
     if (stretchCancel_) stretchCancel_->store(true);
     output_.setTransport(nullptr);
@@ -184,15 +196,20 @@ QString Controller::displayName() const {
 }
 
 void Controller::resetSession(Project p, std::optional<std::filesystem::path> file) {
+    // The loop goes first: stop() returns to the loop start, which would leave the transport
+    // in the middle of the new project while the playhead shows 0:00.
+    loop_.reset();
+    transport_->clearLoop();
+    playWhenReady_ = false;
     stop();
+    transport_->seek(0);
     project_ = std::move(p);
     history_.clear();
     history_.markClean();
     filePath_ = std::move(file);
     selection_.clear();
     primary_.clear();
-    loop_.reset();
-    transport_->clearLoop();
+    resetListening();
     suggestion_.reset();
     ++suggestionGeneration_;
     emit instrumentSuggestionChanged();
@@ -202,10 +219,19 @@ void Controller::resetSession(Project p, std::optional<std::filesystem::path> fi
     peaks_.reset();
     sources_.clear();
     sourcePeaks_.clear();
+    outSources_.clear();
     loadingTakes_.clear();
     mixedSignature_.clear();
+    if (stretchCancel_) stretchCancel_->store(true);  // a stretch of the old audio never lands here
+    ++stretchGeneration_;
+    busy_.erase("audio");  // loads of the old session are dropped when they finish
+    busy_.erase("lane");
+    busy_.erase("mix");
+    busy_.erase("stretch");
+    emit busyChanged(busyText());
     ++sessionGeneration_;
     ++mixGeneration_;
+    analyzeScopeAfterMix_.reset();
     analyzeAfterMix_.reset();
     selectedClip_.clear();
     originalOut_.reset();
@@ -351,12 +377,22 @@ void Controller::loadAudioAsync(const std::filesystem::path& path, std::vector<u
     setBusy("audio", true, tr("Loading %1…").arg(label));
     workers_.run([this, path, bytes = std::move(bytes), newImport, label, gen, outRate] {
         try {
+            // The file's hash (to notice a changed file later) runs beside the decoding.
+            std::string sha;
+            std::thread hasher;
+            if (newImport && !path.empty()) hasher = std::thread([&sha, path] { sha = sha256File(path); });
+            struct JoinGuard {
+                std::thread& t;
+                ~JoinGuard() {
+                    if (t.joinable()) t.join();
+                }
+            } joinHasher{hasher};
             AudioData a = bytes.empty() ? loadAudioFile(path) : decodeAudioMemory(bytes.data(), bytes.size());
             if (a.frames() == 0) throw AudioError("The file contains no audio");
             auto peaks = std::make_shared<const WaveformPeaks>(a.mono(), a.sampleRate);
             auto out = toOutput(a, outRate);
             auto source = std::make_shared<const AudioData>(std::move(a));
-            const std::string sha = (newImport && !path.empty()) ? sha256File(path) : std::string();
+            if (hasher.joinable()) hasher.join();
             const int sr = source->sampleRate, ch = source->channels;
             const double dur = source->durationS();
             QMetaObject::invokeMethod(
@@ -364,6 +400,7 @@ void Controller::loadAudioAsync(const std::filesystem::path& path, std::vector<u
                 [this, peaks, out, source, gen, newImport, path, sha, sr, ch, dur, label]() mutable {
                     if (gen != audioGeneration_) return;
                     setBusy("audio", false);
+                    outSources_.erase("");  // a new main recording: converted again when mixed
                     if (newImport) {
                         edit(tr("Import audio"), [&](Project& p) {
                             AudioReference ref;
@@ -428,6 +465,7 @@ void Controller::syncAudioWithProject() {
         peaks_.reset();
         sources_.erase("");
         sourcePeaks_.erase("");
+        outSources_.erase("");
         mixedSignature_.clear();
         originalOut_.reset();
         transport_->removeTrack(track::kOriginal);
@@ -711,6 +749,81 @@ void Controller::addRecordedTake(const QString& path, double startS, TakeMode mo
                 5000);
 }
 
+void Controller::addRecordedTake(std::shared_ptr<const AudioData> data, const QString& path, double startS, int lane,
+                                 bool analyzeTake) {
+    if (!data || data->frames() == 0) return;
+    AudioTake take;
+    const auto file = fspath(path);
+    take.id = newId();
+    take.ref.path = pathToUtf8(file);
+    take.ref.absolutePath = pathToUtf8(std::filesystem::absolute(file));
+    take.ref.sampleRate = data->sampleRate;
+    take.ref.channels = data->channels;
+    take.ref.durationS = data->durationS();
+    sources_[take.id] = data;
+    sourcePeaks_[take.id] = std::make_shared<const WaveformPeaks>(data->mono(), data->sampleRate);
+    const bool newLane = lane >= laneCount() || std::none_of(clips().begin(), clips().end(), [&](const AudioClip& c) {
+                             return c.lane == lane;
+                         });
+    std::string clip;
+    int placed = lane;
+    edit(newLane ? tr("Record take") : tr("Record over %1").arg(laneName(lane)), [&](Project& p) {
+        clip = addTakeClip(p, take, startS, TakeMode::Overwrite, lane);
+        if (const AudioClip* c = findClip(p, clip)) placed = c->lane;
+    });
+    selectClip(clip);
+    if (analyzeTake && !clip.empty()) {
+        AnalysisScope scope;
+        scope.kind = AnalysisScope::Kind::Clip;
+        scope.lane = placed;
+        scope.clip = clip;
+        analyzeScopeAfterMix_ = scope;  // once the take is mixed in (the clip has audio to show)
+    }
+    const int s = static_cast<int>(startS);
+    emit status(tr("Take kept on %1 from %2:%3 (%4 s) - Ctrl+Z removes it")
+                    .arg(newLane ? tr("lane %1").arg(placed + 1) : laneName(placed))
+                    .arg(s / 60)
+                    .arg(s % 60, 2, 10, QChar('0'))
+                    .arg(take.ref.durationS, 0, 'f', 1),
+                8000);
+}
+
+void Controller::beginRecordingPlayback(double startS, std::shared_ptr<const TrackBuffer> countIn, bool hearSong) {
+    if (auditionStage_ != 0) {
+        auditionTimer_.stop();
+        auditionStage_ = 0;
+    }
+    playWhenReady_ = false;
+    transport_->pause();
+    transport_->setFreeRun(true);  // a take may run past the end of the song
+    seek(startS);
+    recordingMutesSong_ = !hearSong;
+    if (metronome_) {
+        // The click goes on for as long as the take may run (five minutes past the start).
+        const double total = std::max(durationS(), startS + 300.0);
+        auto click = std::make_shared<TrackBuffer>();
+        click->channels = 1;
+        click->samples = renderMetronome(playbackTempo(), total, outRate_);
+        transport_->setTrack(track::kMetronome, click);
+    }
+    applyTrackStates();
+    transport_->playWithCountIn(std::move(countIn));
+    playStartS_ = startS;
+    emit playStateChanged(true);
+}
+
+void Controller::endRecordingPlayback(double returnToS) {
+    transport_->pause();
+    transport_->setFreeRun(false);
+    recordingMutesSong_ = false;
+    applyTrackStates();
+    if (metronome_) scheduleTabRender();  // the metronome back to the song's length
+    seek(returnToS);
+    emit playStateChanged(false);
+}
+
+double Controller::transportPositionS() const { return transportToSong(transport_->position()); }
+
 std::string Controller::mixSignature() const {
     const bool plain = fl::laneSettings(project_, 0).gain == 1.0 && !fl::laneSettings(project_, 0).muted;
     if (clipsAreImplicit(project_) && plain) return sources_.count("") ? "implicit" : "implicit-none";
@@ -781,23 +894,46 @@ void Controller::scheduleMix() {
     }
     if (rate == 0) return;
     const int outRate = outRate_;
+    const auto cachedOut = outSources_;
     setBusy("mix", true, tr("Mixing audio clips…"));
-    workers_.run([this, gen, implicit, clips, sources, main, mainPeaks, rate, channels, outRate] {
+    workers_.run([this, gen, implicit, clips, sources, main, mainPeaks, rate, channels, outRate, cachedOut] {
         std::shared_ptr<const WaveformPeaks> peaks;
         std::shared_ptr<const TrackBuffer> out;
+        std::map<std::string, std::shared_ptr<const AudioData>> converted;  // new output-rate sources
         if (implicit && main) {
             peaks = mainPeaks;
             out = toOutput(*main, outRate);
         } else {
-            const AudioData a = mixClips(clips, sources, rate, channels);
-            if (a.frames() > 0) {
-                peaks = std::make_shared<const WaveformPeaks>(a.mono(), a.sampleRate);
-                out = toOutput(a, outRate);
+            // What the waveform shows and the analysis hears: the mix at the recording's rate.
+            const AudioData a = mixClips(clips, sources, rate, 1);
+            if (a.frames() > 0) peaks = std::make_shared<const WaveformPeaks>(a.mono(), a.sampleRate);
+            // What is heard: the same clips mixed from sources already at the output rate
+            // (each converted once and kept), so moving or trimming a clip is quick.
+            std::map<std::string, std::shared_ptr<const AudioData>> atOut;
+            for (const auto& [take, src] : sources) {
+                if (!src) continue;
+                if (const auto it = cachedOut.find(take); it != cachedOut.end() && it->second) {
+                    atOut[take] = it->second;
+                    continue;
+                }
+                auto conv = std::make_shared<const AudioData>(atOutputRate(*src, outRate));
+                atOut[take] = conv;
+                converted[take] = conv;
+            }
+            AudioData o = mixClips(clips, atOut, outRate, channels);
+            if (o.frames() > 0) {
+                auto buf = std::make_shared<TrackBuffer>();
+                buf->channels = o.channels;
+                buf->samples = std::move(o.interleaved);
+                out = buf;
             }
         }
         QMetaObject::invokeMethod(
             this,
-            [this, gen, peaks, out] {
+            [this, gen, peaks, out, converted, outRate] {
+                if (outRate == outRate_)
+                    for (const auto& [take, conv] : converted)
+                        if (sources_.count(take)) outSources_[take] = conv;
                 if (gen != mixGeneration_) return;
                 setBusy("mix", false);
                 setAudioBuffers(peaks, out);
@@ -805,6 +941,11 @@ void Controller::scheduleMix() {
                     const auto r = *analyzeAfterMix_;
                     analyzeAfterMix_.reset();
                     analyze(std::make_pair(std::max(0.0, r.first), std::min(r.second, audioDurationS())));
+                }
+                if (analyzeScopeAfterMix_ && !analysisRunning_) {
+                    const AnalysisScope scope = *analyzeScopeAfterMix_;
+                    analyzeScopeAfterMix_.reset();
+                    analyze(std::nullopt, scope);
                 }
             },
             Qt::QueuedConnection);
@@ -1312,12 +1453,22 @@ TempoMap Controller::playbackTempo() const {
 bool Controller::isPlaying() const { return transport_->playing(); }
 
 void Controller::togglePlay() {
+    if (recorder_ && recorder_->active()) {  // Space while recording: stop and keep the take
+        recorder_->stop(true);
+        return;
+    }
     if (auditionStage_ != 0) {  // stop the review snippet, back to the listening mode
         const PlaybackMode m = auditionMode_;
         const bool loop = auditionLoop_;
         cancelAudition();
         setMode(m);
         setLoopEnabled(loop);
+        return;
+    }
+    if (playWhenReady_) {  // Play again while waiting for the audio: do not start after all
+        playWhenReady_ = false;
+        emit status(tr("Playback will not start by itself"), 2000);
+        emit playbackSettingsChanged();
         return;
     }
     if (isPlaying()) {
@@ -1328,28 +1479,58 @@ void Controller::togglePlay() {
     }
 }
 
+bool Controller::audioLoading() const {
+    for (const char* key : {"audio", "lane", "mix", "stretch"})
+        if (busy_.count(key)) return true;
+    return false;
+}
+
 void Controller::play() {
     if (!output_.isOpen()) {
         emit errorOccurred(tr("No audio output"), tr("No audio output device is available: %1")
                                                       .arg(QString::fromStdString(output_.error())));
         return;
     }
+    // The recording is still being loaded (or mixed, or stretched to the speed): start as soon
+    // as it is in, instead of playing nothing or only the tab.
+    const bool audioExpected = project_.audio.has_value() || !project_.takes.empty();
+    const bool tabExpected = !project_.notes.empty() && busy_.count("tab");
+    if ((audioExpected && !transport_->hasTrack(track::kOriginal) && audioLoading()) ||
+        (transport_->lengthFrames() == 0 && (audioLoading() || tabExpected))) {
+        if (!playWhenReady_) {
+            playWhenReady_ = true;
+            emit status(tr("%1 Playback starts when it is ready.").arg(busyText()), 4000);
+            emit playbackSettingsChanged();
+        }
+        return;
+    }
     if (transport_->lengthFrames() == 0) {
         emit status(tr("Nothing to play yet — import audio or add notes."), 3000);
         return;
     }
+    playWhenReady_ = false;
     transport_->play();
     playStartS_ = transportToSong(transport_->position());  // after a loop jump, the loop start
     emit playStateChanged(true);
 }
 
 void Controller::pause() {
+    if (recorder_ && recorder_->active()) {
+        recorder_->stop(true);
+        return;
+    }
+    playWhenReady_ = false;
     transport_->pause();
     emit playStateChanged(false);
 }
 
 void Controller::stop() {
     if (!transport_) return;
+    if (recorder_ && recorder_->active()) {
+        recorder_->stop(true);
+        return;
+    }
+    playWhenReady_ = false;
     transport_->stop();
     positionS_ = transportToSong(transport_->position());
     emit playStateChanged(false);
@@ -1365,6 +1546,10 @@ void Controller::seek(double songS) {
 }
 
 void Controller::pollPosition() {
+    if (++watchdogTicks_ >= 66) {  // about once a second
+        watchdogTicks_ = 0;
+        checkOutputDevice();
+    }
     const bool playing = transport_->playing();
     if (playing != wasPlaying_) {
         wasPlaying_ = playing;
@@ -1405,6 +1590,10 @@ void Controller::applyTrackStates() {
             tabOn = abTab_;
             break;
     }
+    // With no tab to hear (a new project, notes not analysed yet), Hear Tab and A/B would be
+    // silence: the recording plays instead.
+    if (!transport_->hasTrack(track::kTab)) origOn = true;
+    if (recordingMutesSong_) origOn = tabOn = false;  // recording without playing along
     auto apply = [&](const std::string& name, bool modeOn) {
         const TrackPrefs& p = prefs_[name];
         transport_->setGain(name, p.gain);
@@ -1414,6 +1603,53 @@ void Controller::applyTrackStates() {
     apply(track::kOriginal, origOn);
     apply(track::kTab, tabOn);
     apply(track::kMetronome, metronome_);
+}
+
+void Controller::resetListening() {
+    // Solos (focus), mutes and the source are listening states of the last song: a new or
+    // opened project starts with everything audible. Volumes and the metronome stay.
+    bool changed = mode_ != PlaybackMode::Both || abTab_;
+    for (auto& [name, p] : prefs_) {
+        changed |= p.muted || p.soloed;
+        p.muted = p.soloed = false;
+    }
+    mode_ = PlaybackMode::Both;
+    abTab_ = false;
+    applyTrackStates();
+    if (changed) emit playbackSettingsChanged();
+}
+
+void Controller::checkOutputDevice() {
+    if (!output_.isOpen() || output_.ensureRunning()) return;
+    // The device stopped and does not start again (unplugged, taken by another program, a
+    // driver reset): open the default device anew.
+    const bool wasPlaying = isPlaying();
+    pause();
+    output_.setTransport(nullptr);
+    if (!output_.open()) {
+        emit status(tr("The audio output stopped and could not be reopened: %1").arg(QString::fromStdString(output_.error())),
+                    10000);
+        return;
+    }
+    const int rate = output_.sampleRate();
+    if (rate != outRate_) {
+        // Another device rate: every buffer is rebuilt at it.
+        const double at = positionS_;
+        outRate_ = rate;
+        transport_ = std::make_unique<Transport>(outRate_, 2);
+        outSources_.clear();
+        originalOut_.reset();
+        applyTrackStates();
+        setLoopRange(loop_);
+        setLoopEnabled(loopEnabled_);
+        mixedSignature_.clear();
+        if (!sources_.empty()) scheduleMix();
+        startTabRender();
+        seek(at);
+    }
+    output_.setTransport(transport_.get());
+    emit status(tr("Audio output reopened: %1").arg(audioDeviceDescription()), 6000);
+    if (wasPlaying) play();
 }
 
 void Controller::setMode(PlaybackMode m) {
@@ -1674,7 +1910,9 @@ bool Controller::exportPdf(const QString& path, const PdfOptions& options, QStri
         PdfOptions o = options;
         o.appVersion = FL_VERSION;
         const PdfResult r = fl::exportPdf(project_, fspath(path), o);
-        emit status(tr("Exported PDF: %1 bar(s) on %2 page(s)").arg(r.bars).arg(r.pages), 5000);
+        emit status(r.printedBars < r.bars ? tr("Exported PDF: %1 bar(s) written as %2 with repeats, on %3 page(s)").arg(r.bars).arg(r.printedBars).arg(r.pages)
+                                           : tr("Exported PDF: %1 bar(s) on %2 page(s)").arg(r.bars).arg(r.pages),
+                    5000);
         return true;
     } catch (const std::exception& e) {
         if (error) *error = QString::fromStdString(e.what());
@@ -1766,6 +2004,16 @@ void Controller::setBusy(const QString& key, bool on, const QString& text) {
     if (on) busy_[key] = text;
     else busy_.erase(key);
     emit busyChanged(busy_.empty() ? QString() : busy_.begin()->second);
+    if (!on && playWhenReady_) {
+        // After the caller has put the new audio in place (it clears the busy flag first).
+        QTimer::singleShot(0, this, [this] {
+            if (playWhenReady_ && !audioLoading() && !(busy_.count("tab") && transport_->lengthFrames() == 0)) {
+                playWhenReady_ = false;
+                play();
+                emit playbackSettingsChanged();
+            }
+        });
+    }
 }
 
 }  // namespace fl::ui

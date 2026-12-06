@@ -2,6 +2,8 @@
 
 #include <QAction>
 #include <QActionGroup>
+#include <QCheckBox>
+#include <QComboBox>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QDialog>
@@ -23,6 +25,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
+#include <QShortcut>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStatusBar>
@@ -32,7 +35,9 @@
 #include <QVBoxLayout>
 #include <cmath>
 
+#include "app/editing.h"
 #include "core/pitch.h"
+#include "export/tab_layout.h"
 #include "gui/column_splitter.h"
 #include "gui/controller.h"
 #include "gui/icons.h"
@@ -40,7 +45,7 @@
 #include "gui/inspector.h"
 #include "gui/midi_import_dialog.h"
 #include "gui/panels.h"
-#include "gui/record_dialog.h"
+#include "gui/recorder.h"
 #include "gui/sound_panel.h"
 #include "gui/tab_editor.h"
 #include "gui/tab_pane.h"
@@ -266,8 +271,20 @@ void MainWindow::buildActions() {
     importAct_ = act(tr("&Import Audio…"), "import", QKeySequence(Qt::CTRL | Qt::Key_I), [this] { importAudio(); });
     importMidiAct_ = act(tr("Import M&IDI…"), "midi", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_I), [this] { importMidi(); });
     importMidiAct_->setToolTip(tr("Put the notes of a MIDI file into the tab and the piano roll"));
-    recordAct_ = act(tr("&Record…"), "record", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N), [this] { record(); });
-    recordAct_->setToolTip(tr("Record from an audio input with live notes, then analyze the take"));
+    recordAct_ = act(tr("&Record"), "record", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N), [this] { record(); });
+    recordAct_->setToolTip(tr("Record from the playhead into the armed lane (or a new lane), with a count-in and live notes.\n"
+                              "Again, Space or Stop: keep the take. Esc: discard it. The record button's arrow has the input settings."));
+    {
+        // Esc while recording throws the take away (only then: Esc means other things elsewhere).
+        auto* discard = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+        discard->setEnabled(false);
+        connect(discard, &QShortcut::activated, this, [this] { c_->recorder()->stop(false); });
+        connect(c_->recorder(), &Recorder::stateChanged, this, [this, discard] {
+            const bool on = c_->recorder()->active();
+            discard->setEnabled(on);
+            recordAct_->setText(on ? tr("Stop &Recording") : tr("&Record"));
+        });
+    }
     importAct_->setToolTip(tr("Put an audio file in the timeline (a new lane when there is audio already).\n"
                               "Then analyze all of it, a clip, a lane or a section you cut out."));
     importRefAct_ = act(tr("Import Audio as Re&ference…"), "", QKeySequence(), [this] { importAudio(true); });
@@ -431,7 +448,7 @@ void MainWindow::buildMenus() {
     });
     setIcon(muteClip, "mute");
     audio->addAction(tr("&Cut Audio in Loop Range"), this, [this] { c_->cutLoopRange(); });
-    QAction* layer = audio->addAction(tr("&Record a Layer…"), this, [this] { record(); });
+    QAction* layer = audio->addAction(tr("Record a &Layer"), this, [this] { recordLayer(); });
     setIcon(layer, "layers");
     connect(audio, &QMenu::aboutToShow, this, [this, audio] {
         const bool has = c_->hasAudio(), sel = !c_->selectedClip().empty();
@@ -796,34 +813,23 @@ void MainWindow::importMidi(QString path, bool ask) {
 }
 
 void MainWindow::record() {
+    // Recording goes straight into the timeline (Description.md "Runde 13"): from the playhead,
+    // into the armed lane (or a new one). Again: stop and keep the take.
+    Recorder* r = c_->recorder();
+    if (!r->active() && c_->analysisRunning()) return;
+    r->toggle();
+}
+
+void MainWindow::recordLayer() {
+    // A layer: a take on a new lane, whatever is armed.
+    Recorder* r = c_->recorder();
+    if (r->active()) {
+        r->stop(true);
+        return;
+    }
     if (c_->analysisRunning()) return;
-    const bool hadAudio = c_->hasAudio();
-    if (!hadAudio && !confirmDiscard()) return;
-    c_->pause();
-    RecordDialog dlg(c_, this);
-    if (dlg.exec() != QDialog::Accepted) return;
-    if (dlg.placement() != RecordDialog::Placement::NewProject) {
-        // Onto the timeline of this project: a new lane, or over the recording.
-        c_->addRecordedTake(dlg.takePath(), dlg.startS(),
-                            dlg.placement() == RecordDialog::Placement::Overwrite ? TakeMode::Overwrite : TakeMode::Layer,
-                            dlg.analyzeAfter());
-        return;
-    }
-    if (hadAudio && !confirmDiscard()) {
-        statusBar()->showMessage(tr("The take is kept in %1").arg(QDir::toNativeSeparators(dlg.takePath())), 10000);
-        return;
-    }
-    // A take starts a new project with the same instrument and settings.
-    const Project old = c_->project();
-    if (old.audio || !old.notes.empty()) {
-        c_->newProject();
-        c_->edit(tr("Recording settings"), [&](Project& p) {
-            p.instrument = old.instrument;
-            p.settings = old.settings;
-        });
-    }
-    rememberDir(dlg.takePath());
-    c_->importAudio(dlg.takePath(), dlg.analyzeAfter());
+    if (r->armedLane() != c_->laneCount()) r->armLane(c_->laneCount());
+    r->start();
 }
 
 void MainWindow::relinkAudio() {
@@ -862,6 +868,52 @@ void MainWindow::exportPdf() {
     row->addStretch(1);
     v->addWidget(all);
     v->addLayout(row);
+    // Repeats: bars that print alike are written once between |: :| (tab/repeats.h).
+    auto* condense = new QCheckBox(tr("Write repeated bars once, with repeat signs"));
+    condense->setToolTip(tr("Bars that repeat in a row are written once between |: and :| (\"3x\" for more\n"
+                            "passes); a passage that comes back with another last bar gets 1. and 2. endings."));
+    condense->setChecked(QSettings().value("export/condenseRepeats", false).toBool());
+    auto* tolerance = new QComboBox;
+    tolerance->addItem(tr("Only bars that are exactly alike"), 0);
+    tolerance->addItem(tr("Also bars with 1 note different"), 1);
+    tolerance->addItem(tr("Also bars with up to 2 notes different"), 2);
+    tolerance->setToolTip(tr("A transcription of a real performance seldom repeats note for note. With a tolerance,\n"
+                             "nearly alike bars are folded too: the first pass is printed and the repeat sign gets\n"
+                             "a ≈ (the notes of the later passes that differ are not on the page)."));
+    tolerance->setCurrentIndex(std::clamp(QSettings().value("export/repeatTolerance", 0).toInt(), 0, 2));
+    auto* condenseInfo = new QLabel;
+    condenseInfo->setObjectName("muted");
+    auto* tolRow = new QHBoxLayout;
+    tolRow->setContentsMargins(22, 0, 0, 0);
+    tolRow->addWidget(tolerance);
+    tolRow->addWidget(condenseInfo, 1);
+    v->addWidget(condense);
+    v->addLayout(tolRow);
+    auto barsChosen = [=] {
+        LayoutOptions lo;
+        if (range->isChecked()) {
+            lo.firstBar = std::min(from->value(), to->value()) - 1;
+            lo.lastBar = std::max(from->value(), to->value()) - 1;
+        }
+        return lo;
+    };
+    auto updateInfo = [this, condense, tolerance, condenseInfo, barsChosen] {
+        LayoutOptions lo = barsChosen();
+        lo.condenseRepeats = true;
+        lo.repeatTolerance = tolerance->currentData().toInt();
+        const TabLayout folded(c_->project(), soundingNotes(c_->project()), lo);
+        const int song = folded.songBarCount(), printed = folded.barCount();
+        condenseInfo->setText(printed < song ? tr("%1 bars → %2 printed").arg(song).arg(printed)
+                                             : tr("no bars repeat in a row"));
+        condenseInfo->setEnabled(condense->isChecked());
+        tolerance->setEnabled(condense->isChecked());
+    };
+    connect(condense, &QCheckBox::toggled, &dlg, updateInfo);
+    connect(tolerance, &QComboBox::currentIndexChanged, &dlg, updateInfo);
+    connect(range, &QRadioButton::toggled, &dlg, updateInfo);
+    connect(from, &QSpinBox::valueChanged, &dlg, updateInfo);
+    connect(to, &QSpinBox::valueChanged, &dlg, updateInfo);
+    updateInfo();
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
@@ -872,6 +924,10 @@ void MainWindow::exportPdf() {
         opt.firstBar = std::min(from->value(), to->value()) - 1;
         opt.lastBar = std::max(from->value(), to->value()) - 1;
     }
+    opt.condenseRepeats = condense->isChecked();
+    opt.repeatTolerance = tolerance->currentData().toInt();
+    QSettings().setValue("export/condenseRepeats", opt.condenseRepeats);
+    QSettings().setValue("export/repeatTolerance", tolerance->currentIndex());
     const QString base = c_->filePath() ? QString::fromStdWString(c_->filePath()->stem().wstring())
                                         : QString::fromStdString(c_->project().title);
     const QString path = QFileDialog::getSaveFileName(this, tr("Export PDF"), QDir(lastDir()).filePath(base + ".pdf"),

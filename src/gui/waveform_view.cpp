@@ -18,6 +18,7 @@
 #include "app/clips.h"
 #include "gui/controller.h"
 #include "gui/icons.h"
+#include "gui/recorder.h"
 #include "gui/theme.h"
 #include "gui/timeline.h"
 
@@ -73,6 +74,15 @@ WaveformView::WaveformView(Controller* controller, TimelineModel* timeline, QWid
     connect(c_, &Controller::clipSelectionChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::projectChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::playbackSettingsChanged, this, qOverload<>(&QWidget::update));
+    connect(c_, &Controller::busyChanged, this, qOverload<>(&QWidget::update));
+    connect(c_->recorder(), &Recorder::armChanged, this, qOverload<>(&QWidget::update));
+    connect(c_->recorder(), &Recorder::stateChanged, this, qOverload<>(&QWidget::update));
+    connect(c_->recorder(), &Recorder::liveUpdated, this, [this] {
+        // Only the growing take (and where it was last time) is repainted, 30 times a second.
+        const QRect now = liveTakeRect();
+        update(now.united(lastLiveRect_));
+        lastLiveRect_ = now;
+    });
     connect(c_, &Controller::positionChanged, this, [this](double s) {
         const double x = tl_->xForTime(s);
         if (std::abs(x - lastPlayheadX_) >= 1.0) {
@@ -88,7 +98,19 @@ WaveformView::WaveformView(Controller* controller, TimelineModel* timeline, QWid
 void WaveformView::resizeEvent(QResizeEvent*) { tl_->setViewWidth(width()); }
 
 int WaveformView::lanesShown() const {
-    return c_->laneCount() + (clipDrag_ == ClipDrag::Move ? 1 : 0);
+    return c_->laneCount() + (clipDrag_ == ClipDrag::Move || recordsNewLane() ? 1 : 0);
+}
+
+bool WaveformView::recordsNewLane() const {
+    // An armed new lane, or a take going to one: shown as an extra row under the lanes.
+    const Recorder* r = c_->recorder();
+    return r->active() ? r->liveLane() >= c_->laneCount() : r->armedLane() >= c_->laneCount();
+}
+
+QPointF WaveformView::armCenter(int lane) const {
+    const double top = laneTop(lane), h = laneHeight();
+    const double left = tl_->leftMargin();
+    return h >= 34 ? QPointF(left / 2.0, top + h - 9.0) : QPointF(left - 8.0, top + h / 2.0);
 }
 
 double WaveformView::laneHeight() const {
@@ -191,6 +213,74 @@ void WaveformView::paintClip(QPainter& p, const AudioClip& c, const QRect& dirty
     }
 }
 
+QRect WaveformView::liveTakeRect() const {
+    const Recorder* r = c_->recorder();
+    if (!r->active()) return {};
+    const double x0 = tl_->xForTime(r->takeStartS());
+    const double x1 = tl_->xForTime(r->takeStartS() + r->takeLengthS());
+    const double top = laneTop(r->liveLane());
+    // The header is wide enough to read ("Count-in…") before the take has any length.
+    return QRectF(x0, top + 1, std::max(x1 - x0, 76.0), laneHeight() - 2).toAlignedRect().adjusted(-2, -1, 2, 1);
+}
+
+void WaveformView::paintLiveTake(QPainter& p, const QRect& dirty) {
+    const Recorder* r = c_->recorder();
+    if (!r->active()) return;
+    const Palette& pal = colors();
+    const double x0 = tl_->xForTime(r->takeStartS());
+    const double len = r->takeLengthS();
+    const double x1 = tl_->xForTime(r->takeStartS() + len);
+    const double top = laneTop(r->liveLane()) + 1, h = laneHeight() - 2;
+    const double headerH = laneHeight() >= 40 ? 14 : 10;
+    const bool counting = r->state() == Recorder::State::CountIn || len <= 0.0;
+    const QRectF body(x0, top, std::max(2.0, x1 - x0), h);
+    p.save();
+    QColor fill = pal.record;
+    fill.setAlpha(26);
+    if (!counting) {
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(QPen(pal.record, 1.2));
+        p.setBrush(fill);
+        p.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3);
+        p.setRenderHint(QPainter::Antialiasing, false);
+    }
+    QColor head = pal.record;
+    head.setAlpha(counting ? 90 : 170);
+    const QRectF hr(x0 + 1, top + 1, std::max(74.0, body.width() - 2), headerH);
+    p.fillRect(hr, head);
+    p.setPen(pal.text);
+    p.setFont(uiFont(7.0, true));
+    p.drawText(hr.adjusted(4, 0, -2, 0), Qt::AlignVCenter | Qt::AlignLeft,
+               counting ? tr("Count-in…") : tr("Recording  %1 s").arg(len, 0, 'f', 1));
+    // The waveform so far: the min and max of the blocks under each pixel column.
+    const auto& mins = r->liveMins();
+    const auto& maxs = r->liveMaxs();
+    const size_t first = r->liveFirstBlock();
+    const double wTop = top + headerH + 1, wBottom = top + h - 1;
+    if (!counting && first < mins.size() && wBottom - wTop >= 4) {
+        const double mid = 0.5 * (wTop + wBottom), half = 0.46 * (wBottom - wTop);
+        const double blocksPerPx = 1.0 / (tl_->pixelsPerSecond() * r->blockS());
+        const int xa = std::max({static_cast<int>(std::ceil(x0)), static_cast<int>(tl_->leftMargin()), dirty.left() - 1});
+        const int xb = std::min({static_cast<int>(std::floor(x1)), width() - 1, dirty.right() + 1});
+        p.setPen(pal.record);
+        for (int x = xa; x <= xb; ++x) {
+            const double b0 = static_cast<double>(first) + (x - x0) * blocksPerPx;
+            const size_t i0 = static_cast<size_t>(std::max(0.0, b0));
+            if (i0 >= mins.size()) break;
+            const size_t i1 = std::min(mins.size(), std::max(i0 + 1, static_cast<size_t>(std::max(0.0, b0 + blocksPerPx))));
+            float lo = 0.f, hi = 0.f;
+            for (size_t i = i0; i < i1; ++i) {
+                lo = std::min(lo, mins[i]);
+                hi = std::max(hi, maxs[i]);
+            }
+            const double y0 = mid - std::clamp(hi, -1.f, 1.f) * half;
+            const double y1 = mid - std::clamp(lo, -1.f, 1.f) * half;
+            p.drawLine(QPointF(x + 0.5, y0), QPointF(x + 0.5, std::max(y1, y0 + 1)));
+        }
+    }
+    p.restore();
+}
+
 void WaveformView::paintEvent(QPaintEvent* ev) {
     const Palette& pal = colors();
     QPainter p(this);
@@ -269,22 +359,36 @@ void WaveformView::paintEvent(QPaintEvent* ev) {
     } else {
         p.setPen(pal.textFaint);
         p.setFont(uiFont(9.5));
-        const QString msg = c_->audioMissing()
-                                ? tr("Audio file not found — File › Relink Audio…")
+        const QString msg = c_->audioLoading()  ? c_->busyText()
+                            : c_->audioMissing() ? tr("Audio file not found — File › Relink Audio…")
                                 : c_->project().clipsEdited
                                       ? tr("No audio clips — record a take (Ctrl+Shift+N) or undo (Ctrl+Z)")
                                       : tr("Drop a WAV, FLAC or MP3 file here, or use File › Import Audio (Ctrl+I)");
-        p.drawText(wave, Qt::AlignCenter, msg);
+        if (!c_->recorder()->active()) p.drawText(wave, Qt::AlignCenter, msg);
     }
+    paintLiveTake(p, ev->rect());
     // Left gutter with lane names
     p.fillRect(QRect(0, kRulerH, left, wave.height()), pal.panel);
     p.setFont(uiFont(7.5, true));
     const int selLane = c_->selectedLane();
     for (int l = 0; l < lanes; ++l) {
         const QRectF lr(0, laneTop(l), left, laneHeight());
-        if (l >= c_->laneCount()) {  // the empty lane shown while a clip is dragged
+        // Record arm: a ring in each lane's gutter, filled red where the next take goes.
+        {
+            const Recorder* rec = c_->recorder();
+            const int target = rec->active() ? rec->liveLane() : rec->armedLane();
+            const bool armed = target == l || (target >= c_->laneCount() && l == c_->laneCount());
+            p.save();
+            p.setRenderHint(QPainter::Antialiasing);
+            p.setPen(QPen(armed ? pal.record : pal.textFaint, 1.2));
+            p.setBrush(armed ? QBrush(pal.record) : Qt::NoBrush);
+            p.drawEllipse(armCenter(l), 4.0, 4.0);
+            p.restore();
+        }
+        if (l >= c_->laneCount()) {  // the empty lane shown while a clip is dragged or a take goes there
             p.setPen(pal.textMuted);
-            p.drawText(lr, Qt::AlignCenter, tr("+"));
+            p.drawText(lr.adjusted(0, 0, 0, lr.height() >= 34 ? -12 : 0), Qt::AlignCenter,
+                       recordsNewLane() && clipDrag_ != ClipDrag::Move ? tr("new") : tr("+"));
             continue;
         }
         // Lane colour stripe, name, and M / REF badges (click: select, right-click: menu).
@@ -298,7 +402,7 @@ void WaveformView::paintEvent(QPaintEvent* ev) {
                                              : p.fontMetrics().elidedText(QString::fromStdString(ls.name),
                                                                           Qt::ElideRight, left - 8);
         const bool roomy = lr.height() >= 34;
-        p.drawText(roomy ? QRectF(4, lr.top() + 3, left - 6, 12) : lr.adjusted(4, 0, -2, 0),
+        p.drawText(roomy ? QRectF(4, lr.top() + 3, left - 6, 12) : lr.adjusted(4, 0, -14, 0),
                    roomy ? (Qt::AlignHCenter | Qt::AlignTop) : Qt::AlignCenter, name);
         if (roomy && (ls.muted || ls.reference || std::abs(ls.gain - 1.0) > 1e-3)) {
             p.setFont(uiFont(6.5, true));
@@ -377,11 +481,19 @@ void WaveformView::mousePressEvent(QMouseEvent* e) {
         // The lane gutter: a click selects the lane (Analyze then listens to that lane).
         if (e->button() == Qt::LeftButton && e->position().y() >= kRulerH) {
             const int lane = laneAt(e->position().y());
+            if (c_->recorder()->active()) return;
+            // The record-arm ring: the next take goes to this lane (again: disarm).
+            if (QLineF(e->position(), armCenter(lane)).length() <= 7.0 || lane >= c_->laneCount()) {
+                c_->recorder()->armLane(lane);
+                return;
+            }
             if (lane < c_->laneCount()) c_->selectLane(lane == c_->selectedLane() && c_->selectedClip().empty() ? -1 : lane);
         }
         return;
     }
     const double t = std::max(0.0, tl_->timeForX(e->position().x()));
+    // While recording the take keeps its place: only panning (the playhead and the clips stay).
+    if (c_->recorder()->active() && e->button() != Qt::MiddleButton) return;
     if (e->button() == Qt::MiddleButton) {  // pan
         panning_ = true;
         panScrollS_ = tl_->scrollS();
@@ -475,6 +587,15 @@ void WaveformView::mouseMoveEvent(QMouseEvent* e) {
         return;
     }
     if (!dragStart_) {
+        if (e->position().x() < tl_->leftMargin() && e->position().y() >= kRulerH) {
+            const int lane = laneAt(e->position().y());
+            const bool ring = QLineF(e->position(), armCenter(lane)).length() <= 7.0 || lane >= c_->laneCount();
+            setCursor(ring ? Qt::PointingHandCursor : Qt::ArrowCursor);
+            setToolTip(ring ? tr("Arm for recording: the next take (the record button, Ctrl+Shift+N) goes to this lane,\n"
+                                 "over what it has from the playhead. Click again to disarm.")
+                            : tr("Click: select the lane (Analyze then listens to it). Right-click: lane menu"));
+            return;
+        }
         if (nearBar1(e->position())) {
             setCursor(Qt::SizeHorCursor);
             setToolTip(tr("Bar 1 - drag to move the downbeat (the bar lines follow)"));
@@ -684,6 +805,11 @@ void WaveformView::laneMenu(QMenu& m, int lane) {
     });
     setIcon(an, "analyze");
     an->setEnabled(c_->hasAudio() && !c_->analysisRunning());
+    QAction* arm = m.addAction(tr("Arm for Recording"), this, [this, lane] { c_->recorder()->armLane(lane); });
+    setIcon(arm, "record");
+    arm->setCheckable(true);
+    arm->setChecked(c_->recorder()->armedLane() == lane);
+    arm->setEnabled(!c_->recorder()->active());
     m.addSeparator();
     QAction* mute = m.addAction(tr("&Mute Lane"), this, [this, lane, s] { c_->setLaneMuted(lane, !s.muted); });
     mute->setCheckable(true);

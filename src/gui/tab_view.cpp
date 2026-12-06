@@ -13,6 +13,7 @@
 
 #include "core/pitch.h"
 #include "gui/controller.h"
+#include "gui/recorder.h"
 #include "gui/tab_editor.h"
 #include "gui/theme.h"
 #include "gui/timeline.h"
@@ -38,6 +39,11 @@ TabView::TabView(Controller* controller, TimelineModel* timeline, TabEditor* edi
     connect(c_, &Controller::selectionChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::highlightChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::playbackSettingsChanged, this, qOverload<>(&QWidget::update));
+    // The live notes of a take being recorded: about ten repaints a second is enough.
+    connect(c_->recorder(), &Recorder::liveUpdated, this, [this, n = 0]() mutable {
+        if (++n % 3 == 0) update();
+    });
+    connect(c_->recorder(), &Recorder::stateChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::positionChanged, this, [this](double s) {
         // Only what changed is repainted: the strip the playhead moved over and the notes that
         // started or stopped sounding. (A full repaint on every tick kept the GUI thread busy
@@ -138,6 +144,28 @@ const TabNote* TabView::noteAt(QPointF pos) const {
         }
     }
     return best;
+}
+
+const TabNote* TabView::techniqueNoteAt(QPointF pos) const {
+    // The same geometry as paintTechniques: from the previous visible note on the string to
+    // the note, a slide line at the string, a slur arc above it.
+    for (size_t i = 0; i < sortedNotes_.size(); ++i) {
+        const TabNote& n = sortedNotes_[i];
+        if (!isLegato(n.technique)) continue;
+        const QRectF r = noteRect(n);
+        const TabNote* prev = nullptr;
+        for (size_t k = i; k-- > 0;)
+            if (sortedNotes_[k].position.string == n.position.string && sortedNotes_[k].startTick < n.startTick) {
+                prev = &sortedNotes_[k];
+                break;
+            }
+        const double x0 = prev ? noteRect(*prev).right() + 1 : r.left() - 24, x1 = r.left() - 1;
+        if (pos.x() < x0 - 2 || pos.x() > x1 + 2) continue;
+        const double y = stringY(n.position.string);
+        const bool hit = n.technique == Technique::Slide ? std::abs(pos.y() - y) <= 6 : pos.y() >= y - 27 && pos.y() <= y - 4;
+        if (hit) return findNote(c_->project(), n.id);
+    }
+    return nullptr;
 }
 
 bool TabView::playheadHit(QPointF pos) const {
@@ -258,6 +286,29 @@ void TabView::paintEvent(QPaintEvent* ev) {
         }
     }
     paintTechniques(p, col);
+
+    // While recording: the notes heard so far, in red outlines (they become real notes when
+    // the take is analysed).
+    if (c_->recorder()->active()) {
+        const QRect er = ev->rect();
+        for (const LiveNote& n : c_->recorder()->liveNotes()) {
+            const double xs = tl_->xForTime(n.onsetS), xe = tl_->xForTime(n.offsetS);
+            if (xe < std::max<double>(left, er.left()) - 20 || xs > std::min<double>(width(), er.right()) + 20) continue;
+            if (n.position.string < 1 || n.position.string > strings) continue;
+            const double y = stringY(n.position.string);
+            QColor sustain = pal.record;
+            sustain.setAlpha(70);
+            p.fillRect(QRectF(xs, y - 2, std::max(2.0, xe - xs - 2), 4), sustain);
+            const QString label = QString::number(n.position.fret);
+            const double w = std::max(14.0, p.fontMetrics().horizontalAdvance(label) + 6.0);
+            const QRectF r(xs - w / 2, y - 8, w, 16);
+            p.setBrush(col.bg);
+            p.setPen(QPen(pal.record, 1.2));
+            p.drawRoundedRect(r, 3, 3);
+            p.setPen(pal.record);
+            p.drawText(r, Qt::AlignCenter, label);
+        }
+    }
 
     if (hasFocus() && sel.empty()) {
         const double x = tickX(ed_->caretTick());
@@ -478,6 +529,16 @@ void TabView::mousePressEvent(QMouseEvent* e) {
         return;
     }
     const TabNote* n = noteAt(pressPos_);
+    if (!n && !ctrl) {
+        if (const TabNote* t = techniqueNoteAt(pressPos_)) {
+            // A click on a slide or slur selects the note it leads to: its key removes it.
+            ed_->selectNote(t->id, shift, false);
+            emit hint(t->technique == Technique::Slide ? tr("Slide selected - press / (or the Slide button) to remove it")
+                                                       : tr("Slur selected - press H (or its button) to remove it"));
+            update();
+            return;
+        }
+    }
     if (n && !ctrl) {
         pressedNote_ = n->id;
         pressedOnSelected_ = c_->selection().count(n->id) > 0;
@@ -505,8 +566,12 @@ void TabView::mousePressEvent(QMouseEvent* e) {
 void TabView::mouseMoveEvent(QMouseEvent* e) {
     if (drag_ == Drag::None) {
         const TabNote* n = noteAt(e->position());
-        setCursor(n ? Qt::PointingHandCursor : playheadHit(e->position()) ? Qt::SizeHorCursor : Qt::ArrowCursor);
-        if (n) {
+        const TabNote* mark = n ? nullptr : techniqueNoteAt(e->position());
+        setCursor(n || mark ? Qt::PointingHandCursor : playheadHit(e->position()) ? Qt::SizeHorCursor : Qt::ArrowCursor);
+        if (mark) {
+            setToolTip(mark->technique == Technique::Slide ? tr("Slide - click to select, then / removes it")
+                                                           : tr("Slur - click to select, then H removes it"));
+        } else if (n) {
             QString tech = n->technique != Technique::None ? QString(" - %1").arg(toString(n->technique)) : QString();
             setToolTip(QString("%1 - string %2 fret %3 - confidence %4 %%5%6")
                            .arg(QString::fromStdString(noteName(n->pitch)))
