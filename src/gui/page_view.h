@@ -72,6 +72,7 @@ private:
     double zoomPercent_ = 100.0;
     int lastPlayPage_ = -1;
     double lastPlayTop_ = -1;
+    QRect lastSysRect_;  // the system the playhead was drawn in (partial repaints while playing)
 
     enum class Drag { None, Rubber, Playhead };
     Drag drag_ = Drag::None;

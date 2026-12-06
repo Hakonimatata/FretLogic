@@ -45,6 +45,16 @@ struct AudioClip {
     bool operator==(const AudioClip&) const = default;
 };
 
+// Settings of one audio lane (a channel on the timeline), by lane number. Lanes without an
+// entry use the defaults.
+struct LaneSettings {
+    std::string name;        // empty: "Recording" for lane 0, "Lane N" for the others
+    double gain = 1.0;       // volume of everything on the lane
+    bool muted = false;
+    bool reference = false;  // heard, but left out when the whole recording is analysed
+    bool operator==(const LaneSettings&) const = default;
+};
+
 enum class Subdivision { Quarter = 1, Eighth = 2, Sixteenth = 4, ThirtySecond = 8, EighthTriplet = 3, SixteenthTriplet = 6 };
 const char* toString(Subdivision s);
 Subdivision subdivisionFromString(const std::string& s);
@@ -98,6 +108,10 @@ struct AnalysisInfo {
     double tempoConfidence = 0;
     std::optional<std::pair<double, double>> range;  // analysed section, seconds
     std::vector<double> trackedBeats;  // beat times found by the beat tracker (seconds)
+    // The analysed tempo was found from sections (clips, lanes, loop ranges), not the whole
+    // recording in one go: the next section analysis tracks it again from every detected note,
+    // so the bar lines fit all the sections. A tempo edit by the user clears it (keeps theirs).
+    bool tempoFromSections = false;
     bool operator==(const AnalysisInfo&) const = default;
 };
 
@@ -112,6 +126,7 @@ struct Project {
     // (app/clips.h: effectiveClips). Clip edits make the list explicit.
     std::vector<AudioClip> clips;
     bool clipsEdited = false;  // the clip list is explicit (even when empty: all clips deleted)
+    std::vector<LaneSettings> lanes;  // by lane number (app/clips.h: laneSettings)
     std::vector<DetectedNote> detectedNotes;
     std::vector<TabNote> notes;
     ProjectSettings settings;

@@ -174,3 +174,35 @@ Avslutt med en oppsummering til meg: hva som ble kjørt, hvilke tall som kom ut,
 - Ved follow playhead, lag en kort animasjon som viser at vi flytter oss. Det hjelper øyet litt. Pass på at det er litt padding før den flytter.
 
 - Vi kan flytte tempo og fingering innholdet til panelet til venstre. Det er ting jeg ikke bruker noe serlig, kanskje en gang, slike ting føler jeg kan stå til venstre, slik at man har en liten oppskrift fra topp til bunn for å få noe som fungerer raskt, så er fokuset over til editoren og hjelpeverktøy på panelet til høyre. Der passer noteinformasjon veldig godt. Kanskje vi kan flytte mix og sound til høyre under note, fodri da kan jeg slide opp og ned mens jeg jobber og lytter
+
+## Runde 9
+
+- Endre gui for sound og reverb. Jeg vil ha skurknapper der det gir mening, få en visualisering av attack, sustain, release osv. Reverb delen bør se ut som en liten vst fra musikkprogrammer. FÅ det veldig fint.
+
+- legg inn stilrene animasjoner for en smooth opplevelse med gui.
+
+- Tema er fortsatt litt buggy. Jeg bytter og den baren i midten forblir en annen farge. Fiks. 
+
+## Runde 10
+
+- Mix bør gjøres finere med gui, og litt mer funksjonell med hotkeys og en enkel hotkey for å fokusere på en av dem.
+
+- Liten overlay på lyden som viser en ren linje for attack sustain og release feks. Oppå lydfilen. Kan du også fikse så jeg ser at attck endres? Mulig bug nå, men ser ikke noe forskjell. Virker som at det ikke er så mye forskjell når jeg endrer sustain heller. Fiks dette.
+
+- Kjør en runde for å optimalisere ting. Eksempel vis jeg drar mange noter utover i pano roll står ting stille en stund. 
+
+
+## Runde 11
+
+- Jeg vil ha muligheten til å legge til lydfiler kun som referanse. Jeg vil også analysere etter noter, men hva med å gjøre dette fra selve lydfilen i timeline i stedet. Da legegs kun de notene fra det området jeg har klippet ut, eller den kanalen jeg har valgt.  Gi meg en splitt knapp også. Fjern derfor "recording" i venstre panel. Man bør importere det rett inn i timelinen først og deretter analysere enten hele klippet eller en seksjon man har skjært ut. Så vil jeg enkelt endre volum til hver kanal. Mulig det er der fra før, men sjekk. Sjekk hvordan resten av panelet til venstre kan tilpasses for å få til denne workflowen.
+
+
+## Runde 12
+
+- Man kan ikke dra et lydklipp over et annet i samme kanal, da skal det stoppe inntill det andre.
+
+- vil det at jeg klipper et opptak i to og kjører analyze på hver am dem påvirke resultatet? Blir tempo likt? Sjekk dette og fiks mulige feil
+
+## Runde 13
+
+

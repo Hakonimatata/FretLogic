@@ -87,6 +87,7 @@ std::vector<uint8_t> buildMidiFile(const Project& p) {
     for (int ch = 0; ch < std::min(16, p.instrument.stringCount()); ++ch)
         notes.push_back({0, 0, {static_cast<uint8_t>(0xC0 | ch), 25}});
     for (const TabNote& n : p.notes) {
+        if (n.muted) continue;  // muted notes are left out
         const uint8_t ch = static_cast<uint8_t>(std::clamp(n.position.string - 1, 0, 15));
         const uint8_t key = static_cast<uint8_t>(std::clamp(n.pitch, 0, 127));
         const uint8_t vel = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(n.velocity * 127)), 1, 127));

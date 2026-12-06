@@ -9,6 +9,7 @@
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 
 #include "core/pitch.h"
 #include "gui/controller.h"
@@ -38,11 +39,39 @@ TabView::TabView(Controller* controller, TimelineModel* timeline, TabEditor* edi
     connect(c_, &Controller::highlightChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::playbackSettingsChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::positionChanged, this, [this](double s) {
+        // Only what changed is repainted: the strip the playhead moved over and the notes that
+        // started or stopped sounding. (A full repaint on every tick kept the GUI thread busy
+        // during playback: 40-60 ms for a song in view.)
         const double x = tl_->xForTime(s);
-        if (std::abs(x - lastPlayheadX_) >= 1.0 || c_->isPlaying()) {
-            update();
-            lastPlayheadX_ = x;
+        const Project& proj = c_->project();
+        std::unordered_set<std::string> now;
+        if (c_->isPlaying() || s > 0)
+            for (const TabNote& n : proj.notes)
+                if (fl::isVisible(proj, n) && s >= proj.tempoMap.ticksToSeconds(static_cast<double>(n.startTick)) &&
+                    s < proj.tempoMap.ticksToSeconds(static_cast<double>(n.endTick())))
+                    now.insert(n.id);
+        QRegion dirty;
+        if (std::abs(x - lastPlayheadX_) >= 1.0) {
+            const double a = std::min(x, lastPlayheadX_ < 0 ? x : lastPlayheadX_);
+            const double b = std::max(x, lastPlayheadX_);
+            dirty += QRect(static_cast<int>(std::floor(a)) - 8, 0, static_cast<int>(std::ceil(b - a)) + 17, height());
         }
+        auto addNote = [&](const std::string& id) {
+            if (const TabNote* n = findNote(proj, id)) {
+                const double xs = tickX(n->startTick), xe = tickX(n->endTick());
+                const double y = stringY(n->position.string);
+                dirty += QRectF(xs - 16, y - 11, xe - xs + 32, 22).toAlignedRect();
+            }
+        };
+        for (const auto& id : now)
+            if (!sounding_.count(id)) addNote(id);
+        for (const auto& id : sounding_)
+            if (!now.count(id)) addNote(id);
+        sounding_ = std::move(now);
+        if (!dirty.isEmpty()) update(dirty);
+        // Only once the strip is repainted: at low zoom the playhead moves less than a pixel per
+        // tick, and remembering every sub-pixel step kept it from ever being redrawn.
+        if (std::abs(x - lastPlayheadX_) >= 1.0) lastPlayheadX_ = x;
     });
     connect(ed_, &TabEditor::caretChanged, this, qOverload<>(&QWidget::update));
     connect(ed_, &TabEditor::ensureVisible, this, [this](Tick t) {
@@ -127,7 +156,7 @@ void TabView::resizeEvent(QResizeEvent*) { tl_->setViewWidth(width()); }
 
 // ------------------------------------------------------------------ painting
 
-void TabView::paintEvent(QPaintEvent*) {
+void TabView::paintEvent(QPaintEvent* ev) {
     const Palette& pal = colors();
     const Colors col = viewColors();
     const Project& proj = c_->project();
@@ -178,7 +207,8 @@ void TabView::paintEvent(QPaintEvent*) {
         const bool selected = sel.count(n.id) > 0;
         const Tick start = n.startTick + (selected ? moveDelta : 0);
         const double xs = tickX(start), xe = tickX(start + n.durationTicks);
-        if (xe < left - 20 || xs > width() + 20) continue;
+        const QRect er = ev->rect();
+        if (xe < std::max<double>(left, er.left()) - 20 || xs > std::min<double>(width(), er.right()) + 20) continue;
         const double y = stringY(n.position.string);
         const double ns = proj.tempoMap.ticksToSeconds(static_cast<double>(n.startTick));
         const double ne = proj.tempoMap.ticksToSeconds(static_cast<double>(n.endTick()));
@@ -187,7 +217,7 @@ void TabView::paintEvent(QPaintEvent*) {
         sustain.setAlpha(sounding ? 150 : 60);
         p.setPen(Qt::NoPen);
         p.setBrush(sustain);
-        p.drawRoundedRect(QRectF(xs, y - 2, std::max(2.0, xe - xs - 2), 4), 2, 2);
+        p.fillRect(QRectF(xs, y - 2, std::max(2.0, xe - xs - 2), 4), sustain);  // a plain fill: cheap with many notes
 
         QString label = QString::number(n.position.fret);
         if (n.technique == Technique::Harmonic) label = "<" + label + ">";
@@ -196,7 +226,9 @@ void TabView::paintEvent(QPaintEvent*) {
         QColor fg = col.text;
         if (n.source == NoteSource::Added || n.source == NoteSource::Edited) fg = paper_ ? QColor(30, 90, 170) : pal.edited;
         else fg = n.confidence >= 0.85 ? col.text : confidenceColor(n.confidence);
+        if (n.source == NoteSource::Detected) fg = laneTint(fg, n.sourceLane, 0.55);  // the shade of its lane
         if (paper_ && n.source == NoteSource::Detected && n.confidence < 0.85) fg = fg.darker(135);
+        if (n.muted) fg = paper_ ? QColor(180, 180, 180) : pal.textFaint;  // muted: grey, not played
         QColor bg = col.bg;
         if (selected) {
             bg = pal.accent;
@@ -273,14 +305,16 @@ void TabView::paintEvent(QPaintEvent*) {
         p.setBrush(pal.accent);
         p.drawPolygon(QPolygonF({{px - 6, 0}, {px + 6, 0}, {px + 6, 6}, {px, 12}, {px - 6, 6}}));
     }
-    lastPlayheadX_ = px;
+    // Remembered only when this paint drew the whole playhead (not a note-sized partial repaint).
+    if (const QRect col(static_cast<int>(px) - 1, 0, 3, height()); ev->region().intersected(col) == QRegion(col))
+        lastPlayheadX_ = px;
 
     if (proj.notes.empty()) {
         p.setPen(col.faint);
         p.setFont(uiFont(9.5));
         const QString msg = c_->hasAudio()
                                 ? tr("Press Analyze (Ctrl+R) to transcribe the recording - or click a string and type fret numbers.")
-                                : tr("Import a recording to transcribe it, or click a string and type fret numbers to write tab.");
+                                : tr("Import a recording to transcribe it, click a string and type fret numbers, or draw notes in the Piano Roll (F7).");
         p.drawText(QRect(left, bottom + kRhythmH + 10, width() - left, 40), Qt::AlignCenter, msg);
     }
     if (hasFocus()) {

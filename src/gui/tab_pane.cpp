@@ -14,6 +14,7 @@
 
 #include "gui/controller.h"
 #include "gui/icons.h"
+#include "gui/motion.h"
 #include "gui/page_view.h"
 #include "gui/piano_roll.h"
 #include "gui/tab_editor.h"
@@ -31,10 +32,7 @@ TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWid
     bar_ = new QToolBar;
     bar_->setIconSize(QSize(18, 18));
     bar_->setToolButtonStyle(Qt::ToolButtonIconOnly);
-    bar_->setStyleSheet(QString("QToolBar { background: %1; border-top: 1px solid %2; border-bottom: 1px solid %2; "
-                                "padding: 2px 6px; spacing: 1px; } "
-                                "QToolBar QToolButton { padding: 3px 4px; }")
-                            .arg(colors().panel.name(), colors().border.name()));
+    bar_->setObjectName("editorBar");  // styled by the theme (theme.cpp), so it follows a theme switch
     v->addWidget(bar_);
 
     stack_ = new QStackedWidget;
@@ -117,6 +115,12 @@ TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWid
     setIcon(rowsTallerAct_, "rows-taller");
     rowsTallerAct_->setToolTip(tr("Taller piano-roll keys: bigger notes (Alt+wheel on the keys)"));
     connect(rowsTallerAct_, &QAction::triggered, this, [this] { roll_->zoomRows(1.2); });
+    laneAct_ = bar_->addAction(tr("Velocity lane"));
+    setIcon(laneAct_, "velocity");
+    laneAct_->setCheckable(true);
+    laneAct_->setChecked(roll_->velocityLane());
+    laneAct_->setToolTip(tr("Velocity lane under the piano roll: drag in it to draw velocities (as FL Studio's event editor)"));
+    connect(laneAct_, &QAction::toggled, roll_, &PianoRollView::setVelocityLane);
     // Expand: the editor gets the waveform's height, like maximising FL Studio's piano roll.
     expandAct_ = bar_->addAction(tr("Expand editor"));
     setIcon(expandAct_, "expand");
@@ -185,6 +189,7 @@ TabPane::View TabPane::view() const { return static_cast<View>(stack_->currentIn
 void TabPane::setView(View v) {
     if (v < TimelineView || v > PianoRoll) v = TimelineView;
     const bool page = v == PageMode;
+    if (stack_->currentIndex() != static_cast<int>(v)) motion::crossfade(stack_, 170);  // the views blend
     stack_->setCurrentIndex(static_cast<int>(v));
     timelineAct_->setChecked(v == TimelineView);
     pageAct_->setChecked(page);
@@ -194,6 +199,7 @@ void TabPane::setView(View v) {
     snapAct_->setVisible(v == PianoRoll);
     rowsShorterAct_->setVisible(v == PianoRoll);
     rowsTallerAct_->setVisible(v == PianoRoll);
+    laneAct_->setVisible(v == PianoRoll);
     QSettings().setValue("editor/view", static_cast<int>(v));
     if (page && fitPending_) {
         fitPending_ = false;

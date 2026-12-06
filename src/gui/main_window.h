@@ -15,11 +15,13 @@ class Controller;
 class TimelineModel;
 class WaveformView;
 class TabPane;
+class ColumnSplitter;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
     TabPane* tabPane() const { return pane_; }
+    TimelineModel* timelineModel() const { return timeline_; }  // smoke tests
     explicit MainWindow(Controller* controller, QWidget* parent = nullptr);
     void openFromCommandLine(const QString& path);
     void offerRecovery();
@@ -35,7 +37,8 @@ private:
     void buildActions();
     void buildMenus();
     void buildToolbar();
-    void buildDocks();
+    void buildDocks();  // the side panels (collapsible columns, not dock widgets)
+    QMenu* createPopupMenu() override { return nullptr; }  // no "hide toolbar" right-click menu
     void updateTitle();
     void updateActions();
     void updateScrollBar();
@@ -45,7 +48,7 @@ private:
     bool saveAs();
     void open();
     void openPath(const QString& path);
-    void importAudio();
+    void importAudio(bool reference = false);
     void record();
     void relinkAudio();
     void exportPdf();
@@ -70,13 +73,15 @@ private:
     bool followPlayhead_ = true;
     bool updatingScroll_ = false;
 
-    QAction *newAct_, *openAct_, *saveAct_, *saveAsAct_, *importAct_, *importMidiAct_, *recordAct_, *relinkAct_, *exportPdfAct_, *exportMidiAct_;
+    QAction *newAct_, *openAct_, *saveAct_, *saveAsAct_, *importAct_, *importMidiAct_, *recordAct_, *relinkAct_, *importRefAct_, *embedAct_, *exportPdfAct_, *exportMidiAct_;
     QAction *undoAct_, *redoAct_, *cutAct_, *copyAct_, *pasteAct_, *deleteAct_, *selectAllAct_, *splitAct_, *mergeAct_,
         *lockAct_, *duplicateAct_;
     QAction *analyzeAct_, *analyzeLoopAct_, *cancelAct_;
     QAction *playAct_, *stopAct_, *loopAct_, *metronomeAct_, *modeActs_[4];
     QAction *zoomInAct_, *zoomOutAct_, *fitAct_, *followAct_;
     QAction* expandRollAct_ = nullptr;  // F7: the piano roll over the whole editor height
+    QAction *leftPanelAct_ = nullptr, *rightPanelAct_ = nullptr;
+    ColumnSplitter* columns_ = nullptr;  // left panel | editor | right panel
 };
 
 }  // namespace fl::ui

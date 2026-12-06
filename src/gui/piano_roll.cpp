@@ -10,6 +10,7 @@
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
+#include <tuple>
 
 #include "core/pitch.h"
 #include "guitar/fretboard.h"
@@ -24,11 +25,65 @@ namespace fl::ui {
 namespace {
 constexpr int kRuler = 18;
 constexpr double kMinKeyH = 7, kMaxKeyH = 40;
+constexpr int kLaneH = 76, kLaneGap = 5;  // velocity lane height and the gap above it
 bool blackKey(int pitch) {
     const int pc = ((pitch % 12) + 12) % 12;
     return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
 }
+
+QRect pixelRect(const QRectF& r) {
+    const int x0 = qRound(r.left()), y0 = qRound(r.top());
+    return QRect(x0, y0, std::max(1, qRound(r.right()) - x0), std::max(1, qRound(r.bottom()) - y0));
+}
+
+// A note without antialiasing: pixel-aligned, the corner pixels left out so it reads as
+// rounded, a border `bw` px wide. Plain rectangle fills are some 20 times cheaper than an
+// antialiased rounded rectangle, which matters with hundreds of notes in view (a whole
+// song selected and dragged).
+void drawNoteBox(QPainter& p, const QRect& r, const QColor& fill, const QColor& border, int bw) {
+    if (r.width() < 4 || r.height() < 4) {
+        p.fillRect(r, border);
+        return;
+    }
+    p.fillRect(r.adjusted(bw, bw, -bw, -bw), fill);
+    p.fillRect(QRect(r.left() + 1, r.top(), r.width() - 2, bw), border);
+    p.fillRect(QRect(r.left() + 1, r.bottom() - bw + 1, r.width() - 2, bw), border);
+    p.fillRect(QRect(r.left(), r.top() + 1, bw, r.height() - 2), border);
+    p.fillRect(QRect(r.right() - bw + 1, r.top() + 1, bw, r.height() - 2), border);
+}
 }  // namespace
+
+const QStaticText& PianoRollView::fretLabel(int string, int fret) const {
+    const int key = string * 1000 + fret;
+    auto it = labels_.find(key);
+    if (it == labels_.end()) {
+        QStaticText t(QString("%1/%2").arg(string).arg(fret));
+        t.setTextFormat(Qt::PlainText);
+        it = labels_.insert(key, t);
+    }
+    return *it;
+}
+
+const QPixmap& PianoRollView::laneDot(const QColor& c, bool big) const {
+    const qreal dpr = devicePixelRatioF();
+    const quint64 key = (static_cast<quint64>(c.rgba()) << 1) | (big ? 1u : 0u);
+    auto it = dots_.find(key);
+    if (it == dots_.end() || !qFuzzyCompare(it->devicePixelRatio(), dpr)) {
+        const double rad = big ? 3.6 : 3.0;
+        const int side = 10;
+        QPixmap pm(static_cast<int>(std::ceil(side * dpr)), static_cast<int>(std::ceil(side * dpr)));
+        pm.setDevicePixelRatio(dpr);
+        pm.fill(Qt::transparent);
+        QPainter q(&pm);
+        q.setRenderHint(QPainter::Antialiasing);
+        q.setPen(Qt::NoPen);
+        q.setBrush(c);
+        q.drawEllipse(QPointF(side / 2.0, side / 2.0), rad, rad);
+        q.end();
+        it = dots_.insert(key, pm);
+    }
+    return *it;
+}
 
 PianoRollView::PianoRollView(Controller* controller, TimelineModel* timeline, QWidget* parent)
     : QWidget(parent), c_(controller), tl_(timeline) {
@@ -36,6 +91,7 @@ PianoRollView::PianoRollView(Controller* controller, TimelineModel* timeline, QW
     setMouseTracking(true);
     setAttribute(Qt::WA_OpaquePaintEvent);
     keyH_ = std::clamp(QSettings().value("pianoRoll/keyHeight", 14.0).toDouble(), kMinKeyH, kMaxKeyH);
+    lane_ = QSettings().value("pianoRoll/velocityLane", true).toBool();
     connect(tl_, &TimelineModel::changed, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::fileChanged, this, [this] { centrePending_ = true; update(); });
     connect(c_, &Controller::projectChanged, this, [this] {
@@ -82,16 +138,37 @@ void PianoRollView::setSnap(int index) {
 
 // ------------------------------------------------------------------ geometry
 
-int PianoRollView::lowPitch() const { return c_->project().instrument.lowestPitch(); }
+// Down to the lowest preset tuning (Drop D on six strings): rows below the current tuning are
+// shaded, and drawing there picks the tuning that reaches the note.
+int PianoRollView::lowPitch() const { return lowestPresetPitch(c_->project().instrument); }
 int PianoRollView::highPitch() const { return c_->project().instrument.highestPitch(); }
 
 double PianoRollView::rowH() const {
-    const double avail = std::max(1, height() - kRuler);
+    const double avail = std::max(1, rollBottom() - kRuler);
     return std::max(keyH_, avail / rows());  // never leaves empty space below the lowest key
 }
 
 int PianoRollView::visibleRows() const {
-    return std::max(1, static_cast<int>(std::floor((height() - kRuler) / rowH())));
+    return std::max(1, static_cast<int>(std::floor((rollBottom() - kRuler) / rowH())));
+}
+
+int PianoRollView::rollBottom() const {
+    // The lane gives way when the view is too short for both.
+    return lane_ && height() >= kRuler + 140 ? height() - kLaneH : height();
+}
+
+QRectF PianoRollView::laneRect() const {
+    if (rollBottom() == height()) return {};
+    const double gutter = tl_->leftMargin();
+    return QRectF(gutter, rollBottom() + kLaneGap, width() - gutter, kLaneH - kLaneGap);
+}
+
+void PianoRollView::setVelocityLane(bool on) {
+    if (on == lane_) return;
+    lane_ = on;
+    QSettings().setValue("pianoRoll/velocityLane", on);
+    clampScroll();
+    update();
 }
 
 void PianoRollView::clampScroll() { scrollRow_ = std::clamp(scrollRow_, 0, std::max(0, rows() - visibleRows())); }
@@ -165,7 +242,7 @@ void PianoRollView::revealPrimary() {
     const TabNote* n = c_->primaryTabNote();
     if (!n) return;
     const QRectF r = noteRect(*n);
-    if (r.bottom() < kRuler || r.top() > height()) {
+    if (r.bottom() < kRuler || r.top() > rollBottom()) {
         scrollRow_ = static_cast<int>(std::lround(highPitch() - n->pitch - visibleRows() / 2.0));
         clampScroll();
     }
@@ -175,11 +252,19 @@ void PianoRollView::revealPrimary() {
 void PianoRollView::setHoverPitch(int pitch) {
     if (pitch == hoverPitch_) return;
     hoverPitch_ = pitch;
+    const Instrument& inst = c_->project().instrument;
+    QString tip;
+    if (pitch >= lowPitch() && pitch < inst.lowestPitch())
+        if (const auto t = tuningReaching(inst, pitch))
+            tip = tr("%1 is below the current tuning (%2): drawing a note here switches to %3")
+                      .arg(QString::fromStdString(noteName(pitch)), QString::fromStdString(inst.tuning.name),
+                           QString::fromStdString(t->name));
+    setToolTip(tip);
     update();
 }
 
 void PianoRollView::zoomRows(double factor, double anchorY) {
-    if (anchorY < kRuler || anchorY > height()) anchorY = kRuler + (height() - kRuler) / 2.0;
+    if (anchorY < kRuler || anchorY > rollBottom()) anchorY = kRuler + (rollBottom() - kRuler) / 2.0;
     const int anchorPitch = pitchAtY(anchorY);
     const double next = std::clamp(rowH() * factor, kMinKeyH, kMaxKeyH);
     if (std::abs(next - keyH_) < 0.01 && std::abs(rowH() - next) < 0.01) return;
@@ -231,6 +316,19 @@ void PianoRollView::centreOnNotes() {
 
 // ------------------------------------------------------------------ painting
 
+// `d` is the note whose edge is dragged; `left` says which edge (passed in, because the
+// release handler has already cleared drag_).
+std::pair<Tick, Tick> PianoRollView::resizedSpan(const TabNote& n, const TabNote& d, bool left) const {
+    const Tick minLen = std::max<Tick>(resizeMin_, kPPQ / 32);
+    if (left) {
+        const Tick shift = spanStart_ - d.startTick;
+        const Tick start = std::clamp<Tick>(n.startTick + shift, 0, std::max<Tick>(0, n.endTick() - minLen));
+        return {start, n.endTick() - start};
+    }
+    const Tick added = spanStart_ + spanLength_ - d.endTick();
+    return {n.startTick, std::max(minLen, n.durationTicks + added)};
+}
+
 void PianoRollView::paintEvent(QPaintEvent* ev) {
     if (centrePending_ && height() > 100) centreOnNotes();
     const Palette& pal = colors();
@@ -240,15 +338,17 @@ void PianoRollView::paintEvent(QPaintEvent* ev) {
     p.fillRect(rect(), pal.surface);
     const int gutter = static_cast<int>(tl_->leftMargin());
     const double rh = rowH();
-    const QRect area(gutter, kRuler, width() - gutter, height() - kRuler);
+    const QRect area(gutter, kRuler, width() - gutter, rollBottom() - kRuler);
 
     // Pitch rows: black-key rows darker, a stronger line above every C.
     QColor dark = pal.window;
     dark.setAlpha(pal.dark ? 120 : 40);
+    const int tuningLow = proj.instrument.lowestPitch();
     const int top = highPitch() - scrollRow_;
-    for (int pitch = top; pitch >= lowPitch() && pitchTop(pitch) < height(); --pitch) {
+    for (int pitch = top; pitch >= lowPitch() && pitchTop(pitch) < rollBottom(); --pitch) {
         const QRectF row(gutter, pitchTop(pitch), width() - gutter, rh);
         if (blackKey(pitch)) p.fillRect(row, dark);
+        if (pitch < tuningLow) p.fillRect(row, QBrush(pal.textFaint, Qt::BDiagPattern));  // below the tuning
         if (pitch == hoverPitch_ && drag_ == Drag::None) {
             QColor hover = pal.accent;
             hover.setAlpha(pal.dark ? 22 : 18);
@@ -273,7 +373,7 @@ void PianoRollView::paintEvent(QPaintEvent* ev) {
             p.setPen(QPen(faint, 1, Qt::DotLine));
             for (Tick t = static_cast<Tick>(t0 / static_cast<double>(g)) * g; static_cast<double>(t) <= t1; t += g) {
                 const double x = tickX(t);
-                p.drawLine(QPointF(x, kRuler), QPointF(x, height()));
+                p.drawLine(QPointF(x, kRuler), QPointF(x, rollBottom()));
             }
         }
     }
@@ -282,62 +382,85 @@ void PianoRollView::paintEvent(QPaintEvent* ev) {
     if (const auto& lr = c_->loopRange()) {
         QColor loop = pal.info;
         loop.setAlpha(c_->loopEnabled() ? 30 : 14);
-        p.fillRect(QRectF(QPointF(tl_->xForTime(lr->first), kRuler), QPointF(tl_->xForTime(lr->second), height())), loop);
+        p.fillRect(QRectF(QPointF(tl_->xForTime(lr->first), kRuler), QPointF(tl_->xForTime(lr->second), rollBottom())), loop);
     }
 
-    // Notes
-    p.setRenderHint(QPainter::Antialiasing);
+    // Notes (drawn without antialiasing, see drawNoteBox; only those in the exposed area)
     // While a rubber band is dragged, the notes it would select are shown selected.
-    const IdSet sel = drag_ == Drag::Rubber && moved_ ? rubberSelection() : c_->selection();
-    p.setFont(uiFont(rh >= 13 ? 7.5 : 6.5));
+    IdSet rubberSel;
+    if (drag_ == Drag::Rubber && moved_) rubberSel = rubberSelection();
+    const IdSet& sel = drag_ == Drag::Rubber && moved_ ? rubberSel : c_->selection();
+    const QFont noteFont = uiFont(rh >= 13 ? 7.5 : 6.5);
+    if (noteFont != labelFont_) {
+        labelFont_ = noteFont;
+        labels_.clear();
+    }
+    p.setFont(noteFont);
+    const QRectF exposed = QRectF(ev->rect()).adjusted(-2, -2, 2, 2);
+    const TabNote* resizing = (drag_ == Drag::ResizeLeft || drag_ == Drag::ResizeRight) && moved_
+                                  ? findNote(proj, dragNote_)
+                                  : nullptr;
+    // A right-drag shows what it will do: notes to delete fade out, notes to mute turn grey.
+    bool swipeMutes = false;
+    if (drag_ == Drag::Mute)
+        for (const auto& id : swiped_)
+            if (const TabNote* n = findNote(proj, id); n && !n->muted) swipeMutes = true;
     auto paintNote = [&](const QRectF& r, const TabNote& n, bool selected, bool ghost) {
-        QColor fill = n.source == NoteSource::Detected ? confidenceColor(n.confidence) : pal.edited;
-        if (selected) fill = pal.accent;
-        fill.setAlpha(ghost ? 90 : 215);
-        p.setPen(QPen(ghost ? pal.accent : fill.darker(170), ghost ? 1.5 : 1));
-        p.setBrush(fill);
-        p.drawRoundedRect(r, 2.5, 2.5);
-        if (!ghost && r.height() >= 6) {
+        const bool swiped = swiped_.count(n.id) > 0;
+        const bool muted = (drag_ == Drag::Mute && swiped) ? swipeMutes : n.muted;
+        // Detected notes: confidence colour, tinted by the lane they were analysed from (lane 1+).
+        QColor fill = n.source == NoteSource::Detected ? laneTint(confidenceColor(n.confidence), n.sourceLane, 0.45) : pal.edited;
+        if (muted) fill = QColor(0x6b, 0x70, 0x78);  // grey: not played, not exported
+        if (selected) fill = muted ? pal.accent.darker(170) : pal.accent;
+        fill.setAlpha(ghost ? 90 : muted ? 150 : 215);
+        const QRect box = pixelRect(r);
+        if (drag_ == Drag::Erase && swiped) {
+            QColor gone = pal.record;
+            gone.setAlpha(60);
+            drawNoteBox(p, box, gone, pal.record, 1);
+            return;
+        }
+        drawNoteBox(p, box, fill, ghost ? pal.accent : fill.darker(170), ghost ? 2 : 1);
+        if (!ghost && box.height() >= 6) {
             // Velocity: a bar along the bottom of the note, its full length at 100 %.
             QColor vc = selected ? pal.onAccent : (pal.dark ? QColor(20, 20, 20) : QColor(255, 255, 255));
             vc.setAlpha(150);
-            const double h = rh >= 14 ? 2.5 : 1.5;
-            p.setPen(Qt::NoPen);
-            p.setBrush(vc);
-            p.drawRoundedRect(QRectF(r.left() + 2, r.bottom() - h - 1.5,
-                                     std::max(1.5, (r.width() - 4) * std::clamp(n.velocity, 0.0, 1.0)), h),
-                              h / 2, h / 2);
+            const int h = rh >= 14 ? 2 : 1;
+            const int w = std::max(1, static_cast<int>(std::lround((box.width() - 4) * std::clamp(n.velocity, 0.0, 1.0))));
+            p.fillRect(QRect(box.left() + 2, box.bottom() - h - 1, w, h), vc);
         }
-        if (!ghost && c_->highlightHard() && c_->isHard(n.id)) {
+        if (!ghost && c_->highlightHard() && c_->isHard(n.id)) {  // rare: worth the antialiasing
+            p.setRenderHint(QPainter::Antialiasing);
             p.setPen(QPen(pal.lowConfidence, 2));
             p.setBrush(Qt::NoBrush);
             p.drawRoundedRect(r.adjusted(-1, -1, 1, 1), 3, 3);
+            p.setRenderHint(QPainter::Antialiasing, false);
         }
         if (!ghost && r.width() > 22 && rh >= 10) {
-            // Where the tab plays it: string/fret.
-            p.setPen(selected ? pal.onAccent : (pal.dark ? QColor(20, 20, 20) : QColor(255, 255, 255)));
-            p.drawText(r.adjusted(3, 0, -1, 0), Qt::AlignVCenter | Qt::AlignLeft,
-                       QString("%1/%2").arg(n.position.string).arg(n.position.fret));
+            // Where the tab plays it: string/fret (cached glyphs: drawText lays the text out every time).
+            const QStaticText& label = fretLabel(n.position.string, n.position.fret);
+            if (label.size().width() + 4 <= r.width()) {
+                p.setPen(selected ? pal.onAccent : (pal.dark ? QColor(20, 20, 20) : QColor(255, 255, 255)));
+                p.drawStaticText(QPointF(box.left() + 3, box.top() + (box.height() - label.size().height()) / 2.0), label);
+            }
         }
     };
     for (const TabNote& n : proj.notes) {
         if (!fl::isVisible(proj, n)) continue;
-        const QRectF r = noteRect(n);
-        if (r.right() < gutter || r.left() > width() || r.bottom() < kRuler || r.top() > height()) continue;
         const bool selected = sel.count(n.id) > 0;
         const bool dragging = selected && drag_ == Drag::Move && moved_;
-        const bool resizing = n.id == dragNote_ && (drag_ == Drag::ResizeLeft || drag_ == Drag::ResizeRight) && moved_;
-        paintNote(r, n, selected, false);
-        if (dragging) {
+        const QRectF r = noteRect(n);
+        if (r.intersects(exposed)) paintNote(r, n, selected, false);
+        if (dragging || (selected && resizing)) {
             TabNote g = n;
-            g.startTick = std::max<Tick>(0, n.startTick + deltaTicks_);
-            g.pitch = n.pitch + deltaPitch_;
-            paintNote(noteRect(g), g, true, true);
-        } else if (resizing) {
-            TabNote g = n;
-            g.startTick = spanStart_;
-            g.durationTicks = spanLength_;
-            paintNote(noteRect(g), g, true, true);
+            if (dragging) {
+                g.startTick = std::max<Tick>(0, n.startTick + deltaTicks_);
+                g.pitch = n.pitch + deltaPitch_;
+            } else {
+                std::tie(g.startTick, g.durationTicks) = resizedSpan(n, *resizing, drag_ == Drag::ResizeLeft);
+            }
+            const QRectF gr = noteRect(g);
+            if (gr.intersects(exposed)) paintNote(gr, g, true, true);
         }
     }
     if (drag_ == Drag::Create) {
@@ -375,10 +498,50 @@ void PianoRollView::paintEvent(QPaintEvent* ev) {
     p.setRenderHint(QPainter::Antialiasing, false);
     p.setClipRect(ev->rect());
 
+    // Velocity lane (FL Studio's event editor): a stem per note, as tall as its velocity.
+    if (const QRectF lane = laneRect(); !lane.isEmpty()) {
+        p.fillRect(QRectF(0, rollBottom(), width(), height() - rollBottom()), pal.window);
+        p.fillRect(lane, pal.panel);
+        p.setClipRect(lane.toAlignedRect().intersected(ev->rect()));
+        paintBeatGrid(p, *tl_, *c_, lane.toAlignedRect(), false);
+        auto laneY = [&](double v) { return lane.bottom() - 4 - std::clamp(v, 0.0, 1.0) * (lane.height() - 10); };
+        QColor guide = pal.beatLine;
+        guide.setAlpha(200);
+        p.setPen(QPen(guide, 1, Qt::DotLine));
+        for (double g : {0.25, 0.5, 0.75, 1.0}) p.drawLine(QPointF(lane.left(), laneY(g)), QPointF(lane.right(), laneY(g)));
+        // Stems and bars as plain fills, the dots from a cached antialiased picture.
+        const QRectF laneExposed = lane.intersected(exposed);
+        for (const TabNote& n : proj.notes) {
+            if (!fl::isVisible(proj, n)) continue;
+            const double x = tickX(n.startTick) + 1.5;
+            const double xEnd = std::max(x + 2, tickX(n.endTick()) - 1);
+            if (xEnd < laneExposed.left() - 5 || x > laneExposed.right() + 5) continue;
+            const bool selected = sel.count(n.id) > 0;
+            QColor c = n.muted ? QColor(0x6b, 0x70, 0x78)
+                               : n.source == NoteSource::Detected ? laneTint(confidenceColor(n.confidence), n.sourceLane, 0.45)
+                                                                  : pal.edited;
+            if (selected) c = pal.accent;
+            const double y = laneY(n.velocity);
+            QColor fillUnder = c;
+            fillUnder.setAlpha(selected ? 70 : 38);  // a soft bar along the note's length
+            p.fillRect(QRectF(QPointF(x, y), QPointF(xEnd, lane.bottom() - 2)), fillUnder);
+            const double sw = selected ? 2.0 : 1.5;
+            p.fillRect(QRectF(x - sw / 2, y, sw, lane.bottom() - 2 - y), c);
+            p.drawPixmap(QPointF(x - 5, y - 5), laneDot(c, selected));
+        }
+        p.setClipRect(ev->rect());
+        p.fillRect(QRectF(0, lane.top(), tl_->leftMargin() - 1, lane.height()), pal.panel);
+        p.setPen(pal.textMuted);
+        p.setFont(uiFont(7));
+        p.drawText(QRectF(0, lane.top(), tl_->leftMargin() - 4, lane.height()), Qt::AlignCenter, tr("Vel"));
+        p.setPen(pal.border);
+        p.drawLine(QPointF(tl_->leftMargin() - 1, lane.top()), QPointF(tl_->leftMargin() - 1, lane.bottom()));
+    }
+
     // Keyboard in the gutter
-    p.fillRect(QRect(0, kRuler, gutter, height() - kRuler), pal.panel);
+    p.fillRect(QRect(0, kRuler, gutter, rollBottom() - kRuler), pal.panel);
     p.setFont(uiFont(6.5));
-    for (int pitch = top; pitch >= lowPitch() && pitchTop(pitch) < height(); --pitch) {
+    for (int pitch = top; pitch >= lowPitch() && pitchTop(pitch) < rollBottom(); --pitch) {
         const QRectF key(0, pitchTop(pitch), gutter - 1, rh);
         if (key.bottom() < kRuler) continue;
         const bool black = blackKey(pitch);
@@ -394,7 +557,7 @@ void PianoRollView::paintEvent(QPaintEvent* ev) {
         }
     }
     p.setPen(pal.border);
-    p.drawLine(gutter - 1, kRuler, gutter - 1, height());
+    p.drawLine(gutter - 1, kRuler, gutter - 1, rollBottom());
 
     // Ruler
     const QRect ruler(0, 0, width(), kRuler);
@@ -435,10 +598,29 @@ void PianoRollView::mousePressEvent(QMouseEvent* e) {
         setCursor(Qt::ClosedHandCursor);
         return;
     }
+    const int gutter = static_cast<int>(tl_->leftMargin());
+    if (e->button() == Qt::RightButton) {
+        // FL Studio: right-click deletes, right-drag deletes everything it passes over;
+        // with Shift it mutes (or unmutes) instead. Applied on release, as one undo step.
+        if (pressPos_.y() < kRuler || pressPos_.y() >= rollBottom() || pressPos_.x() < gutter) return;
+        drag_ = (e->modifiers() & Qt::ShiftModifier) ? Drag::Mute : Drag::Erase;
+        swiped_.clear();
+        lastSwipe_ = pressPos_;
+        swipe(pressPos_, pressPos_);
+        update();
+        return;
+    }
     if (e->button() != Qt::LeftButton) return;
     const bool free = e->modifiers() & Qt::AltModifier;
     const bool ctrl = e->modifiers() & Qt::ControlModifier, shift = e->modifiers() & Qt::ShiftModifier;
-    const int gutter = static_cast<int>(tl_->leftMargin());
+    if (laneRect().contains(pressPos_)) {  // draw velocities
+        drag_ = Drag::Velocity;
+        ++laneGesture_;
+        lastSwipe_ = pressPos_;
+        drawVelocities(pressPos_, pressPos_);
+        return;
+    }
+    if (pressPos_.y() >= rollBottom()) return;  // the gap above the lane
     if (pressPos_.y() < kRuler) {
         drag_ = Drag::Seek;
         c_->seek(std::max(0.0, tl_->timeForX(pressPos_.x())));
@@ -446,7 +628,10 @@ void PianoRollView::mousePressEvent(QMouseEvent* e) {
     }
     const int pitch = pitchAtY(pressPos_.y());
     if (pressPos_.x() < gutter) {  // the keyboard: hear the pitch
-        const auto pos = candidatePositions(pitch, c_->project().instrument);
+        Instrument inst = c_->project().instrument;
+        if (candidatePositions(pitch, inst).empty())
+            if (const auto t = tuningReaching(inst, pitch)) inst.tuning = *t;
+        const auto pos = candidatePositions(pitch, inst);
         if (!pos.empty()) c_->previewNote(pitch, pos.front());
         return;
     }
@@ -490,9 +675,16 @@ void PianoRollView::mousePressEvent(QMouseEvent* e) {
         }
         return;
     }
-    // Draw a new note.
+    // Draw a new note (below the tuning: on the tuning that reaches it, chosen on release).
     if (pitch < lowPitch() || pitch > highPitch()) return;
-    const auto pos = candidatePositions(pitch, c_->project().instrument);
+    Instrument inst = c_->project().instrument;
+    createTuning_.reset();
+    if (candidatePositions(pitch, inst).empty()) {
+        createTuning_ = tuningReaching(inst, pitch);
+        if (!createTuning_) return;
+        inst.tuning = *createTuning_;
+    }
+    const auto pos = candidatePositions(pitch, inst);
     if (pos.empty()) return;
     c_->clearSelection();
     drag_ = Drag::Create;
@@ -508,6 +700,15 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* e) {
     const QPointF pos = e->position();
     const bool free = e->modifiers() & Qt::AltModifier;
     if (drag_ == Drag::None) {
+        if (pos.y() >= rollBottom()) {  // the velocity lane
+            setHoverPitch(-1);
+            setCursor(laneRect().contains(pos) ? Qt::CrossCursor : Qt::ArrowCursor);
+            if (laneRect().contains(pos))
+                emit hint(c_->selection().empty()
+                              ? tr("Velocity lane - drag to draw the velocities of the notes under the mouse")
+                              : tr("Velocity lane - drag to draw velocities; only the selected notes change"));
+            return;
+        }
         Part part = Part::None;
         const TabNote* n = pos.y() >= kRuler ? noteAt(pos, &part) : nullptr;
         const bool ctrl = e->modifiers() & Qt::ControlModifier, shift = e->modifiers() & Qt::ShiftModifier;
@@ -519,8 +720,8 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* e) {
         else setCursor(Qt::ArrowCursor);
         setHoverPitch(pos.y() >= kRuler ? pitchAtY(pos.y()) : -1);
         if (n) {
-            emit hint(tr("%1 on string %2, fret %3, velocity %4 - drag to move, Shift+drag to copy, drag an edge to "
-                         "resize, Alt+wheel = velocity")
+            emit hint(tr("%1 on string %2, fret %3, velocity %4 - drag to move, right-click to delete, "
+                         "Shift+right-click to mute, Alt+wheel = velocity")
                           .arg(QString::fromStdString(noteName(n->pitch)))
                           .arg(n->position.string)
                           .arg(n->position.fret)
@@ -535,6 +736,7 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* e) {
     }
     if ((pos - pressPos_).manhattanLength() > 3) moved_ = true;
     const Tick minLen = std::max<Tick>(free ? kPPQ / 32 : snapTicks(), kPPQ / 32);
+    resizeMin_ = minLen;
     switch (drag_) {
     case Drag::Seek:
         c_->seek(std::max(0.0, tl_->timeForX(pos.x())));
@@ -589,22 +791,95 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* e) {
         rubber_ = QRectF(pressPos_, pos).normalized();
         update();
         break;
+    case Drag::Erase:
+    case Drag::Mute:
+        swipe(lastSwipe_, pos);
+        lastSwipe_ = pos;
+        update();
+        break;
+    case Drag::Velocity:
+        drawVelocities(lastSwipe_, pos);
+        lastSwipe_ = pos;
+        break;
     default:
         break;
     }
+}
+
+void PianoRollView::swipe(QPointF from, QPointF to) {
+    const double len = std::hypot(to.x() - from.x(), to.y() - from.y());
+    const int steps = std::max(1, static_cast<int>(std::ceil(len / 3.0)));  // every 3 px: small notes are not skipped
+    for (int i = 0; i <= steps; ++i) {
+        const QPointF pt = from + (to - from) * (static_cast<double>(i) / steps);
+        if (pt.y() < kRuler || pt.y() >= rollBottom()) continue;
+        if (const TabNote* n = noteAt(pt)) swiped_.insert(n->id);
+    }
+}
+
+void PianoRollView::drawVelocities(QPointF from, QPointF to) {
+    const QRectF lane = laneRect();
+    if (lane.isEmpty()) return;
+    const Project& proj = c_->project();
+    const IdSet& sel = c_->selection();
+    const double x0 = std::min(from.x(), to.x()) - 3, x1 = std::max(from.x(), to.x()) + 3;
+    auto velocityAt = [&](double x) {
+        double y = to.y();
+        if (std::abs(to.x() - from.x()) > 0.5) y = from.y() + (to.y() - from.y()) * std::clamp((x - from.x()) / (to.x() - from.x()), 0.0, 1.0);
+        return std::clamp((lane.bottom() - 4 - y) / (lane.height() - 10), 0.05, 1.0);
+    };
+    std::map<std::string, double> edits;
+    for (const TabNote& n : proj.notes) {
+        if (!fl::isVisible(proj, n) || (!sel.empty() && !sel.count(n.id))) continue;
+        const double x = tickX(n.startTick) + 1.5;
+        if (x >= x0 && x <= x1) edits[n.id] = velocityAt(x);
+    }
+    if (edits.empty()) return;
+    c_->edit(
+        tr("Draw velocities"),
+        [&](Project& p) {
+            for (const auto& [id, v] : edits) setVelocity(p, {id}, v);
+        },
+        "lane:" + std::to_string(laneGesture_));
+    emit hint(tr("Velocity %1 %").arg(std::lround(edits.rbegin()->second * 100)));
 }
 
 void PianoRollView::mouseReleaseEvent(QMouseEvent* e) {
     const Drag d = drag_;
     drag_ = Drag::None;
     switch (d) {
+    case Drag::Erase:
+    case Drag::Mute: {
+        const IdSet ids = swiped_;
+        swiped_.clear();
+        if (ids.empty()) break;
+        if (d == Drag::Erase) {
+            c_->edit(ids.size() > 1 ? tr("Delete notes") : tr("Delete note"), [&](Project& p) { deleteNotes(p, ids); });
+        } else {
+            bool muted = false;
+            c_->edit(tr("Mute notes"), [&](Project& p) { muted = toggleMuted(p, ids); });
+            emit hint(muted ? tr("%n note(s) muted - grey notes are not played or exported", nullptr, static_cast<int>(ids.size()))
+                            : tr("%n note(s) unmuted", nullptr, static_cast<int>(ids.size())));
+        }
+        break;
+    }
     case Drag::Create: {
         std::string id;
         const Tick start = createStart_, len = createEnd_ - createStart_;
         const int pitch = createPitch_;
-        if (c_->edit(tr("Add note"), [&](Project& p) { id = addPitchNote(p, start, pitch, len); }) && !id.empty()) {
+        const std::optional<Tuning> tuning = createTuning_;
+        createTuning_.reset();
+        const QString label = tuning ? tr("Add note (%1 tuning)").arg(QString::fromStdString(tuning->name)) : tr("Add note");
+        if (c_->edit(label, [&](Project& p) {
+                if (tuning) setTuning(p, *tuning);  // re-fingers the other notes, keeping their pitch
+                id = addPitchNote(p, start, pitch, len);
+            }) &&
+            !id.empty()) {
             selectOnly(id);
             lastLength_ = len;
+            if (tuning)
+                emit hint(tr("That note is below the old tuning: switched to %1. Suggest Tuning & Capo (left panel) "
+                             "ranks the tunings once more notes are in.")
+                              .arg(QString::fromStdString(tuning->name)));
         }
         break;
     }
@@ -643,9 +918,21 @@ void PianoRollView::mouseReleaseEvent(QMouseEvent* e) {
     case Drag::ResizeLeft:
     case Drag::ResizeRight:
         if (moved_) {
-            const std::string id = dragNote_;
-            const Tick s = spanStart_, l = spanLength_;
-            if (c_->edit(tr("Resize note"), [&](Project& p) { setNoteSpan(p, id, s, l); })) lastLength_ = l;
+            // Every selected note (the dragged one is always selected) gets the same change.
+            // One edit and one re-fingering for the whole selection (it was one per note:
+            // 14 s for a 374-note song).
+            std::vector<NoteSpan> spans;
+            if (const TabNote* dragged = findNote(c_->project(), dragNote_))
+                for (const TabNote& n : c_->project().notes)
+                    if (c_->selection().count(n.id)) {
+                        const auto [s, l] = resizedSpan(n, *dragged, d == Drag::ResizeLeft);
+                        if (s != n.startTick || l != n.durationTicks) spans.push_back({n.id, s, l});
+                    }
+            const Tick l = spanLength_;
+            if (!spans.empty() &&
+                c_->edit(spans.size() > 1 ? tr("Resize notes") : tr("Resize note"),
+                         [&](Project& p) { setNoteSpans(p, spans); }))
+                lastLength_ = l;
         }
         break;
     case Drag::Rubber: {
@@ -735,10 +1022,10 @@ void PianoRollView::keyPressEvent(QKeyEvent* e) {
         if (!ids.empty()) c_->edit(tr("Delete notes"), [&](Project& p) { deleteNotes(p, ids); });
         return;
     case Qt::Key_Up:
-        move(0, (e->modifiers() & Qt::ShiftModifier) ? 12 : 1);
+        move(0, (e->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier)) ? 12 : 1);
         return;
     case Qt::Key_Down:
-        move(0, (e->modifiers() & Qt::ShiftModifier) ? -12 : -1);
+        move(0, (e->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier)) ? -12 : -1);
         return;
     case Qt::Key_Left:
         move(-g, 0);
@@ -759,7 +1046,7 @@ void PianoRollView::keyPressEvent(QKeyEvent* e) {
         }
         break;
     case Qt::Key_H: case Qt::Key_P: case Qt::Key_Slash: case Qt::Key_B: case Qt::Key_N: case Qt::Key_R:
-    case Qt::Key_L: case Qt::Key_S: case Qt::Key_J: case Qt::Key_Plus: case Qt::Key_Equal: case Qt::Key_Minus:
+    case Qt::Key_L: case Qt::Key_M: case Qt::Key_S: case Qt::Key_J: case Qt::Key_Plus: case Qt::Key_Equal: case Qt::Key_Minus:
     case Qt::Key_Period: case Qt::Key_Return: case Qt::Key_Enter: case Qt::Key_Home: case Qt::Key_End:
         // The tab editor's commands: techniques, lock, split/merge, durations, play, first/last note.
         if (ed_ && ed_->handleKey(e)) return;
@@ -770,36 +1057,8 @@ void PianoRollView::keyPressEvent(QKeyEvent* e) {
     QWidget::keyPressEvent(e);
 }
 
-void PianoRollView::contextMenuEvent(QContextMenuEvent* e) {
-    QMenu m(this);
-    const TabNote* n = noteAt(e->pos());
-    if (n) {
-        if (!c_->selection().count(n->id)) selectOnly(n->id);
-        const IdSet ids = c_->selection();
-        const int pitch = n->pitch;
-        const FretPosition pos = n->position;
-        m.addAction(tr("Play Note"), this, [this, pitch, pos] { c_->previewNote(pitch, pos); });
-        const bool locked = n->locked;
-        m.addAction(locked ? tr("Let the Fingering Choose the String") : tr("Lock String and Fret"), this, [this, ids, locked] {
-            c_->edit(locked ? tr("Unlock notes") : tr("Lock notes"), [&](Project& p) {
-                setLocked(p, ids, !locked);
-                if (locked) reoptimizeFingering(p);
-            });
-        });
-        m.addSeparator();
-        m.addAction(tr("Copy\tCtrl+C"), this, [this] { c_->copySelection(); });
-        if (ed_) m.addAction(tr("Duplicate\tCtrl+D"), this, [this] { ed_->duplicateSelection(); });
-        m.addAction(tr("Delete\tDel"), this, [this, ids] { c_->edit(tr("Delete notes"), [&](Project& p) { deleteNotes(p, ids); }); });
-    } else {
-        const double t = std::max(0.0, tl_->timeForX(e->pos().x()));
-        m.addAction(tr("Play from Here"), this, [this, t] {
-            c_->seek(t);
-            c_->play();
-        });
-        QAction* paste = m.addAction(tr("Paste Here"), this, [this, x = e->pos().x()] { c_->paste(snapped(ticksAtX(x), false)); });
-        paste->setEnabled(c_->canPaste());
-    }
-    m.exec(e->globalPos());
-}
+// No menu: as in FL Studio, the right button deletes (Shift: mutes); see mousePressEvent.
+void PianoRollView::contextMenuEvent(QContextMenuEvent* e) { e->accept(); }
+
 
 }  // namespace fl::ui

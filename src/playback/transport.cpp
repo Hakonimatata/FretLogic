@@ -1,6 +1,7 @@
 #include "playback/transport.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace fl {
@@ -137,16 +138,28 @@ void mixInto(float* out, size_t frames, int outChannels, const std::vector<const
         const size_t m = std::min(frames, tf - pos);
         const float g = t->gain;
         const float* src = b.samples.data() + pos * static_cast<size_t>(b.channels);
+        float peak = t->peak;
         for (size_t i = 0; i < m; ++i)
             for (int c = 0; c < outChannels; ++c) {
                 const int sc = b.channels == 1 ? 0 : std::min(c, b.channels - 1);
-                out[i * static_cast<size_t>(outChannels) + static_cast<size_t>(c)] +=
-                    g * src[i * static_cast<size_t>(b.channels) + static_cast<size_t>(sc)];
+                const float v = g * src[i * static_cast<size_t>(b.channels) + static_cast<size_t>(sc)];
+                out[i * static_cast<size_t>(outChannels) + static_cast<size_t>(c)] += v;
+                peak = std::max(peak, std::abs(v));
             }
+        t->peak = peak;
     }
 }
 
 }  // namespace
+
+float Transport::takePeak(const std::string& name) {
+    std::lock_guard lock(mutex_);
+    const auto it = tracks_.find(name);
+    if (it == tracks_.end()) return 0.f;
+    const float p = it->second.peak;
+    it->second.peak = 0.f;
+    return p;
+}
 
 void Transport::playPreview(std::shared_ptr<const TrackBuffer> buffer, float gain) {
     std::lock_guard lock(mutex_);

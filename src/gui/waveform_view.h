@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QWidget>
+class QMenu;
 #include <optional>
 
 #include "core/project.h"
@@ -17,8 +18,9 @@ class TimelineModel;
 //   ruler: click to seek, drag to scrub; drag the playhead anywhere to scrub; drag the
 //     bar-1 flag to move the downbeat (bar 1)
 //   clip header: drag to move the clip (also to another lane, or below the last lane
-//     for a new one; snaps to the grid, Alt = free)
-//   clip edges: drag to trim
+//     for a new one; snaps to the grid, Alt = free). Clips never overlap on a lane: a
+//     clip stops flush against its neighbour, or jumps past it once dragged far enough
+//   clip edges: drag to trim (up to the neighbouring clip)
 //   left button elsewhere: click or drag to seek and scrub (and select the clip)
 //   right button: drag to mark a range (the loop range); a click opens the menu
 //   middle button: drag to pan
@@ -39,6 +41,7 @@ protected:
     void mouseReleaseEvent(QMouseEvent*) override;
     void wheelEvent(QWheelEvent*) override;
     void contextMenuEvent(QContextMenuEvent*) override;
+    void laneMenu(QMenu& m, int lane);  // analyse, mute, reference only, rename
     void keyPressEvent(QKeyEvent*) override;
 
 private:

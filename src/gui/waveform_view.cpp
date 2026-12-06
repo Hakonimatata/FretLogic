@@ -2,6 +2,8 @@
 
 #include <QContextMenuEvent>
 #include <QHBoxLayout>
+#include <QInputDialog>
+#include <QLineEdit>
 #include <QLabel>
 #include <QSlider>
 #include <QWidgetAction>
@@ -13,7 +15,9 @@
 #include <algorithm>
 #include <cmath>
 
+#include "app/clips.h"
 #include "gui/controller.h"
+#include "gui/icons.h"
 #include "gui/theme.h"
 #include "gui/timeline.h"
 
@@ -130,6 +134,8 @@ void WaveformView::paintClip(QPainter& p, const AudioClip& c, const QRect& dirty
     if (r.right() < tl_->leftMargin() || r.left() > width()) return;
     const bool selected = c.id == c_->selectedClip();
     const double headerH = laneHeight() >= 40 ? 14 : 10;
+    const LaneSettings lane = c_->laneSettings(c.lane);
+    const bool muted = c.muted || lane.muted;
     // Body
     QColor body = pal.panel;
     if (dragged) body.setAlpha(200);
@@ -138,8 +144,8 @@ void WaveformView::paintClip(QPainter& p, const AudioClip& c, const QRect& dirty
     p.setRenderHint(QPainter::Antialiasing, true);
     p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3);
     p.setRenderHint(QPainter::Antialiasing, false);
-    // Header strip with the clip's name
-    QColor head = c.muted ? pal.textFaint : (c.take.empty() ? pal.accent : pal.info);
+    // Header strip with the clip's name, in the lane's colour (the recording: amber, takes: blue)
+    QColor head = muted ? pal.textFaint : c.lane >= 1 ? laneColor(c.lane) : (c.take.empty() ? pal.accent : pal.info);
     head.setAlpha(selected ? 150 : 80);
     const QRectF hr(r.left() + 1, r.top() + 1, r.width() - 2, headerH);
     p.fillRect(hr, head);
@@ -148,6 +154,8 @@ void WaveformView::paintClip(QPainter& p, const AudioClip& c, const QRect& dirty
         p.setFont(uiFont(7.0, true));
         QString name = c_->clipName(c);
         if (c.muted) name += tr("  (muted)");
+        else if (lane.muted) name += tr("  (lane muted)");
+        if (lane.reference) name += tr("  · reference");
         if (std::abs(c.gain - 1.0) > 1e-3)
             name += QString("  %1%2 dB").arg(c.gain > 1.0 ? "+" : "").arg(20.0 * std::log10(std::max(1e-4, c.gain)), 0, 'f', 1);
         p.drawText(hr.adjusted(4, 0, -2, 0), Qt::AlignVCenter | Qt::AlignLeft,
@@ -166,12 +174,19 @@ void WaveformView::paintClip(QPainter& p, const AudioClip& c, const QRect& dirty
     peaks->columns(srcT0, 1.0 / tl_->pixelsPerSecond(), n, mins, maxs);
     const double mid = 0.5 * (top + bottom), half = 0.46 * (bottom - top);
     const int playX = static_cast<int>(tl_->xForTime(c_->positionS()));
-    const float g = norm * static_cast<float>(c.gain);
+    const float g = norm * static_cast<float>(c.gain * lane.gain);
+    // Reference lanes draw in their lane colour, a little dimmer: heard, not transcribed.
+    QColor played = pal.waveform, ahead = pal.waveformDim;
+    if (lane.reference) {
+        played = laneTint(pal.waveform, std::max(1, c.lane), 0.6);
+        ahead = laneTint(pal.waveformDim, std::max(1, c.lane), 0.45);
+        ahead.setAlpha(170);
+    }
     for (int i = 0; i < n; ++i) {
         const int x = xa + i;
         const double y0 = mid - std::clamp(maxs[static_cast<size_t>(i)] * g, -1.f, 1.f) * half;
         const double y1 = mid - std::clamp(mins[static_cast<size_t>(i)] * g, -1.f, 1.f) * half;
-        p.setPen(c.muted ? pal.textFaint : (x < playX ? pal.waveform : pal.waveformDim));
+        p.setPen(muted ? pal.textFaint : (x < playX ? played : ahead));
         p.drawLine(QPointF(x + 0.5, y0), QPointF(x + 0.5, std::max(y1, y0 + 1)));
     }
 }
@@ -224,9 +239,16 @@ void WaveformView::paintEvent(QPaintEvent* ev) {
     // Time labels on the ruler, right-aligned in seconds.
     p.setFont(uiFont(7.5));
     p.setPen(pal.textFaint);
-    const double visible = tl_->visibleSeconds();
-    const double step = visible > 240 ? 30 : visible > 90 ? 10 : visible > 30 ? 5 : visible > 8 ? 1 : 0.5;
-    for (double t = std::ceil(tl_->scrollS() / step) * step; t < tl_->scrollS() + visible; t += step) {
+    const double rightS = tl_->timeForX(width());
+    // At least ~70 px between labels (from the zoom, not the shared view width, which is the
+    // width of whichever editor view was resized last).
+    double step = 60;
+    for (double s : {0.5, 1.0, 5.0, 10.0, 30.0, 60.0})
+        if (s * tl_->pixelsPerSecond() >= 70.0) {
+            step = s;
+            break;
+        }
+    for (double t = std::ceil(tl_->scrollS() / step) * step; t < rightS; t += step) {
         const double x = tl_->xForTime(t);
         p.drawLine(QPointF(x, kRulerH - 4), QPointF(x, kRulerH - 1));
         p.drawText(QPointF(x + 2, kRulerH - 4), timeLabel(t));
@@ -257,10 +279,38 @@ void WaveformView::paintEvent(QPaintEvent* ev) {
     // Left gutter with lane names
     p.fillRect(QRect(0, kRulerH, left, wave.height()), pal.panel);
     p.setFont(uiFont(7.5, true));
+    const int selLane = c_->selectedLane();
     for (int l = 0; l < lanes; ++l) {
         const QRectF lr(0, laneTop(l), left, laneHeight());
-        p.setPen(pal.textMuted);
-        p.drawText(lr, Qt::AlignCenter, l == 0 ? tr("REC") : (l < c_->laneCount() ? tr("L%1").arg(l + 1) : tr("+")));
+        if (l >= c_->laneCount()) {  // the empty lane shown while a clip is dragged
+            p.setPen(pal.textMuted);
+            p.drawText(lr, Qt::AlignCenter, tr("+"));
+            continue;
+        }
+        // Lane colour stripe, name, and M / REF badges (click: select, right-click: menu).
+        const LaneSettings ls = c_->laneSettings(l);
+        if (l == selLane) p.fillRect(lr.adjusted(0, 1, -1, 0), pal.raised);
+        QColor stripe = laneColor(l);
+        if (ls.muted) stripe.setAlpha(70);
+        p.fillRect(QRectF(0, lr.top() + 2, 3, lr.height() - 3), stripe);
+        p.setPen(ls.muted ? pal.textFaint : (l == selLane ? pal.text : pal.textMuted));
+        const QString name = ls.name.empty() ? (l == 0 ? tr("REC") : tr("L%1").arg(l + 1))
+                                             : p.fontMetrics().elidedText(QString::fromStdString(ls.name),
+                                                                          Qt::ElideRight, left - 8);
+        const bool roomy = lr.height() >= 34;
+        p.drawText(roomy ? QRectF(4, lr.top() + 3, left - 6, 12) : lr.adjusted(4, 0, -2, 0),
+                   roomy ? (Qt::AlignHCenter | Qt::AlignTop) : Qt::AlignCenter, name);
+        if (roomy && (ls.muted || ls.reference || std::abs(ls.gain - 1.0) > 1e-3)) {
+            p.setFont(uiFont(6.5, true));
+            QString badge = ls.muted ? tr("M") : ls.reference ? tr("REF") : QString();
+            if (!ls.muted && std::abs(ls.gain - 1.0) > 1e-3) {
+                const double db = 20.0 * std::log10(std::max(1e-4, ls.gain));
+                badge += (badge.isEmpty() ? "" : " ") + QString("%1%2").arg(db > 0 ? "+" : "").arg(db, 0, 'f', 0);
+            }
+            p.setPen(ls.muted ? pal.record : laneColor(l));
+            p.drawText(QRectF(4, lr.top() + 15, left - 6, 11), Qt::AlignHCenter | Qt::AlignTop, badge);
+            p.setFont(uiFont(7.5, true));
+        }
         if (l > 0) {
             p.setPen(pal.border);
             p.drawLine(QPointF(0, lr.top()), QPointF(left, lr.top()));
@@ -300,7 +350,8 @@ void WaveformView::paintEvent(QPaintEvent* ev) {
         p.setPen(Qt::NoPen);
         p.drawPolygon(QPolygonF({{px - 5, 0}, {px + 5, 0}, {px, 7}}));
     }
-    lastPlayheadX_ = px;
+    if (const QRect col(static_cast<int>(px) - 1, 0, 3, height()); ev->region().intersected(col) == QRegion(col))
+        lastPlayheadX_ = px;
 }
 
 double WaveformView::snap(double t, bool force) const {
@@ -322,7 +373,14 @@ bool WaveformView::nearBar1(QPointF pos) const {
 }
 
 void WaveformView::mousePressEvent(QMouseEvent* e) {
-    if (e->position().x() < tl_->leftMargin()) return;
+    if (e->position().x() < tl_->leftMargin()) {
+        // The lane gutter: a click selects the lane (Analyze then listens to that lane).
+        if (e->button() == Qt::LeftButton && e->position().y() >= kRulerH) {
+            const int lane = laneAt(e->position().y());
+            if (lane < c_->laneCount()) c_->selectLane(lane == c_->selectedLane() && c_->selectedClip().empty() ? -1 : lane);
+        }
+        return;
+    }
     const double t = std::max(0.0, tl_->timeForX(e->position().x()));
     if (e->button() == Qt::MiddleButton) {  // pan
         panning_ = true;
@@ -396,16 +454,20 @@ void WaveformView::mouseMoveEvent(QMouseEvent* e) {
         const WaveformPeaks* src = c_->sourcePeaks(c.take);
         const double offset = c.startS - c.sourceStartS;  // timeline time of the source's start
         const double srcEnd = src ? offset + src->durationS() : c.endS();
+        // Clips never overlap on a lane: they stop flush against the neighbour (app/clips.h).
         if (clipDrag_ == ClipDrag::Move) {
-            c.startS = std::max(0.0, snap(dragOrigin_.startS + (t - dragGrabT_), snapOn));
             c.lane = std::clamp(laneAt(e->position().y()), 0, c_->laneCount());
+            c.startS = freeClipStart(c_->project(), c.id, c.lane,
+                                     snap(dragOrigin_.startS + (t - dragGrabT_), snapOn), c.lengthS);
         } else if (clipDrag_ == ClipDrag::TrimLeft) {
-            const double s = std::clamp(snap(t, snapOn), std::max(0.0, offset), c.endS() - 0.05);
+            const double lo = std::max({0.0, offset, clipRoom(c_->project(), c.id).first});
+            const double s = std::clamp(snap(t, snapOn), std::min(lo, c.endS() - 0.05), c.endS() - 0.05);
             c.sourceStartS = s - offset;
             c.lengthS = c.endS() - s;
             c.startS = s;
         } else {
-            const double end = std::clamp(snap(t, snapOn), c.startS + 0.05, srcEnd);
+            const double hi = std::min(srcEnd, clipRoom(c_->project(), c.id).second);
+            const double end = std::clamp(snap(t, snapOn), c.startS + 0.05, std::max(c.startS + 0.05, hi));
             c.lengthS = end - c.startS;
         }
         dragPreview_ = c;
@@ -519,12 +581,41 @@ void WaveformView::contextMenuEvent(QContextMenuEvent* e) {
         return;
     }
     QMenu m(this);
+    if (e->pos().x() < tl_->leftMargin()) {
+        if (e->pos().y() < kRulerH) return;
+        const int lane = laneAt(e->pos().y());
+        if (lane >= c_->laneCount()) return;
+        laneMenu(m, lane);
+        m.exec(e->globalPos());
+        return;
+    }
     const double t = std::max(0.0, tl_->timeForX(e->pos().x()));
     const Hit h = hitTest(e->pos());
     if (h.clip) {
         const AudioClip clip = *h.clip;
         c_->selectClip(clip.id);
         m.addSection(c_->clipName(clip));
+        const bool canAnalyze = c_->hasAudio() && !c_->analysisRunning();
+        QAction* an = m.addAction(tr("&Analyze Clip"), this, [this, clip] {
+            AnalysisScope s;
+            s.kind = AnalysisScope::Kind::Clip;
+            s.lane = clip.lane;
+            s.clip = clip.id;
+            c_->analyze(std::nullopt, s);
+        });
+        setIcon(an, "analyze");
+        an->setToolTip(tr("Transcribe only this clip. Its notes replace the notes this lane gave before there,\n"
+                          "and are tinted in the lane's colour."));
+        an->setEnabled(canAnalyze);
+        const auto& loop = c_->loopRange();
+        QAction* anLoop = m.addAction(tr("Analyze &Loop Range in This Lane"), this, [this, clip] {
+            AnalysisScope s;
+            s.kind = AnalysisScope::Kind::Lane;
+            s.lane = clip.lane;
+            c_->analyze(c_->loopRange(), s);
+        });
+        anLoop->setEnabled(canAnalyze && loop && loop->first < clip.endS() && loop->second > clip.startS);
+        m.addSeparator();
         QAction* split = m.addAction(tr("Split at Playhead\tS"), this, [this] { c_->splitClips(); });
         split->setEnabled(c_->positionS() > clip.startS && c_->positionS() < clip.endS());
         m.addAction(clip.muted ? tr("Unmute Clip\tM") : tr("Mute Clip\tM"), this,
@@ -561,9 +652,7 @@ void WaveformView::contextMenuEvent(QContextMenuEvent* e) {
         gainMenu->addAction(tr("&Normalize (Loudest Peak at -1 dB)"), this, [this, clip] { c_->normalizeClip(clip.id); });
         gainMenu->addAction(tr("&Reset to 0 dB"), this, [this, clip] { c_->setClipGain(clip.id, 1.0); });
         m.addAction(tr("Delete Clip\tDel"), this, [this, clip] { c_->deleteClip(clip.id); });
-        QAction* an = m.addAction(tr("Re-analyze Clip Range"), this,
-                                  [this, clip] { c_->analyze(std::make_pair(clip.startS, clip.endS())); });
-        an->setEnabled(c_->hasAudio() && !c_->analysisRunning());
+        laneMenu(*m.addMenu(tr("La&ne: %1").arg(c_->laneName(clip.lane))), clip.lane);
         m.addSeparator();
     }
     m.addAction(tr("Play from here"), this, [this, t] {
@@ -574,7 +663,7 @@ void WaveformView::contextMenuEvent(QContextMenuEvent* e) {
         c_->edit(tr("Set downbeat"), [&](Project& p) { setDownbeat(p, t, c_->durationS()); });
     });
     m.addSeparator();
-    QAction* analyze = m.addAction(tr("Re-analyze loop range"), this, [this] { c_->analyze(c_->loopRange()); });
+    QAction* analyze = m.addAction(tr("Analyze Loop Range (All Lanes)"), this, [this] { c_->analyze(c_->loopRange()); });
     analyze->setEnabled(c_->loopRange().has_value() && c_->hasAudio() && !c_->analysisRunning());
     QAction* cut = m.addAction(tr("Cut Audio in Loop Range"), this, [this] { c_->cutLoopRange(); });
     cut->setEnabled(c_->loopRange().has_value() && c_->hasAudio());
@@ -582,6 +671,35 @@ void WaveformView::contextMenuEvent(QContextMenuEvent* e) {
     QAction* clear = m.addAction(tr("Clear loop range"), this, [this] { c_->setLoopRange(std::nullopt); });
     clear->setEnabled(c_->loopRange().has_value());
     m.exec(e->globalPos());
+}
+
+void WaveformView::laneMenu(QMenu& m, int lane) {
+    const LaneSettings s = c_->laneSettings(lane);
+    if (m.actions().isEmpty() && m.title().isEmpty()) m.addSection(c_->laneName(lane));
+    QAction* an = m.addAction(tr("&Analyze This Lane"), this, [this, lane] {
+        AnalysisScope sc;
+        sc.kind = AnalysisScope::Kind::Lane;
+        sc.lane = lane;
+        c_->analyze(std::nullopt, sc);
+    });
+    setIcon(an, "analyze");
+    an->setEnabled(c_->hasAudio() && !c_->analysisRunning());
+    m.addSeparator();
+    QAction* mute = m.addAction(tr("&Mute Lane"), this, [this, lane, s] { c_->setLaneMuted(lane, !s.muted); });
+    mute->setCheckable(true);
+    mute->setChecked(s.muted);
+    QAction* ref = m.addAction(tr("&Reference Only"), this, [this, lane, s] { c_->setLaneReference(lane, !s.reference); });
+    ref->setCheckable(true);
+    ref->setChecked(s.reference);
+    ref->setToolTip(tr("Heard, but left out when the whole recording is analysed"));
+    m.addAction(tr("Re&name Lane…"), this, [this, lane] {
+        bool ok = false;
+        const QString name = QInputDialog::getText(this, tr("Rename Lane"), tr("Name:"), QLineEdit::Normal,
+                                                   c_->laneName(lane), &ok);
+        if (ok) c_->renameLane(lane, name);
+    });
+    QAction* reset = m.addAction(tr("Lane Volume to 0 dB"), this, [this, lane] { c_->setLaneGain(lane, 1.0); });
+    reset->setEnabled(std::abs(s.gain - 1.0) > 1e-3);
 }
 
 }  // namespace fl::ui

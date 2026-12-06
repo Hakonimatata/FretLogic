@@ -24,13 +24,14 @@ altså rundt 0,965. Det er en høy terskel.
 | Aria (EleutherAI, 2025) | Språkmodell for MIDI, ≈0,7–1B parametre, trent på pianotranskripsjoner | Vektene er Apache-2.0 | Kunne i teorien vurdere hvor sannsynlig en note er musikalsk. Spekulativt, pianodomene og stor. Lav prioritet. |
 | MIDI-til-tab (Fretting-Transformer, MIDI-to-Tab) | Fra noter til streng og bånd | Trent på DadaGP, som krever avtale | Står allerede i [bedre-tab-gjenkjenning.md](bedre-tab-gjenkjenning.md): ikke modent. Viterbi beholdes. |
 
+## Målt: MuScriptor (2026-12-05)
+
+Droppet. Medium fikk snitt-F1 0,930 og small 0,916, mot 0,916 for gitarmodellen. Den er svært treg på CPU, og vektene er CC BY-NC.
+Se [muscriptor-funn.md](muscriptor-funn.md).
+
 ## Anbefaling
 
-1. **Mål MuScriptor small og medium** med riggen i `research/model_eval/`: seks sanger og GuitarSet-utvalget.
-   - Det krever at du godtar vilkårene på Hugging Face.
-   - RTX 2060 holder for small og medium.
-   - Å slå 0,965 er lite sannsynlig. Mer realistiske gevinster er et reservevalg for opptak med band, og at enighet
-     mellom to modeller blir et signal i den kombinerte tilliten.
+1. ~~Mål MuScriptor small og medium~~ – gjort og droppet (se over).
 2. **Mål PM2S på taktstreker og tempo** fra notelistene vi allerede har, mot dagens pulssporing. Dette er billig.
 3. Hopp over YourMT3+, Aria og MIDI-til-tab-modellene inntil videre.
 

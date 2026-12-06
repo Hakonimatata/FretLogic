@@ -89,6 +89,8 @@ private:
     int sr_;
     unsigned seed_;
     ToneSettings tone_;
+    // Per zone of the preset: samples before the string sounds (skipped, see soundfont.cpp).
+    std::vector<long> leadIn_;
 };
 
 }  // namespace fl

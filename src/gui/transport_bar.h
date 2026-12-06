@@ -1,7 +1,7 @@
 #pragma once
 // Slim transport bar on top of the waveform: play/stop/loop, position and tempo, playback
-// source (Original / Tab / Both / A-B), metronome, speed, a Mix popup (per-track volume
-// with mute/solo, metronome volume) and the Sound window (guitar, tone and reverb).
+// source (Original / Tab / Both / A-B), return to start, metronome and speed. Volumes and the
+// guitar sound are in the right panel (SoundPanel).
 
 #include <QFrame>
 #include <string>
@@ -19,22 +19,25 @@ class TransportBar : public QFrame {
 public:
     explicit TransportBar(Controller* c, QWidget* parent = nullptr);
 
+signals:
+    void importRequested();  // the Import button (the window owns the file dialog)
+
 private:
     void refresh();
     void updatePosition(double s);
-    QWidget* trackStrip(const QString& label, const std::string& track, const QString& tip);
     Controller* c_;
     QToolButton* play_;
     QToolButton* loop_;
     QToolButton* metronome_;
-    QToolButton* sound_;
+    QToolButton* return_;
     QLabel* bars_;
     QLabel* time_;
     QLabel* tempo_;
     QToolButton* modes_[4];
     QComboBox* speed_;
     QLabel* hearing_;
-    class SoundDialog* soundDialog_ = nullptr;
+    QToolButton* split_;
+    QToolButton* analyze_;
 };
 
 }  // namespace fl::ui

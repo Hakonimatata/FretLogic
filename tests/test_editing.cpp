@@ -182,3 +182,33 @@ TEST_CASE("edits with the same merge key are one undo step") {
     p = h.undo(p);
     CHECK(findNote(p, id)->velocity == Catch::Approx(0.9));
 }
+
+TEST_CASE("drawing below the tuning picks the preset tuning that reaches the note") {
+    Project p;  // an empty project, standard tuning
+    p.tempoMap = TempoMap::constant(120, 8);
+    const int e2 = p.instrument.lowestPitch();
+    CHECK(lowestPresetPitch(p.instrument) == e2 - 2);  // D2 (Drop D and friends) on six strings
+    CHECK(tuningReaching(p.instrument, e2)->openPitches == p.instrument.tuning.openPitches);  // already playable
+    CHECK(tuningReaching(p.instrument, e2 - 1)->name == "Drop D");  // D#2: fret 1 on the low D
+    CHECK(tuningReaching(p.instrument, e2 - 2)->name == "Drop D");
+    CHECK_FALSE(tuningReaching(p.instrument, e2 - 3).has_value());
+
+    // What the piano roll does: switch the tuning and add the note in one edit; earlier notes keep their pitch.
+    const std::string a = addPitchNote(p, 0, e2 + 7, kPPQ);  // B2
+    const int before = findNote(p, a)->pitch;
+    const Tuning t = *tuningReaching(p.instrument, e2 - 2);
+    setTuning(p, t);
+    const std::string d = addPitchNote(p, kPPQ, e2 - 2, kPPQ);
+    CHECK(findNote(p, a)->pitch == before);
+    CHECK(findNote(p, d)->position.string == 6);
+    CHECK(findNote(p, d)->position.fret == 0);
+}
+
+TEST_CASE("muted notes are kept but do not sound") {
+    Project p = sample();
+    const std::string id = p.notes[1].id;
+    CHECK(toggleMuted(p, {id}));
+    CHECK(soundingNotes(p).size() == p.notes.size() - 1);
+    CHECK_FALSE(toggleMuted(p, {id}));
+    CHECK(soundingNotes(p).size() == p.notes.size());
+}

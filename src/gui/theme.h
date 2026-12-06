@@ -60,6 +60,8 @@ const Palette& themePalette(const QString& name);
 void setTheme(QApplication& app, const QString& name);
 
 void applyTheme(QApplication& app);  // loads the saved theme; also installs the wheel guard
+// Qt's popup effects (menus fold out, tooltips fade) on or off with View > Animations.
+void applyMotionEffects();
 // Combo boxes, spin boxes and sliders ignore the mouse wheel unless focused.
 void installWheelGuard(QApplication& app);
 // Call after handling an Alt+wheel: a synthetic mouse move, so releasing Alt does not put the
@@ -69,6 +71,11 @@ QFont uiFont(double pointSize = 9.0, bool bold = false);
 QFont tabFont(double pointSize = 9.5);  // fret numbers
 // Colour of a detected note by confidence: green (sure) - amber - red (doubtful).
 QColor confidenceColor(double confidence);
+// The colour of a timeline lane (channel): its stripe in the waveform gutter and the faint
+// tint of the notes analysed from it. Lane 0 (the recording) is the waveform colour.
+QColor laneColor(int lane);
+// `base` with a faint wash of the colour of the lane a note was analysed from (lane < 1: base).
+QColor laneTint(const QColor& base, int lane, double amount = 0.35);
 
 // Emits changed() after setTheme(), for widgets that cache colours in style sheets.
 class ThemeNotifier : public QObject {

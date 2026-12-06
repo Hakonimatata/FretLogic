@@ -1,5 +1,6 @@
 #pragma once
-// Side panels: project/instrument/analysis (left) and tempo/grid/fingering (right).
+// Left side panel: project, recording, transcription, tuning, tempo/grid, fingering and note
+// confidence, top to bottom - a short recipe from audio to a working tab.
 
 #include <QElapsedTimer>
 #include <QWidget>
@@ -27,7 +28,6 @@ public:
     explicit ProjectPanel(Controller* c, QWidget* parent = nullptr);
 
 signals:
-    void importRequested();
 
 private:
     void refresh();
@@ -36,8 +36,6 @@ private:
     Controller* c_;
     QLineEdit* title_;
     QLabel* file_;
-    QLabel* audio_;
-    QCheckBox* embed_;
     QComboBox* tuning_;
     QComboBox* frets_;
     QComboBox* capo_;
@@ -65,7 +63,8 @@ private:
 class TempoPanel : public QWidget {
     Q_OBJECT
 public:
-    explicit TempoPanel(Controller* c, QWidget* parent = nullptr);
+    // embedded: its cards sit inside another panel (no margins, no stretch below).
+    explicit TempoPanel(Controller* c, QWidget* parent = nullptr, bool embedded = false);
 
 private:
     void refresh();

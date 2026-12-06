@@ -29,6 +29,9 @@ size_t noteIndex(const Project& p, const std::string& id);  // npos if missing
 // Notes at or above the project's confidence filter (what is shown, played and exported).
 bool isVisible(const Project& p, const TabNote& n);
 std::vector<TabNote> visibleNotes(const Project& p);
+// Visible notes that are not muted: what is played and exported. Muted notes stay in the
+// project and are drawn grey.
+std::vector<TabNote> soundingNotes(const Project& p);
 void setMinConfidence(Project& p, double minConfidence);
 // Permanently removes the notes the confidence filter hides; returns how many.
 int deleteHiddenNotes(Project& p);
@@ -40,7 +43,11 @@ void toggleLetRing(Project& p, const IdSet& ids);
 // ---- analysis results -> tablature
 // Replaces analysis-derived notes (in `result`'s analysed range); user-edited and
 // user-added notes are kept. Builds the tempo map when analysing the whole file.
-void applyAnalysis(Project& p, const AnalysisResult& result, double recordingDurationS);
+// sourceLane tags the new notes with the lane they came from (-1: the whole mix). With
+// onlyThatLane, only detected notes of that lane are replaced (an analysis of one clip or
+// lane leaves the notes found in the other lanes alone).
+void applyAnalysis(Project& p, const AnalysisResult& result, double recordingDurationS, int sourceLane = -1,
+                   bool onlyThatLane = false);
 
 // ---- tempo / grid
 void setTempo(Project& p, double bpm, double recordingDurationS);
@@ -75,15 +82,31 @@ std::string splitNote(Project& p, const std::string& id);  // returns id of the 
 void mergeNotes(Project& p, const IdSet& ids);
 void setVelocity(Project& p, const IdSet& ids, double velocity);
 void setLocked(Project& p, const IdSet& ids, bool locked);
+// Mutes the notes, or unmutes them when every one of them is muted already. Returns the new state.
+bool toggleMuted(Project& p, const IdSet& ids);
 std::vector<std::string> pasteNotes(Project& p, const std::vector<TabNote>& clip, Tick atTick);
 
 // ---- piano roll: notes by pitch; the fingering is found for them (they stay unlocked)
 // A note of `pitch` at `start`; throws when the instrument cannot play the pitch.
 std::string addPitchNote(Project& p, Tick start, int pitch, Tick durationTicks);
+// The first preset tuning (same string count; standard, Drop D, half step down, ...) on
+// which the instrument, with its capo and frets, can play `pitch`; nullopt when none can.
+// Drawing below the current tuning picks it (an empty project: draw, then suggest).
+std::optional<Tuning> tuningReaching(const Instrument& inst, int pitch);
+// The lowest pitch any preset tuning with the instrument's string count can play.
+int lowestPresetPitch(const Instrument& inst);
 // Moves notes in time and pitch, unlocks them and re-fingers the tab.
 void movePitchNotes(Project& p, const IdSet& ids, Tick deltaTicks, int deltaPitch);
 // New start and length of one note (resizing from either edge).
 void setNoteSpan(Project& p, const std::string& id, Tick start, Tick durationTicks);
+// The same for many notes at once (a resize of the whole selection): the fingering is
+// optimised once at the end, not once per note.
+struct NoteSpan {
+    std::string id;
+    Tick start = 0;
+    Tick durationTicks = 0;
+};
+void setNoteSpans(Project& p, const std::vector<NoteSpan>& spans);
 
 // ---- duplicating
 // Copies of the notes, moved by deltaTicks (and deltaPitch). Copies at the same pitch keep

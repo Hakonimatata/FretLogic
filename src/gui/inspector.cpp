@@ -42,13 +42,16 @@ Inspector::Inspector(Controller* c, QWidget* parent) : QWidget(parent), c_(c) {
     outer->setContentsMargins(12, 8, 12, 12);
     stack_ = new QStackedWidget;
     outer->addWidget(stack_);
+    // One fixed height for every state (no note, a note, with or without the octave button):
+    // the panels below never jump when you click a note. Both pages keep their size in the
+    // stack, so it is as tall as the note page.
 
     empty_ = new QLabel(tr("Select a note in the tab to see and edit its details.\n\n"
                            "Keys: digits set the fret · Ctrl+↑/↓ other string · Shift+↑/↓ transpose · "
                            "+/− duration · S split · J merge · L lock · Del delete"));
     empty_->setObjectName("muted");
     empty_->setWordWrap(true);
-    empty_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    empty_->setAlignment(Qt::AlignCenter);  // centred in the card's fixed height
     stack_->addWidget(empty_);
 
     auto* page = new QWidget;
@@ -91,7 +94,7 @@ Inspector::Inspector(Controller* c, QWidget* parent) : QWidget(parent), c_(c) {
     f->addRow(tr("Velocity"), velocity_);
     timing_ = new QLabel;
     timing_->setObjectName("muted");
-    timing_->setWordWrap(true);
+    timing_->setFixedHeight(2 * timing_->fontMetrics().lineSpacing() + 2);  // always two lines
     f->addRow(tr("Position"), timing_);
     confidence_ = new QLabel;
     f->addRow(tr("Confidence"), confidence_);
@@ -100,6 +103,8 @@ Inspector::Inspector(Controller* c, QWidget* parent) : QWidget(parent), c_(c) {
     f->addRow(tr("Source"), source_);
     playability_ = new QLabel;
     playability_->setWordWrap(true);
+    playability_->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    playability_->setFixedHeight(2 * playability_->fontMetrics().lineSpacing() + 2);  // up to two lines
     f->addRow(tr("Playing"), playability_);
     v->addLayout(f);
     locked_ = new QCheckBox(tr("Lock string/fret"));
@@ -118,6 +123,11 @@ Inspector::Inspector(Controller* c, QWidget* parent) : QWidget(parent), c_(c) {
         const std::string id = n->id;
         c_->edit(tr("Use alternative octave"), [&](Project& p) { transpose(p, {id}, semis); });
     });
+    {
+        QSizePolicy sp = octave_->sizePolicy();
+        sp.setRetainSizeWhenHidden(true);  // its room is kept, so nothing moves when it comes and goes
+        octave_->setSizePolicy(sp);
+    }
     v->addWidget(octave_);
 
     auto* altLabel = new QLabel(tr("ALTERNATIVE POSITIONS"));
@@ -135,7 +145,12 @@ Inspector::Inspector(Controller* c, QWidget* parent) : QWidget(parent), c_(c) {
     });
     alternatives_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     alternatives_->setWordWrap(true);
-    v->addWidget(alternatives_, 1);
+    {
+        // Room for four positions; more scroll.
+        const int row = alternatives_->fontMetrics().height() + 10;
+        alternatives_->setFixedHeight(4 * row + 10);
+    }
+    v->addWidget(alternatives_);
     stack_->addWidget(page);
 
     connect(c_, &Controller::selectionChanged, this, &Inspector::refresh);
@@ -194,6 +209,7 @@ void Inspector::refresh() {
         playability_->setText(tr("Comfortable"));
     }
     playability_->setTextFormat(Qt::RichText);
+    playability_->setToolTip(playability_->text());  // the whole text, should it need more than two lines
     locked_->setChecked(n->locked);
 
     octaveTarget_ = -1;

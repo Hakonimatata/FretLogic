@@ -24,6 +24,9 @@ struct ToneSettings {
     double detune = 0.4;
     double strum = 0.5;
     double timing = 0.3;
+    // How long a string keeps sounding after the note ends (damping), a multiplier of the
+    // voice's own release: 0.25 (choked at once) ... 4 (rings on).
+    double release = 1.0;
     bool operator==(const ToneSettings&) const = default;
 };
 
@@ -60,5 +63,12 @@ const std::vector<TonePreset>& tonePresets();  // Balanced, Warm fingers, Round 
 std::vector<float> applyReverb(const std::vector<float>& mono, int sampleRate, const ReverbSettings& r);
 // Mono -> interleaved stereo without reverb.
 std::vector<float> monoToStereo(const std::vector<float>& mono);
+
+// The reverb's response to a click (interleaved stereo, dry click included), for the
+// decay display in the Reverb panel.
+std::vector<float> reverbImpulseResponse(const ReverbSettings& r, int sampleRate);
+// Decay time of the reverb tail in seconds (RT60, extrapolated from the -5 ... -35 dB part
+// of the tail's energy decay); 0 when the reverb is off.
+double reverbDecayS(const ReverbSettings& r, int sampleRate = 22050);
 
 }  // namespace fl

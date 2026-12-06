@@ -47,6 +47,7 @@ public:
     void duplicateSelection();
     void setTechnique(Technique t);
     void toggleLetRing();
+    void toggleMute();  // M: muted notes are grey, not played and not exported
     void setDuration(Tick ticks);
     void escape();  // clear the selection, then the loop range
 

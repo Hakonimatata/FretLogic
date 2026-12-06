@@ -18,7 +18,7 @@ PdfResult exportPdf(const Project& project, const std::filesystem::path& file, c
     lo.firstBar = options.firstBar;
     lo.lastBar = options.lastBar;
     // Notes hidden by the confidence filter are not printed.
-    const TabLayout layout(project, visibleNotes(project), lo);
+    const TabLayout layout(project, soundingNotes(project), lo);  // muted notes are left out
     if (layout.barCount() == 0) throw std::runtime_error("Nothing to export");
 
     QPdfWriter writer(QString::fromStdWString(file.wstring()));

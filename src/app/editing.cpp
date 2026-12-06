@@ -9,6 +9,8 @@
 #include <unordered_set>
 
 #include "analysis/confidence_model.h"
+#include "dsp/tempo.h"
+#include "app/clips.h"
 #include "guitar/fingering.h"
 #include "guitar/fretboard.h"
 #include "tab/beat_track.h"
@@ -152,6 +154,14 @@ std::vector<TabNote> visibleNotes(const Project& p) {
     return out;
 }
 
+std::vector<TabNote> soundingNotes(const Project& p) {
+    std::vector<TabNote> out;
+    out.reserve(p.notes.size());
+    for (const TabNote& n : p.notes)
+        if (!n.muted && isVisible(p, n)) out.push_back(n);
+    return out;
+}
+
 void setMinConfidence(Project& p, double minConfidence) {
     const double v = std::clamp(minConfidence, 0.0, 1.0);
     if (v == p.settings.minConfidence) return;
@@ -211,58 +221,201 @@ void toggleLetRing(Project& p, const IdSet& ids) {
         }
 }
 
-void applyAnalysis(Project& p, const AnalysisResult& result, double recordingDurationS) {
+namespace {
+
+double medianInterval(const std::vector<double>& t) {
+    std::vector<double> iv;
+    for (size_t i = 1; i < t.size(); ++i)
+        if (t[i] > t[i - 1]) iv.push_back(t[i] - t[i - 1]);
+    if (iv.empty()) return 0.0;
+    std::nth_element(iv.begin(), iv.begin() + static_cast<std::ptrdiff_t>(iv.size() / 2), iv.end());
+    return iv[iv.size() / 2];
+}
+
+// Pulses for notes found by separate analyses (clips, lanes, loop ranges). Every island of
+// notes (more than a few seconds without a note between them) is tracked on its own, and the
+// stretch between two islands gets even beats, so a part of the recording nobody analysed
+// cannot bend the tempo of the rest (nor get a held beat). One island gives the same pulses
+// as trackPulses.
+PulseTrack sectionPulses(std::vector<DetectedNote> notes, double periodS, double durationS) {
+    std::sort(notes.begin(), notes.end(), [](const auto& a, const auto& b) { return a.onsetS < b.onsetS; });
+    const double gapS = std::max(2.5, 5.0 * periodS);  // longer than any held (fermata) beat
+    std::vector<std::vector<DetectedNote>> islands;
+    for (const DetectedNote& d : notes) {
+        if (islands.empty() || d.onsetS - islands.back().back().onsetS > gapS) islands.emplace_back();
+        islands.back().push_back(d);
+    }
+    std::vector<double> pulses;
+    double lastPeriod = periodS;
+    for (const auto& island : islands) {
+        const PulseTrack pt = trackPulses(island, periodS, durationS);
+        if (pt.pulses.size() < 4 || pt.period <= 0) continue;  // too few notes: the even beats cover it
+        const double lo = island.front().onsetS - 0.5 * pt.period, hi = island.back().onsetS + 0.5 * pt.period;
+        std::vector<double> own;
+        for (double t : pt.pulses)
+            if (t >= lo && t <= hi) own.push_back(t);
+        if (own.empty()) continue;
+        if (!pulses.empty()) {
+            const double step = 0.5 * (lastPeriod + pt.period);
+            std::erase_if(own, [&](double t) { return t < pulses.back() + 0.5 * step; });
+            if (own.empty()) continue;
+            const double gap = own.front() - pulses.back();
+            const long n = std::max(1L, std::lround(gap / step));
+            const double from = pulses.back();
+            for (long k = 1; k < n; ++k) pulses.push_back(from + gap * static_cast<double>(k) / static_cast<double>(n));
+        }
+        pulses.insert(pulses.end(), own.begin(), own.end());
+        lastPeriod = pt.period;
+    }
+    PulseTrack out;
+    if (pulses.size() < 4) return trackPulses(notes, periodS, durationS);
+    // Out to the start and the end of the recording with the edge beat lengths.
+    const double first = pulses[1] - pulses[0], last = pulses[pulses.size() - 1] - pulses[pulses.size() - 2];
+    std::vector<double> head;
+    for (double t = pulses.front() - first; t > 0.0; t -= first) head.push_back(t);
+    std::reverse(head.begin(), head.end());
+    pulses.insert(pulses.begin(), head.begin(), head.end());
+    while (pulses.back() <= durationS) pulses.push_back(pulses.back() + last);
+    out.period = medianInterval(pulses);
+    out.pulses = std::move(pulses);
+    return out;
+}
+
+// Puts whole bars in front of bar 1 until it is at or before `t` (with the first beat length).
+// False when bar 1 is already there (or less than half a beat after `t`: a pickup).
+bool extendBarsBefore(TempoMap& m, double t) {
+    const std::vector<double>& b = m.beatTimes();
+    const double period = b[1] - b[0];
+    if (period <= 0 || t >= b[0] - 0.5 * period) return false;
+    const Tick bar = m.timeSignature().ticksPerBar();
+    long k = static_cast<long>(std::ceil((b[0] - t) / period - 1e-9));
+    while ((k * kPPQ) % bar != 0) ++k;  // whole bars, so the bar lines stay where they were
+    std::vector<double> beats;
+    for (long i = k; i >= 1; --i) beats.push_back(b[0] - static_cast<double>(i) * period);
+    beats.insert(beats.end(), b.begin(), b.end());
+    m = TempoMap(std::move(beats), m.timeSignature());
+    return true;
+}
+
+// Tempo map, time signature and bar 1 from detected notes. `est` (the audio's beat estimate)
+// seeds the pulse length; `sections` tracks the notes island by island (sectionPulses).
+void setAnalysedTempo(Project& p, const TempoEstimate& est, double tempoFromNotes, const std::vector<DetectedNote>& notes,
+                      double recordingDurationS, bool sections) {
+    double firstNote = notes.empty() ? 0.0 : notes.front().onsetS;
+    for (const DetectedNote& d : notes) firstNote = std::min(firstNote, d.onsetS);
+    TempoChoice choice = chooseTempo(est, tempoFromNotes, firstNote);
+    choice.timeSignature = p.tempoMap.timeSignature();
+    choice.variable = true;  // follow the performance; "Make tempo constant" straightens it
+    std::vector<double> beats = est.beatTimes;
+    if (p.settings.analysis.estimateTempo && !std::getenv("FL_BT_OFF")) {
+        // Follow the performer: beats from the notes, with a tempo that may drift.
+        const double period = 60.0 / (choice.bpm > 0 ? choice.bpm : 120.0);
+        const PulseTrack pt =
+            sections ? sectionPulses(notes, period, recordingDurationS) : trackPulses(notes, period, recordingDurationS);
+        if (pt.pulses.size() >= 4) {
+            beats = pt.pulses;
+            choice.bpm = 60.0 / pt.period;
+            choice.downbeatS = beats.front();
+            for (double b : beats)
+                if (b <= firstNote + 0.05) choice.downbeatS = b;
+        }
+    }
+    const std::vector<double> pulses = beats;
+    if (p.settings.analysis.estimateTempo) {
+        // Time signature, tempo octave and bar 1 from where the bass falls.
+        const MeterEstimate m = estimateMeter(beats, notes, p.instrument.lowestPitch());
+        if (m.confident && m.beats.size() >= 4) {
+            choice.timeSignature = m.timeSignature;
+            choice.bpm /= m.pulsesPerBeat;
+            choice.downbeatS = m.downbeatS;
+            beats = m.beats;
+        }
+    }
+    p.analysis.trackedBeats = pulses;  // the raw pulse; tempo octave is in the map
+    p.tempoMap = buildTempoMap(choice, beats, recordingDurationS);
+    p.tempoFromAnalysis = true;
+    p.analysis.estimatedBpm = choice.bpm;
+    p.analysis.tempoConfidence = est.confidence;
+}
+
+}  // namespace
+
+void applyAnalysis(Project& p, const AnalysisResult& result, double recordingDurationS, int sourceLane,
+                   bool onlyThatLane) {
     const bool whole = result.analysedStartS <= 0.01 && result.analysedEndS >= recordingDurationS - 0.01;
     const double t0 = result.analysedStartS, t1 = result.analysedEndS;
-    if (whole || !p.analysis.analyzed) {
-        const double firstNote = result.notes.empty() ? 0.0 : result.notes.front().onsetS;
-        TempoChoice choice = chooseTempo(result.tempo, result.tempoFromNotes, firstNote);
-        choice.timeSignature = p.tempoMap.timeSignature();
-        choice.variable = true;  // follow the performance; "Make tempo constant" straightens it
-        std::vector<double> beats = result.tempo.beatTimes;
-        if (p.settings.analysis.estimateTempo && !std::getenv("FL_BT_OFF")) {
-            // Follow the performer: beats from the notes, with a tempo that may drift.
-            const double period = 60.0 / (choice.bpm > 0 ? choice.bpm : 120.0);
-            const PulseTrack pt = trackPulses(result.notes, period, recordingDurationS);
-            if (pt.pulses.size() >= 4) {
-                beats = pt.pulses;
-                choice.bpm = 60.0 / pt.period;
-                choice.downbeatS = beats.front();
-                for (double b : beats)
-                    if (b <= firstNote + 0.05) choice.downbeatS = b;
-            }
-        }
-        const std::vector<double> pulses = beats;
-        if (p.settings.analysis.estimateTempo) {
-            // Time signature, tempo octave and bar 1 from where the bass falls.
-            const MeterEstimate m = estimateMeter(beats, result.notes, p.instrument.lowestPitch());
-            if (m.confident && m.beats.size() >= 4) {
-                choice.timeSignature = m.timeSignature;
-                choice.bpm /= m.pulsesPerBeat;
-                choice.downbeatS = m.downbeatS;
-                beats = m.beats;
-            }
-        }
-        p.analysis.trackedBeats = pulses;  // the raw pulse; tempo octave is in the map
-        p.tempoMap = buildTempoMap(choice, beats, recordingDurationS);
-        p.tempoFromAnalysis = true;
-        p.analysis.estimatedBpm = choice.bpm;
-        p.analysis.tempoConfidence = result.tempo.confidence;
+    // Replace detected notes in the analysed range; keep user work. An analysis of one clip or
+    // lane replaces only that lane's notes; the whole mix keeps the notes of lanes it did not
+    // listen to (muted or reference only).
+    auto unheard = [&](int lane) {
+        if (lane < 1) return false;
+        const LaneSettings s = laneSettings(p, lane);
+        return s.muted || s.reference;
+    };
+    auto replaced = [&](const TabNote& n) {
+        return n.source == NoteSource::Detected && n.onsetS >= t0 && n.onsetS < t1 &&
+               (onlyThatLane ? n.sourceLane == sourceLane : !unheard(n.sourceLane));
+    };
+    if (onlyThatLane) {
+        std::unordered_set<std::string> gone;
+        for (const TabNote& n : p.notes)
+            if (replaced(n)) gone.insert(n.detectedId);
+        std::erase_if(p.detectedNotes, [&](const DetectedNote& d) { return gone.contains(d.id); });
+    } else {
+        std::unordered_set<std::string> keep;
+        for (const TabNote& n : p.notes)
+            if (n.source == NoteSource::Detected && unheard(n.sourceLane)) keep.insert(n.detectedId);
+        std::erase_if(p.detectedNotes,
+                      [&](const DetectedNote& d) { return d.onsetS >= t0 && d.onsetS < t1 && !keep.contains(d.id); });
     }
-    // Replace detected notes in the analysed range; keep user work.
-    std::erase_if(p.detectedNotes, [&](const DetectedNote& d) { return d.onsetS >= t0 && d.onsetS < t1; });
     p.detectedNotes.insert(p.detectedNotes.end(), result.notes.begin(), result.notes.end());
     std::sort(p.detectedNotes.begin(), p.detectedNotes.end(),
               [](const auto& a, const auto& b) { return a.onsetS < b.onsetS; });
-    std::erase_if(p.notes, [&](const TabNote& n) {
-        return n.source == NoteSource::Detected && n.onsetS >= t0 && n.onsetS < t1;
-    });
+
+    // The tempo. The whole recording in one go: from this analysis. A section (clip, lane or
+    // loop range) while the tempo came from sections only (or there is none yet): from every
+    // note detected so far, so one section never gives the song a tempo and bar lines that
+    // only fit itself. A tempo from the whole recording or set by the user is kept.
+    const bool wholeRun = whole && !onlyThatLane;
+    const bool fromSections =
+        !wholeRun && (!p.analysis.analyzed || (p.tempoFromAnalysis && p.analysis.tempoFromSections));
+    if (wholeRun) {
+        setAnalysedTempo(p, result.tempo, result.tempoFromNotes, result.notes, recordingDurationS, false);
+    } else if (fromSections) {
+        TempoEstimate est = result.tempo;  // the first section: its own beat estimate
+        const double prior = p.analysis.analyzed ? medianInterval(p.analysis.trackedBeats) : 0.0;
+        if (prior > 0) {
+            // Later sections keep the pulse length found so far (no tempo octave jumps).
+            est.bpm = 60.0 / prior;
+            est.beatTimes.clear();
+        }
+        std::vector<double> onsets;
+        for (const DetectedNote& d : p.detectedNotes) onsets.push_back(d.onsetS);
+        setAnalysedTempo(p, est, tempoFromOnsets(onsets), p.detectedNotes, recordingDurationS, true);
+    }
+    bool tempoChanged = wholeRun || fromSections;
+    if (tempoChanged) p.analysis.tempoFromSections = fromSections;
+    else if (!result.notes.empty()) {
+        // A kept tempo whose bar 1 comes after notes of this section: whole bars in front, or
+        // those notes would all be squeezed onto the first beat.
+        double earliest = result.notes.front().onsetS;
+        for (const DetectedNote& d : result.notes) earliest = std::min(earliest, d.onsetS);
+        tempoChanged = extendBarsBefore(p.tempoMap, earliest);
+    }
+
+    std::erase_if(p.notes, replaced);
+    // The notes that stay keep their time in the recording and move onto the new bar lines.
+    if (tempoChanged) requantizeProject(p);
     std::vector<TabNote> fresh =
         tabNotesFromDetected(result.notes, p.tempoMap, grid(p), p.instrument, p.settings.analysis.mode);
-    // Do not add detections that collide with kept user notes.
+    for (TabNote& n : fresh) n.sourceLane = sourceLane;
+    // Do not add detections that collide with kept notes (in single-note mode, with kept user
+    // notes or notes of the same lane).
     for (TabNote& n : fresh) {
         const bool collides = std::any_of(p.notes.begin(), p.notes.end(), [&](const TabNote& o) {
-            return o.startTick == n.startTick && (o.pitch == n.pitch || p.settings.analysis.mode == AnalysisMode::Monophonic);
+            const bool mono = p.settings.analysis.mode == AnalysisMode::Monophonic &&
+                              (o.source != NoteSource::Detected || o.sourceLane == sourceLane);
+            return o.startTick == n.startTick && (o.pitch == n.pitch || mono);
         });
         if (!collides) p.notes.push_back(n);
     }
@@ -299,6 +452,7 @@ void requantizeProject(Project& p) {
 
 void setTempo(Project& p, double bpm, double recordingDurationS) {
     if (bpm < 20 || bpm > 400) throw EditError("Tempo must be between 20 and 400 BPM");
+    p.analysis.tempoFromSections = false;  // the user's tempo: later section analyses keep it
     const double downbeat = p.tempoMap.firstBeat();
     p.tempoMap = TempoMap::constant(bpm, recordingDurationS, downbeat, p.tempoMap.timeSignature());
     p.tempoFromAnalysis = false;
@@ -306,6 +460,7 @@ void setTempo(Project& p, double bpm, double recordingDurationS) {
 }
 
 void makeTempoConstant(Project& p, double recordingDurationS) {
+    p.analysis.tempoFromSections = false;
     const auto& beats = p.tempoMap.beatTimes();
     double bpm = p.tempoMap.averageBpm();
     if (beats.size() >= 4) {
@@ -322,6 +477,7 @@ void makeTempoConstant(Project& p, double recordingDurationS) {
 void followPerformanceTempo(Project& p, double recordingDurationS) {
     if (p.analysis.trackedBeats.size() < 4)
         throw EditError("No tracked beats: analyse the recording first");
+    p.analysis.tempoFromSections = false;
     TempoChoice c;
     c.bpm = p.tempoMap.averageBpm();
     c.variable = true;
@@ -337,6 +493,7 @@ void followPerformanceTempo(Project& p, double recordingDurationS) {
 }
 
 void scaleTempo(Project& p, int factorNum, int factorDen, double recordingDurationS) {
+    p.analysis.tempoFromSections = false;
     if (p.tempoMap.isConstant()) {
         setTempo(p, p.tempoMap.averageBpm() * factorNum / factorDen, recordingDurationS);
         return;
@@ -350,6 +507,7 @@ void scaleTempo(Project& p, int factorNum, int factorDen, double recordingDurati
 }
 
 void setDownbeat(Project& p, double seconds, double recordingDurationS) {
+    p.analysis.tempoFromSections = false;
     if (!p.tempoMap.isConstant() && p.analysis.trackedBeats.size() >= 4) {
         TempoChoice c;
         c.bpm = p.tempoMap.averageBpm();
@@ -369,6 +527,7 @@ void setDownbeat(Project& p, double seconds, double recordingDurationS) {
 
 void setTimeSignature(Project& p, TimeSignature ts) {
     ts.validate();
+    p.analysis.tempoFromSections = false;
     p.tempoMap.setTimeSignature(ts);
 }
 
@@ -541,6 +700,27 @@ std::string addPitchNote(Project& p, Tick start, int pitch, Tick durationTicks) 
     return n.id;
 }
 
+std::optional<Tuning> tuningReaching(const Instrument& inst, int pitch) {
+    for (const Tuning& t : presetTunings()) {
+        if (t.stringCount() != inst.stringCount()) continue;
+        Instrument i = inst;
+        i.tuning = t;
+        if (!candidatePositions(pitch, i).empty()) return t;
+    }
+    return std::nullopt;
+}
+
+int lowestPresetPitch(const Instrument& inst) {
+    int low = inst.lowestPitch();
+    for (const Tuning& t : presetTunings()) {
+        if (t.stringCount() != inst.stringCount()) continue;
+        Instrument i = inst;
+        i.tuning = t;
+        low = std::min(low, i.lowestPitch());
+    }
+    return low;
+}
+
 void movePitchNotes(Project& p, const IdSet& ids, Tick deltaTicks, int deltaPitch) {
     for (const auto& id : ids) {
         const TabNote& n = require(p, id);
@@ -563,13 +743,28 @@ void movePitchNotes(Project& p, const IdSet& ids, Tick deltaTicks, int deltaPitc
 }
 
 void setNoteSpan(Project& p, const std::string& id, Tick start, Tick durationTicks) {
-    if (durationTicks <= 0) throw EditError("Duration must be positive");
-    TabNote& n = require(p, id);
-    n.startTick = std::max<Tick>(0, start);
-    n.durationTicks = durationTicks;
-    syncSeconds(p, n);
-    markEdited(n);
-    if (!n.locked) optimize(p);  // a longer note may now overlap one on its string
+    setNoteSpans(p, {{id, start, durationTicks}});
+}
+
+void setNoteSpans(Project& p, const std::vector<NoteSpan>& spans) {
+    for (const NoteSpan& s : spans)
+        if (s.durationTicks <= 0) throw EditError("Duration must be positive");
+    std::unordered_map<std::string, const NoteSpan*> byId;
+    for (const NoteSpan& s : spans) byId[s.id] = &s;
+    size_t found = 0;
+    bool anyUnlocked = false;
+    for (TabNote& n : p.notes) {
+        const auto it = byId.find(n.id);
+        if (it == byId.end()) continue;
+        ++found;
+        n.startTick = std::max<Tick>(0, it->second->start);
+        n.durationTicks = it->second->durationTicks;
+        syncSeconds(p, n);
+        markEdited(n);
+        anyUnlocked = anyUnlocked || !n.locked;
+    }
+    if (found != byId.size()) throw EditError("Note not found");
+    if (anyUnlocked) optimize(p);  // a longer note may now overlap one on its string
     else sortNotes(p.notes);
 }
 
@@ -676,6 +871,13 @@ void setVelocity(Project& p, const IdSet& ids, double velocity) {
         n.velocity = std::clamp(velocity, 0.05, 1.0);
         markEdited(n);
     }
+}
+
+bool toggleMuted(Project& p, const IdSet& ids) {
+    bool allMuted = true;
+    for (const auto& id : ids) allMuted = allMuted && require(p, id).muted;
+    for (const auto& id : ids) require(p, id).muted = !allMuted;
+    return !allMuted;
 }
 
 void setLocked(Project& p, const IdSet& ids, bool locked) {

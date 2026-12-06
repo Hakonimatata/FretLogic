@@ -7,7 +7,7 @@
 #include <QDialog>
 #include <QDir>
 #include <QDialogButtonBox>
-#include <QDockWidget>
+#include <QToolButton>
 #include <QDragEnterEvent>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -33,12 +33,15 @@
 #include <cmath>
 
 #include "core/pitch.h"
+#include "gui/column_splitter.h"
 #include "gui/controller.h"
 #include "gui/icons.h"
+#include "gui/motion.h"
 #include "gui/inspector.h"
 #include "gui/midi_import_dialog.h"
 #include "gui/panels.h"
 #include "gui/record_dialog.h"
+#include "gui/sound_panel.h"
 #include "gui/tab_editor.h"
 #include "gui/tab_pane.h"
 #include "gui/theme.h"
@@ -57,7 +60,6 @@ namespace fl::ui {
 MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(parent), c_(controller) {
     setWindowIcon(appIcon());
     setAcceptDrops(true);
-    setDockOptions(QMainWindow::AnimatedDocks | QMainWindow::AllowTabbedDocks);
     timeline_ = new TimelineModel(this);
 
     // Central editor: waveform over tab, sharing one time axis.
@@ -70,15 +72,7 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
     // A 5 px handle that is easy to grab, drawn as a thin line that lights up on hover.
     split->setObjectName("editorSplit");
     split->setHandleWidth(5);
-    split->setChildrenCollapsible(false);
-    auto styleSplit = [split] {
-        split->setStyleSheet(QString("QSplitter#editorSplit::handle { background: %1; border-top: 2px solid %2; "
-                                     "border-bottom: 2px solid %2; } "
-                                     "QSplitter#editorSplit::handle:hover { background: %3; }")
-                                 .arg(colors().borderStrong.name(), colors().window.name(), colors().accent.name()));
-    };
-    styleSplit();
-    connect(&ThemeNotifier::instance(), &ThemeNotifier::changed, split, styleSplit);
+    split->setChildrenCollapsible(false);  // styled by the theme (theme.cpp)
     waveform_ = new WaveformView(c_, timeline_);
     pane_ = new TabPane(c_, timeline_);
     // The playback controls sit as a slim bar on top of the audio they play.
@@ -87,7 +81,9 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
     auto* av = new QVBoxLayout(audioPane);
     av->setContentsMargins(0, 0, 0, 0);
     av->setSpacing(0);
-    av->addWidget(new TransportBar(c_));
+    auto* transport = new TransportBar(c_);
+    connect(transport, &TransportBar::importRequested, this, [this] { importAudio(false); });
+    av->addWidget(transport);
     av->addWidget(waveform_, 1);
     split->addWidget(audioPane);
     split->addWidget(pane_);
@@ -102,9 +98,9 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
         if (on) {
             splitBeforeExpand_ = sizes;
             const int strip = audioPane_->minimumSizeHint().height();
-            split_->setSizes({strip, std::max(0, total - strip)});
+            motion::animateSizes(split_, {strip, std::max(0, total - strip)});
         } else if (!splitDraggedOpen_ && splitBeforeExpand_.size() == 2) {
-            split_->setSizes(splitBeforeExpand_);
+            motion::animateSizes(split_, splitBeforeExpand_);
         }
         splitDraggedOpen_ = false;
         expandRollAct_->setChecked(on && pane_->view() == TabPane::PianoRoll);
@@ -134,7 +130,7 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
     connect(keepCurrent, &QPushButton::clicked, c_, &Controller::dismissInstrumentSuggestion);
     connect(c_, &Controller::instrumentSuggestionChanged, this, [this, suggest, suggestText] {
         const auto& s = c_->instrumentSuggestion();
-        suggest->setVisible(s.has_value());
+        if (suggest->isHidden() == s.has_value()) motion::reveal(suggest, s.has_value());
         if (!s) return;
         auto describeInstrument = [this](const std::string& tuning, int capo) {
             return QString::fromStdString(tuning) + ", " + (capo == 0 ? tr("no capo") : tr("capo %1").arg(capo));
@@ -165,6 +161,15 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
             group->addAction(a);
             connect(a, &QAction::triggered, this, [name] { setTheme(*qApp, name); });
         }
+        QAction* anim = view->addAction(tr("&Animations"));
+        anim->setCheckable(true);
+        anim->setChecked(motion::enabled());
+        anim->setToolTip(tr("Soft transitions: panels sliding, views and themes fading, knobs gliding. "
+                            "Off: every change is immediate."));
+        connect(anim, &QAction::toggled, this, [](bool on) {
+            motion::setEnabled(on);
+            applyMotionEffects();
+        });
     }
 
     busy_ = new QLabel;
@@ -192,6 +197,7 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
         updateActions();
     });
     connect(c_, &Controller::selectionChanged, this, &MainWindow::updateActions);
+    connect(c_, &Controller::clipSelectionChanged, this, &MainWindow::updateActions);
     connect(c_, &Controller::dirtyChanged, this, &MainWindow::updateTitle);
     connect(c_, &Controller::fileChanged, this, &MainWindow::updateTitle);
     connect(c_, &Controller::recentFilesChanged, this, &MainWindow::rebuildRecentMenu);
@@ -230,6 +236,7 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
     restoreState(s.value("window/state").toByteArray());
     split_->restoreState(s.value("window/editorSplit").toByteArray());
     if (!s.contains("window/geometry")) resize(1480, 900);
+    QTimer::singleShot(0, columns_, [this] { columns_->restoreSettings(); });  // once the window has its size
     timeline_->setDuration(c_->durationS());
     updateTitle();
     updateActions();
@@ -261,7 +268,16 @@ void MainWindow::buildActions() {
     importMidiAct_->setToolTip(tr("Put the notes of a MIDI file into the tab and the piano roll"));
     recordAct_ = act(tr("&Record…"), "record", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N), [this] { record(); });
     recordAct_->setToolTip(tr("Record from an audio input with live notes, then analyze the take"));
+    importAct_->setToolTip(tr("Put an audio file in the timeline (a new lane when there is audio already).\n"
+                              "Then analyze all of it, a clip, a lane or a section you cut out."));
+    importRefAct_ = act(tr("Import Audio as Re&ference…"), "", QKeySequence(), [this] { importAudio(true); });
+    importRefAct_->setToolTip(tr("Add an audio file on its own lane to listen along with. It is left out when the\n"
+                                 "recording is analysed (you can still analyse that lane on its own)."));
     relinkAct_ = act(tr("&Relink Audio…"), "", QKeySequence(), [this] { relinkAudio(); });
+    embedAct_ = act(tr("S&tore Audio in Project"), "", QKeySequence(), [this] { c_->setEmbedAudio(embedAct_->isChecked()); });
+    embedAct_->setCheckable(true);
+    embedAct_->setToolTip(tr("Off: the project references the audio file next to it (small project files).\n"
+                             "On: the audio is copied into the .fretlogic file (portable, larger)."));
     exportPdfAct_ = act(tr("Export &PDF…"), "pdf", QKeySequence(Qt::CTRL | Qt::Key_P), [this] { exportPdf(); });
     exportMidiAct_ = act(tr("Export &MIDI…"), "midi", QKeySequence(), [this] { exportMidi(); });
 
@@ -281,8 +297,9 @@ void MainWindow::buildActions() {
     lockAct_ = act(tr("&Lock/Unlock Position\tL"), "lock", QKeySequence(), [this] { pane_->editor()->toggleLock(); });
 
     analyzeAct_ = act(tr("&Analyze Recording"), "analyze", QKeySequence(Qt::CTRL | Qt::Key_R), [this] { c_->analyze(); });
-    analyzeLoopAct_ = act(tr("Analyze &Loop Range"), "", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_R),
-                          [this] { c_->analyze(c_->loopRange()); });
+    analyzeLoopAct_ = act(tr("Analyze &Selection"), "", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_R),
+                          [this] { c_->analyzeSelection(); });
+    analyzeLoopAct_->setToolTip(tr("The loop range in the selected lane, else the selected clip or lane"));
     cancelAct_ = act(tr("&Cancel Analysis"), "cancel", QKeySequence(), [this] { c_->cancelAnalysis(); });
 
     playAct_ = act(tr("&Play / Pause"), "play", QKeySequence(Qt::Key_Space), [this] { c_->togglePlay(); });
@@ -334,9 +351,11 @@ void MainWindow::buildMenus() {
     file->addAction(saveAsAct_);
     file->addSeparator();
     file->addAction(importAct_);
+    file->addAction(importRefAct_);
     file->addAction(importMidiAct_);
     file->addAction(recordAct_);
     file->addAction(relinkAct_);
+    file->addAction(embedAct_);
     file->addSeparator();
     file->addAction(exportPdfAct_);
     file->addAction(exportMidiAct_);
@@ -437,8 +456,45 @@ void MainWindow::buildMenus() {
     play->addAction(stopAct_);
     play->addAction(loopAct_);
     play->addAction(metronomeAct_);
+    QAction* returnAct = play->addAction(tr("&Return to Start on Stop"));
+    returnAct->setCheckable(true);
+    returnAct->setChecked(c_->returnToStart());
+    returnAct->setToolTip(tr("Space stops and puts the playhead back where playback started"));
+    connect(returnAct, &QAction::toggled, c_, &Controller::setReturnToStart);
+    connect(c_, &Controller::playbackSettingsChanged, returnAct, [this, returnAct] {
+        if (returnAct->isChecked() != c_->returnToStart()) returnAct->setChecked(c_->returnToStart());
+    });
     play->addSeparator();
     for (QAction* a : modeActs_) play->addAction(a);
+    // Mix hotkeys: Alt+1/2/3 focus a track (hear only it; again = all), Alt+Shift+1/2/3 mute it,
+    // Alt+0 everything back. The same tracks as the Mix strips in the right panel.
+    QMenu* mixMenu = play->addMenu(tr("Mi&x"));
+    const std::string mixTracks[3] = {track::kOriginal, track::kTab, track::kMetronome};
+    const QString mixNames[3] = {tr("Recording"), tr("Tab"), tr("Metronome")};
+    for (int i = 0; i < 3; ++i) {
+        const std::string t = mixTracks[i];
+        QAction* focus = mixMenu->addAction(tr("Focus %1").arg(mixNames[i]));
+        focus->setShortcut(QKeySequence(Qt::ALT | (Qt::Key_1 + i)));
+        focus->setShortcutContext(Qt::WindowShortcut);
+        focus->setToolTip(tr("Hear only this track; the same key again hears every track"));
+        connect(focus, &QAction::triggered, this, [this, t] { c_->focusTrack(t); });
+        addAction(focus);
+    }
+    mixMenu->addSeparator();
+    for (int i = 0; i < 3; ++i) {
+        const std::string t = mixTracks[i];
+        QAction* mute = mixMenu->addAction(tr("Mute %1").arg(mixNames[i]));
+        mute->setShortcut(QKeySequence(Qt::ALT | Qt::SHIFT | (Qt::Key_1 + i)));
+        mute->setShortcutContext(Qt::WindowShortcut);
+        connect(mute, &QAction::triggered, this, [this, t] { c_->toggleTrackMuted(t); });
+        addAction(mute);
+    }
+    mixMenu->addSeparator();
+    QAction* allOn = mixMenu->addAction(tr("All Tracks On (No Mute, No Solo)"));
+    allOn->setShortcut(QKeySequence(Qt::ALT | Qt::Key_0));
+    allOn->setShortcutContext(Qt::WindowShortcut);
+    connect(allOn, &QAction::triggered, this, [this] { c_->resetMix(); });
+    addAction(allOn);
 
     QMenu* view = menuBar()->addMenu(tr("&View"));
     view->addAction(zoomInAct_);
@@ -451,7 +507,7 @@ void MainWindow::buildMenus() {
     connect(hard, &QAction::toggled, this, [this](bool on) { c_->setHighlightHard(on); });
     view->addSeparator();
     view->addAction(expandRollAct_);
-    view->addSeparator();  // the panels (docks) follow
+    view->addSeparator();  // Left Panel / Right Panel follow (buildDocks)
     view->setObjectName("viewMenu");
 
     QMenu* help = menuBar()->addMenu(tr("&Help"));
@@ -463,6 +519,8 @@ void MainWindow::buildToolbar() {
     auto* tb = addToolBar(tr("Main"));
     tb->setObjectName("mainToolbar");
     tb->setMovable(false);
+    tb->setFloatable(false);
+    tb->toggleViewAction()->setVisible(false);
     tb->setIconSize(QSize(20, 20));
     tb->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     for (QAction* a : {newAct_, openAct_, saveAct_}) tb->addAction(a);
@@ -483,67 +541,80 @@ void MainWindow::buildToolbar() {
     tb->addWidget(spacer);
     tb->addAction(exportPdfAct_);
     tb->addAction(exportMidiAct_);
+    // Icons only for the familiar ones (the text is the tooltip): the toolbar keeps its width
+    // when the Undo text changes, and fits beside the panel buttons.
+    for (QAction* a : {undoAct_, redoAct_, zoomOutAct_, zoomInAct_, fitAct_})
+        if (auto* b = qobject_cast<QToolButton*>(tb->widgetForAction(a))) b->setToolButtonStyle(Qt::ToolButtonIconOnly);
 }
 
-namespace {
-// Keeps a dock at least as wide as its panel needs, so a panel never scrolls sideways or
-// gets clipped. It follows the panel's layout as texts and rows change.
-class DockWidthGuard : public QObject {
-public:
-    DockWidthGuard(QDockWidget* dock, QScrollArea* area, int floor) : QObject(dock), dock_(dock), area_(area), floor_(floor) {
-        area->widget()->installEventFilter(this);
-        update();
-    }
-    bool eventFilter(QObject*, QEvent* e) override {
-        if (e->type() == QEvent::LayoutRequest) update();
-        return false;
-    }
-
-private:
-    void update() {
-        const int need = area_->widget()->minimumSizeHint().width() + area_->verticalScrollBar()->sizeHint().width() + 2;
-        dock_->setMinimumWidth(std::max(floor_, need));
-    }
-    QDockWidget* dock_;
-    QScrollArea* area_;
-    int floor_;
-};
-}  // namespace
-
 void MainWindow::buildDocks() {
-    auto dock = [this](const QString& title, const QString& name, QWidget* w, Qt::DockWidgetArea area, bool scroll) {
-        auto* d = new QDockWidget(title, this);
-        d->setObjectName(name);
-        d->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetFloatable);
-        if (scroll) {
-            auto* sa = new QScrollArea;
-            sa->setObjectName("dockScroll");
-            w->setObjectName("dockContent");
-            sa->setWidget(w);
-            sa->setWidgetResizable(true);
-            sa->setFrameShape(QFrame::NoFrame);
-            // Never sideways: DockWidthGuard (below) keeps the dock wide enough instead.
-            sa->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-            d->setWidget(sa);
-        } else {
-            d->setWidget(w);
-        }
-        addDockWidget(area, d);
-        if (QMenu* view = menuBar()->findChild<QMenu*>("viewMenu")) {
-            view->addAction(d->toggleViewAction());
-        }
-        return d;
+    // Fixed side columns instead of dock widgets: drag a handle for the width, click its
+    // arrow (or View > Left/Right Panel, or the toolbar buttons) to slide a panel away.
+    auto scroll = [](QWidget* w) {
+        auto* sa = new QScrollArea;
+        sa->setObjectName("dockScroll");
+        w->setObjectName("dockContent");
+        sa->setWidget(w);
+        sa->setWidgetResizable(true);
+        sa->setFrameShape(QFrame::NoFrame);
+        // Never sideways: ColumnSplitter keeps the column as wide as the content needs.
+        sa->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        return sa;
     };
+    // Left: the recipe, top to bottom (project, recording, transcription, tuning, tempo & fingering).
     auto* projectPanel = new ProjectPanel(c_);
-    connect(projectPanel, &ProjectPanel::importRequested, this, &MainWindow::importAudio);
-    auto* left = dock(tr("Project"), "projectDock", projectPanel, Qt::LeftDockWidgetArea, true);
-    auto* insp = dock(tr("Note"), "inspectorDock", new Inspector(c_), Qt::RightDockWidgetArea, true);
-    auto* tempo = dock(tr("Tempo && Fingering"), "tempoDock", new TempoPanel(c_), Qt::RightDockWidgetArea, true);
-    new DockWidthGuard(left, static_cast<QScrollArea*>(left->widget()), 270);
-    new DockWidthGuard(insp, static_cast<QScrollArea*>(insp->widget()), 280);
-    new DockWidthGuard(tempo, static_cast<QScrollArea*>(tempo->widget()), 280);
-    splitDockWidget(insp, tempo, Qt::Vertical);
-    resizeDocks({left, insp}, {300, 310}, Qt::Horizontal);
+    // Right: the selected note, then the mix and sound to listen while you edit.
+    auto* right = new QWidget;
+    auto* rv = new QVBoxLayout(right);
+    rv->setContentsMargins(10, 10, 10, 10);
+    rv->setSpacing(10);
+    auto* noteCard = new QFrame;
+    noteCard->setObjectName("card");
+    auto* nv = new QVBoxLayout(noteCard);
+    nv->setContentsMargins(12, 10, 12, 12);
+    nv->setSpacing(8);
+    auto* noteTitle = new QLabel(tr("Note").toUpper());
+    noteTitle->setObjectName("section");
+    nv->addWidget(noteTitle);
+    auto* inspector = new Inspector(c_);
+    if (inspector->layout()) inspector->layout()->setContentsMargins(0, 0, 0, 0);
+    nv->addWidget(inspector);
+    rv->addWidget(noteCard);
+    rv->addWidget(new SoundPanel(c_));
+    rv->addStretch(1);
+
+    QWidget* centre = takeCentralWidget();
+    columns_ = new ColumnSplitter(scroll(projectPanel), centre, scroll(right));
+    setCentralWidget(columns_);
+
+    auto panelAct = [this](const QString& text, const char* iconName, ColumnSplitter::Side side) {
+        auto* a = new QAction(text, this);
+        ui::setIcon(a, iconName);
+        a->setCheckable(true);
+        a->setChecked(true);
+        a->setToolTip(side == ColumnSplitter::Left ? tr("Show or hide the left panel (project, transcription, tempo)")
+                                                   : tr("Show or hide the right panel (note, mix, sound)"));
+        connect(a, &QAction::triggered, this, [this, side](bool on) { columns_->setCollapsed(side, !on); });
+        return a;
+    };
+    leftPanelAct_ = panelAct(tr("&Left Panel"), "panel-left", ColumnSplitter::Left);
+    rightPanelAct_ = panelAct(tr("&Right Panel"), "panel-right", ColumnSplitter::Right);
+    connect(columns_, &ColumnSplitter::collapsedChanged, this, [this](int side, bool collapsed) {
+        (side == ColumnSplitter::Left ? leftPanelAct_ : rightPanelAct_)->setChecked(!collapsed);
+    });
+    if (QMenu* view = menuBar()->findChild<QMenu*>("viewMenu")) {
+        view->addAction(leftPanelAct_);
+        view->addAction(rightPanelAct_);
+    }
+    if (auto* tb = findChild<QToolBar*>("mainToolbar")) {
+        const QList<QAction*> acts = tb->actions();
+        tb->insertAction(acts.isEmpty() ? nullptr : acts.first(), leftPanelAct_);
+        if (!acts.isEmpty()) tb->insertSeparator(acts.first());
+        tb->addSeparator();
+        tb->addAction(rightPanelAct_);
+        for (QAction* a : {leftPanelAct_, rightPanelAct_})
+            if (auto* b = qobject_cast<QToolButton*>(tb->widgetForAction(a))) b->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    }
 }
 
 // ------------------------------------------------------------------ state
@@ -565,9 +636,13 @@ void MainWindow::updateActions() {
     const bool running = c_->analysisRunning();
     analyzeAct_->setEnabled(c_->hasAudio() && !running);
     recordAct_->setEnabled(!running);
-    analyzeLoopAct_->setEnabled(c_->hasAudio() && !running && c_->loopRange().has_value());
+    analyzeLoopAct_->setEnabled(c_->hasAudio() && !running && c_->selectionScopeText() != tr("Analyze Recording"));
+    analyzeLoopAct_->setText(c_->selectionScopeText() != tr("Analyze Recording") ? c_->selectionScopeText()
+                                                                                  : tr("Analyze &Selection"));
     cancelAct_->setEnabled(running);
     relinkAct_->setEnabled(c_->project().audio.has_value());
+    embedAct_->setEnabled(c_->project().audio.has_value());
+    embedAct_->setChecked(c_->project().audio && c_->project().audio->embedded);
     const bool hasNotes = !c_->project().notes.empty();
     exportPdfAct_->setEnabled(hasNotes);
     exportMidiAct_->setEnabled(hasNotes);
@@ -661,12 +736,14 @@ void MainWindow::openPath(const QString& path) {
 
 void MainWindow::openFromCommandLine(const QString& path) { openPath(path); }
 
-void MainWindow::importAudio() {
-    const QString path = QFileDialog::getOpenFileName(this, tr("Import Audio"), lastDir(),
-                                                      tr("Audio files (*.wav *.flac *.mp3);;All files (*)"));
+void MainWindow::importAudio(bool reference) {
+    const QString path =
+        QFileDialog::getOpenFileName(this, reference ? tr("Import Audio as Reference") : tr("Import Audio"), lastDir(),
+                                     tr("Audio files (*.wav *.flac *.mp3);;All files (*)"));
     if (path.isEmpty()) return;
     rememberDir(path);
-    c_->importAudio(path);
+    // Into the timeline: the recording of an empty project, else a new lane (nothing is replaced).
+    c_->importAudioLane(path, reference);
 }
 
 void MainWindow::importMidi(QString path, bool ask) {
@@ -853,6 +930,9 @@ void MainWindow::shortcuts() {
            "<tr><td><b>Ctrl+L</b></td><td>Loop on/off</td></tr>"
            "<tr><td><b>Ctrl+K</b></td><td>Metronome</td></tr>"
            "<tr><td><b>Ctrl+1…4</b></td><td>Hear original / tab / both / A-B</td></tr>"
+           "<tr><td><b>Alt+1 / 2 / 3</b></td><td>Focus the recording / tab / metronome (hear only it; again = all)</td></tr>"
+           "<tr><td><b>Alt+Shift+1 / 2 / 3</b></td><td>Mute the recording / tab / metronome</td></tr>"
+           "<tr><td><b>Alt+0</b></td><td>All tracks on (no mute, no solo)</td></tr>"
            "<tr><td><b>F3 / Shift+F3</b></td><td>Next / previous doubtful or hard note</td></tr>"
            "<tr><td><b>Ctrl+F3</b></td><td>Compare the selected note (recording, then tab)</td></tr>"
            "<tr><td colspan=2><br><b>Editing (all views)</b></td></tr>"
@@ -866,6 +946,7 @@ void MainWindow::shortcuts() {
            "<tr><td><b>S / J / L</b></td><td>Split / merge (join) / lock position</td></tr>"
            "<tr><td><b>Del</b></td><td>Delete</td></tr>"
            "<tr><td><b>Enter</b></td><td>Play from the selected note</td></tr>"
+           "<tr><td><b>Space</b></td><td>Play / stop (back to where playback started; Playback menu)</td></tr>"
            "<tr><td><b>Home / End</b></td><td>First / last note</td></tr>"
            "<tr><td><b>Alt+wheel on a note</b></td><td>Velocity (the whole selection if the note is selected)</td></tr>"
            "</table></td><td width=24></td><td valign=top><table cellspacing=3>"
@@ -880,6 +961,11 @@ void MainWindow::shortcuts() {
            "<tr><td colspan=2><br><b>Piano roll</b></td></tr>"
            "<tr><td><b>Click / drag</b></td><td>Add a note (it gets the last length used) / move it</td></tr>"
            "<tr><td><b>Shift+drag</b></td><td>Copy the note</td></tr>"
+           "<tr><td><b>Right-click / right-drag</b></td><td>Delete the notes clicked or swiped over</td></tr>"
+           "<tr><td><b>Shift+right-click / drag</b></td><td>Mute or unmute (grey: not played or exported); M in every view</td></tr>"
+           "<tr><td><b>Drag a note's edge</b></td><td>Length (every selected note gets the same change)</td></tr>"
+           "<tr><td><b>Drag in the Vel lane</b></td><td>Draw velocities (the selection only, if any)</td></tr>"
+           "<tr><td><b>Below the tuning</b></td><td>Drawing a note there switches to a tuning that reaches it</td></tr>"
            "<tr><td><b>↑ ↓ (Shift)</b></td><td>Transpose a semitone (an octave)</td></tr>"
            "<tr><td><b>← →</b></td><td>Move by one snap step</td></tr>"
            "<tr><td><b>Alt while dragging</b></td><td>No snapping</td></tr>"
@@ -902,7 +988,10 @@ void MainWindow::about() {
     box.setIconPixmap(QPixmap::fromImage(appIconImage(72)));
     box.setText(tr("<h3>FretLogic %1</h3><p>Guitar transcription and tablature studio.</p>").arg(FL_VERSION));
     box.setInformativeText(
-        tr("<p>Note transcription uses the Basic Pitch model (Spotify, Apache License 2.0) via ONNX Runtime (MIT).</p>"
+        tr("<p>Notes are heard by Xavier Riley's guitar transcription model (MIT; Riley, Edwards &amp; Dixon, "
+           "ICASSP 2024, trained on the GAPS dataset; architecture by Qiuqiang Kong) and Spotify's Basic Pitch "
+           "model (Apache License 2.0), run with ONNX Runtime (MIT).</p>"
+           "<p>Sampled guitars: GeneralUser GS by S. Christian Collins.</p>"
            "<p>Built with Qt %1 (LGPL v3), miniaudio, miniz, pocketfft. See THIRD_PARTY_NOTICES.txt for licenses.</p>"
            "<p>Audio output: %2</p>")
             .arg(qVersion(), c_->audioDeviceDescription()));
@@ -921,6 +1010,7 @@ void MainWindow::closeEvent(QCloseEvent* e) {
     QSettings s;
     s.setValue("window/geometry", saveGeometry());
     s.setValue("window/state", saveState());
+    columns_->saveSettings();
     if (pane_->expanded() && splitBeforeExpand_.size() == 2) split_->setSizes(splitBeforeExpand_);  // reopen unexpanded
     s.setValue("window/editorSplit", split_->saveState());
     e->accept();
@@ -943,7 +1033,7 @@ void MainWindow::dropEvent(QDropEvent* e) {
         QTimer::singleShot(0, this, [this, path] { importMidi(path); });  // the dialog after the drop
         return;
     } else {
-        c_->importAudio(path);
+        c_->importAudioLane(path, false);  // a new lane when the project has audio already
     }
     e->acceptProposedAction();
 }

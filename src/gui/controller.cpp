@@ -4,6 +4,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <QPointer>
 #include <QSettings>
 #include <algorithm>
 #include <cmath>
@@ -89,6 +90,7 @@ Controller::Controller(QObject* parent) : QObject(parent), autosave_(AutosaveSto
     if (output_.open()) outRate_ = output_.sampleRate();
     transport_ = std::make_unique<Transport>(outRate_, 2);
     output_.setTransport(transport_.get());
+    returnToStart_ = QSettings().value("playback/returnToStart", true).toBool();
     prefs_[track::kOriginal] = {};
     prefs_[track::kTab] = {0.9f, false, false};
     prefs_[track::kMetronome] = {0.6f, false, false};
@@ -149,6 +151,7 @@ Controller::Controller(QObject* parent) : QObject(parent), autosave_(AutosaveSto
         t.detune = s.value("playback/detune", t.detune).toDouble();
         t.strum = s.value("playback/strum", t.strum).toDouble();
         t.timing = s.value("playback/timing", t.timing).toDouble();
+        t.release = s.value("playback/release", t.release).toDouble();
         ReverbSettings& r = sound_.reverb;
         r.mix = s.value("playback/reverbMix", r.mix).toDouble();
         r.size = s.value("playback/reverbSize", r.size).toDouble();
@@ -473,15 +476,141 @@ const WaveformPeaks* Controller::sourcePeaks(const std::string& take) const {
 
 QString Controller::clipName(const AudioClip& c) const {
     if (c.take.empty()) return tr("Recording");
-    for (size_t i = 0; i < project_.takes.size(); ++i)
-        if (project_.takes[i].id == c.take) return tr("Take %1").arg(i + 1);
+    for (size_t i = 0; i < project_.takes.size(); ++i) {
+        if (project_.takes[i].id != c.take) continue;
+        // An imported file goes by its name; a recording (saved as "Take <date>.wav") by its number.
+        const QString stem = QString::fromStdWString(utf8ToPath(project_.takes[i].ref.path).stem().wstring());
+        if (!stem.isEmpty() && !stem.startsWith(QStringLiteral("Take "))) return stem;
+        return tr("Take %1").arg(i + 1);
+    }
     return tr("Take");
 }
 
 void Controller::selectClip(const std::string& id) {
-    if (id == selectedClip_) return;
+    if (id == selectedClip_ && (id.empty() || selectedLane_ < 0)) return;
     selectedClip_ = id;
+    selectedLane_ = -1;
     emit clipSelectionChanged();
+}
+
+int Controller::selectedLane() const {
+    if (!selectedClip_.empty())
+        if (const AudioClip* c = findClip(project_, selectedClip_)) return c->lane;
+    if (!selectedClip_.empty() && clipsAreImplicit(project_)) return 0;  // the implicit "main" clip
+    return selectedLane_;
+}
+
+void Controller::selectLane(int lane) {
+    selectedClip_.clear();
+    selectedLane_ = lane;
+    emit clipSelectionChanged();
+}
+
+LaneSettings Controller::laneSettings(int lane) const { return fl::laneSettings(project_, lane); }
+
+QString Controller::laneName(int lane) const {
+    const LaneSettings s = fl::laneSettings(project_, lane);
+    if (!s.name.empty()) return QString::fromStdString(s.name);
+    return lane == 0 ? tr("Recording") : tr("Lane %1").arg(lane + 1);
+}
+
+void Controller::setLaneGain(int lane, double gain) {
+    LaneSettings s = fl::laneSettings(project_, lane);
+    s.gain = std::clamp(gain, 0.0, 4.0);
+    edit(tr("Lane volume"), [&](Project& p) { setLaneSettings(p, lane, s); }, "lanegain:" + std::to_string(lane));
+}
+
+void Controller::setLaneMuted(int lane, bool muted) {
+    LaneSettings s = fl::laneSettings(project_, lane);
+    s.muted = muted;
+    edit(muted ? tr("Mute lane") : tr("Unmute lane"), [&](Project& p) { setLaneSettings(p, lane, s); });
+}
+
+void Controller::setLaneReference(int lane, bool reference) {
+    LaneSettings s = fl::laneSettings(project_, lane);
+    s.reference = reference;
+    edit(reference ? tr("Lane as reference") : tr("Lane in the analysis"), [&](Project& p) { setLaneSettings(p, lane, s); });
+    emit status(reference ? tr("%1 is a reference: heard, but left out when the recording is analysed").arg(laneName(lane))
+                          : tr("%1 is analysed with the recording again").arg(laneName(lane)),
+                5000);
+}
+
+void Controller::renameLane(int lane, const QString& name) {
+    LaneSettings s = fl::laneSettings(project_, lane);
+    s.name = name.trimmed().toStdString();
+    edit(tr("Rename lane"), [&](Project& p) { setLaneSettings(p, lane, s); });
+}
+
+void Controller::importAudioLane(const QString& path, bool reference) {
+    const auto file = fspath(path);
+    if (!isSupportedAudioFile(file)) {
+        emit errorOccurred(tr("Unsupported file"), tr("FretLogic can import WAV, FLAC and MP3 files."));
+        return;
+    }
+    if (!hasAudio() && effectiveClips(project_).empty() && !project_.audio) {
+        // The first audio of a project is its recording (lane 0).
+        importAudio(path);
+        if (reference) {
+            LaneSettings s = fl::laneSettings(project_, 0);
+            s.reference = true;
+            setLaneSettings(project_, 0, s);
+        }
+        return;
+    }
+    const QString label = QFileInfo(path).fileName();
+    setBusy("lane", true, tr("Loading %1…").arg(label));
+    const uint64_t session = sessionGeneration_;
+    workers_.run([this, file, label, reference, session] {
+        std::shared_ptr<const AudioData> data;
+        QString err;
+        try {
+            data = std::make_shared<const AudioData>(loadAudioFile(file));
+            if (data->frames() == 0) throw AudioError("The file contains no audio");
+        } catch (const std::exception& e) {
+            err = QString::fromStdString(e.what());
+        }
+        auto peaks = data ? std::make_shared<const WaveformPeaks>(data->mono(), data->sampleRate) : nullptr;
+        QMetaObject::invokeMethod(
+            this,
+            [this, file, label, reference, session, data, peaks, err] {
+                setBusy("lane", false);
+                if (session != sessionGeneration_) return;  // another project was opened meanwhile
+                if (!data) {
+                    emit errorOccurred(tr("Could not import audio"), err);
+                    return;
+                }
+                AudioTake take;
+                take.id = newId();
+                take.ref.path = pathToUtf8(file);
+                take.ref.absolutePath = pathToUtf8(std::filesystem::absolute(file));
+                take.ref.sampleRate = data->sampleRate;
+                take.ref.channels = data->channels;
+                take.ref.durationS = data->durationS();
+                sources_[take.id] = data;
+                sourcePeaks_[take.id] = peaks;
+                std::string clip;
+                int lane = 0;
+                edit(reference ? tr("Import reference audio") : tr("Import audio on a new lane"), [&](Project& p) {
+                    clip = addTakeClip(p, take, 0.0, TakeMode::Layer);
+                    if (const AudioClip* c = findClip(p, clip)) lane = c->lane;
+                    LaneSettings s = fl::laneSettings(p, lane);
+                    s.name = pathToUtf8(file.stem());
+                    s.reference = reference;
+                    setLaneSettings(p, lane, s);
+                });
+                selectClip(clip);
+                emit audioChanged();
+                emit status(reference ? tr("%1 is on lane %2 as a reference: heard, not analysed with the recording")
+                                            .arg(label)
+                                            .arg(lane + 1)
+                                      : tr("%1 is on lane %2. Select it and press Analyze for its notes, or cut out a "
+                                           "section first")
+                                            .arg(label)
+                                            .arg(lane + 1),
+                            8000);
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 void Controller::splitClips() {
@@ -492,7 +621,7 @@ void Controller::splitClips() {
             materializeClips(p);
             n = splitClip(p, selectedClip_, t) ? 1 : 0;
         }
-        if (n == 0) n = splitAt(p, t);
+        if (n == 0) n = selectedClip_.empty() && selectedLane_ >= 0 ? splitAt(p, t, selectedLane_) : splitAt(p, t);
     });
     if (n == 0) emit status(tr("No clip under the playhead to split."), 4000);
     else emit status(tr("Split %n clip(s) at the playhead", "", n), 3000);
@@ -583,9 +712,11 @@ void Controller::addRecordedTake(const QString& path, double startS, TakeMode mo
 }
 
 std::string Controller::mixSignature() const {
-    if (clipsAreImplicit(project_)) return sources_.count("") ? "implicit" : "implicit-none";
+    const bool plain = fl::laneSettings(project_, 0).gain == 1.0 && !fl::laneSettings(project_, 0).muted;
+    if (clipsAreImplicit(project_) && plain) return sources_.count("") ? "implicit" : "implicit-none";
     std::string s = "clips";
-    for (const AudioClip& c : project_.clips) {
+    for (const LaneSettings& l : project_.lanes) s += "#" + std::to_string(l.gain) + (l.muted ? "m" : "");
+    for (const AudioClip& c : effectiveClips(project_)) {
         s += '|' + c.id + ',' + c.take + ',' + std::to_string(c.startS) + ',' + std::to_string(c.sourceStartS) + ',' +
              std::to_string(c.lengthS) + ',' + std::to_string(c.lane) + (c.muted ? ",m" : ",") +
              std::to_string(c.gain) + (sources_.count(c.take) ? ",1" : ",0");
@@ -636,8 +767,9 @@ void Controller::ensureTakeSources() {
 void Controller::scheduleMix() {
     mixedSignature_ = mixSignature();  // set now: further changes before the result reschedule
     const uint64_t gen = ++mixGeneration_;
-    const bool implicit = clipsAreImplicit(project_);
-    const std::vector<AudioClip> clips = effectiveClips(project_);
+    const LaneSettings lane0 = fl::laneSettings(project_, 0);
+    const bool implicit = clipsAreImplicit(project_) && lane0.gain == 1.0 && !lane0.muted;
+    const std::vector<AudioClip> clips = audibleClips(project_);
     const auto sources = sources_;
     const auto main = sources_.count("") ? sources_.at("") : nullptr;
     const auto mainPeaks = sourcePeaks_.count("") ? sourcePeaks_.at("") : nullptr;
@@ -691,18 +823,49 @@ QString Controller::guitarModelPath() {
 
 bool Controller::guitarModelAvailable() { return QFileInfo::exists(guitarModelPath()); }
 
-void Controller::analyze(std::optional<std::pair<double, double>> range) {
+void Controller::analyze(std::optional<std::pair<double, double>> range, AnalysisScope scope) {
     if (analysisRunning_) return;
-    if (!hasAudio()) {
+    if (!hasAudio() && (sources_.empty() || scope.kind == AnalysisScope::Kind::Mix)) {
         emit errorOccurred(tr("No audio"), tr("Import a recording first (File › Import Audio)."));
         return;
     }
+    // What to listen to: the heard mix as it is, or the clips of the scope mixed on a worker.
+    bool ownMix = scope.kind != AnalysisScope::Kind::Mix;
+    if (!ownMix)
+        for (int l = 0; l < laneCount(); ++l) {
+            const LaneSettings s = fl::laneSettings(project_, l);
+            if (s.muted || s.reference || s.gain != 1.0) ownMix = true;
+        }
+    std::vector<AudioClip> clips;
+    if (ownMix) {
+        clips = scopeClips(project_, scope);
+        const auto span = scopeSpan(project_, scope);
+        if (clips.empty() || !span) {
+            emit errorOccurred(tr("Nothing to analyse"),
+                               scope.kind == AnalysisScope::Kind::Mix
+                                   ? tr("Every lane is muted or reference only.")
+                                   : tr("The selected clip or lane has no audible audio."));
+            return;
+        }
+        if (scope.kind != AnalysisScope::Kind::Mix) {
+            if (range) range = std::make_pair(std::max(range->first, span->first), std::min(range->second, span->second));
+            else range = span;
+            if (range->second - range->first < 0.05) {
+                emit errorOccurred(tr("Nothing to analyse"), tr("The range does not overlap the selected audio."));
+                return;
+            }
+        }
+    }
+    const int sourceLane = scopeLane(project_, scope);
+    const bool onlyThatLane = scope.kind != AnalysisScope::Kind::Mix;
     analysisRunning_ = true;
     analysisCancel_ = false;
     emit analysisStarted();
     AnalysisRequest req;
-    req.mono = peaks().samples();
-    req.sampleRate = peaks().sampleRate();
+    if (!ownMix) {
+        req.mono = peaks().samples();
+        req.sampleRate = peaks().sampleRate();
+    }
     req.range = range;
     req.settings = project_.settings.analysis;
     if (req.settings.noteModel == NoteModel::Guitar && !guitarModelAvailable()) {
@@ -715,10 +878,17 @@ void Controller::analyze(std::optional<std::pair<double, double>> range) {
     req.modelPath = fspath(modelPath());
     const std::filesystem::path guitarPath = fspath(guitarModelPath());
     const double duration = audioDurationS();
-    workers_.run([this, req = std::move(req), duration, guitarPath] {
+    const int rate = peaks().sampleRate();  // the heard mix's rate
+    workers_.run([this, req = std::move(req), duration, guitarPath, ownMix, clips, sources = sources_, rate, sourceLane,
+                  onlyThatLane]() mutable {
         QString err;
         std::optional<AnalysisResult> result;
         try {
+            if (ownMix) {
+                const AudioData a = mixClips(clips, sources, rate, 1);
+                req.mono = a.mono();
+                req.sampleRate = a.sampleRate;
+            }
             if (!model_) model_ = std::make_unique<BasicPitchModel>(req.modelPath);
             if (req.settings.noteModel == NoteModel::Guitar && !guitarModel_)
                 guitarModel_ = std::make_unique<GuitarModel>(guitarPath);
@@ -735,18 +905,35 @@ void Controller::analyze(std::optional<std::pair<double, double>> range) {
         }
         QMetaObject::invokeMethod(
             this,
-            [this, result = std::move(result), err, duration] {
+            [this, result = std::move(result), err, duration, sourceLane, onlyThatLane] {
                 analysisRunning_ = false;
                 if (!result) {
                     const bool cancelled = err == "cancelled";
                     emit analysisFinished(false, cancelled ? tr("Analysis cancelled") : err);
                     return;
                 }
-                const bool whole = result->analysedStartS <= 0.01 && result->analysedEndS >= duration - 0.01;
-                edit(whole ? tr("Analyze recording") : tr("Analyze section"),
-                     [&](Project& p) { applyAnalysis(p, *result, duration); });
+                const bool whole =
+                    !onlyThatLane && result->analysedStartS <= 0.01 && result->analysedEndS >= duration - 0.01;
+                edit(onlyThatLane ? tr("Analyze %1").arg(laneName(sourceLane))
+                     : whole      ? tr("Analyze recording")
+                                  : tr("Analyze section"),
+                     [&](Project& p) { applyAnalysis(p, *result, duration, sourceLane, onlyThatLane); });
                 clearSelection();
                 if (whole) startInstrumentSuggestion();
+                if (onlyThatLane) {
+                    // Notes the tab already has (same pitch, same time) are not added twice.
+                    int added = 0;
+                    for (const TabNote& n : project_.notes)
+                        added += n.sourceLane == sourceLane && n.source == NoteSource::Detected &&
+                                 n.onsetS >= result->analysedStartS && n.onsetS < result->analysedEndS;
+                    const int dup = static_cast<int>(result->notes.size()) - added;
+                    emit analysisFinished(true, dup > 0 ? tr("%1: %2 notes added (%3 were in the tab already)")
+                                                              .arg(laneName(sourceLane))
+                                                              .arg(added)
+                                                              .arg(dup)
+                                                        : tr("%1: %2 notes added").arg(laneName(sourceLane)).arg(added));
+                    return;
+                }
                 emit analysisFinished(true, tr("%1 notes detected · %2 BPM (confidence %3 %)")
                                                 .arg(result->notes.size())
                                                 .arg(project_.tempoMap.averageBpm(), 0, 'f', 1)
@@ -754,6 +941,37 @@ void Controller::analyze(std::optional<std::pair<double, double>> range) {
             },
             Qt::QueuedConnection);
     });
+}
+
+void Controller::analyzeSelection() {
+    const int lane = selectedLane();
+    const bool hasLoop = loop_ && loop_->second - loop_->first > 0.05;
+    if (lane < 0) {
+        analyze(hasLoop ? loop_ : std::nullopt);
+        return;
+    }
+    AnalysisScope scope;
+    scope.lane = lane;
+    if (hasLoop) {  // the section you cut out, in the selected lane
+        scope.kind = AnalysisScope::Kind::Lane;
+        analyze(loop_, scope);
+    } else if (!selectedClip_.empty() && !clipsAreImplicit(project_)) {
+        scope.kind = AnalysisScope::Kind::Clip;
+        scope.clip = selectedClip_;
+        analyze(std::nullopt, scope);
+    } else {
+        scope.kind = AnalysisScope::Kind::Lane;
+        analyze(std::nullopt, scope);
+    }
+}
+
+QString Controller::selectionScopeText() const {
+    const int lane = selectedLane();
+    const bool hasLoop = loop_ && loop_->second - loop_->first > 0.05;
+    if (lane < 0) return hasLoop ? tr("Analyze Loop Range") : tr("Analyze Recording");
+    if (hasLoop) return tr("Analyze Loop in %1").arg(laneName(lane));
+    if (!selectedClip_.empty() && !clipsAreImplicit(project_)) return tr("Analyze Clip");
+    return tr("Analyze %1").arg(laneName(lane));
 }
 
 void Controller::cancelAnalysis() { analysisCancel_ = true; }
@@ -1102,8 +1320,12 @@ void Controller::togglePlay() {
         setLoopEnabled(loop);
         return;
     }
-    if (isPlaying()) pause();
-    else play();
+    if (isPlaying()) {
+        pause();
+        if (returnToStart_) seek(playStartS_);
+    } else {
+        play();
+    }
 }
 
 void Controller::play() {
@@ -1117,6 +1339,7 @@ void Controller::play() {
         return;
     }
     transport_->play();
+    playStartS_ = transportToSong(transport_->position());  // after a loop jump, the loop start
     emit playStateChanged(true);
 }
 
@@ -1136,6 +1359,7 @@ void Controller::stop() {
 void Controller::seek(double songS) {
     transport_->seek(static_cast<long>(songToTransport(std::max(0.0, songS))));
     positionS_ = transportToSong(transport_->position());
+    if (isPlaying()) playStartS_ = positionS_;  // a click while playing moves the start too
     lastFrame_ = transport_->position();
     emit positionChanged(positionS_);
 }
@@ -1214,6 +1438,15 @@ void Controller::setLoopEnabled(bool on) {
     emit playbackSettingsChanged();
 }
 
+void Controller::setReturnToStart(bool on) {
+    if (on == returnToStart_) return;
+    returnToStart_ = on;
+    QSettings().setValue("playback/returnToStart", on);
+    emit playbackSettingsChanged();
+    emit status(on ? tr("Return to start: stopping puts the playhead back where playback started")
+                   : tr("Return to start off: stopping leaves the playhead where it is"), 3000);
+}
+
 void Controller::setMetronome(bool on) {
     metronome_ = on;
     applyTrackStates();
@@ -1237,6 +1470,44 @@ void Controller::setTrackSoloed(const std::string& t, bool s) {
     emit playbackSettingsChanged();
 }
 bool Controller::trackSoloed(const std::string& t) const { return prefs_.count(t) && prefs_.at(t).soloed; }
+
+bool Controller::trackFocused(const std::string& t) const {
+    if (!trackSoloed(t)) return false;
+    for (const auto& [name, p] : prefs_)
+        if (name != t && p.soloed) return false;
+    return true;
+}
+
+void Controller::focusTrack(const std::string& t) {
+    const bool off = trackFocused(t);
+    for (auto& [name, p] : prefs_) p.soloed = !off && name == t;
+    if (!off) {
+        prefs_[t].muted = false;
+        if (t == track::kOriginal && mode_ == PlaybackMode::Tab) mode_ = PlaybackMode::Both;
+        if (t == track::kTab && mode_ == PlaybackMode::Original) mode_ = PlaybackMode::Both;
+        if (mode_ == PlaybackMode::AB && t != track::kMetronome) mode_ = PlaybackMode::Both;
+        if (t == track::kMetronome) metronome_ = true;
+    }
+    applyTrackStates();
+    emit playbackSettingsChanged();
+    static const std::map<std::string, QString> names = {
+        {track::kOriginal, tr("the recording")}, {track::kTab, tr("the tab")}, {track::kMetronome, tr("the metronome")}};
+    const auto it = names.find(t);
+    const QString who = it != names.end() ? it->second : QString::fromStdString(t);
+    emit status(off ? tr("Focus off: hearing every track") : tr("Focus: hearing only %1 (the same key again hears everything)").arg(who),
+                3000);
+}
+
+void Controller::toggleTrackMuted(const std::string& t) { setTrackMuted(t, !trackMuted(t)); }
+
+void Controller::resetMix() {
+    for (auto& [name, p] : prefs_) p.muted = p.soloed = false;
+    applyTrackStates();
+    emit playbackSettingsChanged();
+    emit status(tr("Mix: no mutes, no solos"), 2500);
+}
+
+float Controller::takeTrackPeak(const std::string& t) { return transport_ ? transport_->takePeak(t) : 0.f; }
 
 void Controller::setSpeed(double speed) {
     speed = std::clamp(speed, 0.25, 1.5);
@@ -1285,6 +1556,7 @@ void Controller::setSound(const SoundSettings& in) {
     q.setValue("playback/detune", s.tone.detune);
     q.setValue("playback/strum", s.tone.strum);
     q.setValue("playback/timing", s.tone.timing);
+    q.setValue("playback/release", s.tone.release);
     q.setValue("playback/reverbMix", s.reverb.mix);
     q.setValue("playback/reverbSize", s.reverb.size);
     q.setValue("playback/reverbDamping", s.reverb.damping);
@@ -1336,7 +1608,7 @@ void Controller::startTabRender() {
     const uint64_t gen = ++tabGeneration_;
     const TempoMap tempo = playbackTempo();
     const Instrument inst = project_.instrument;
-    const std::vector<TabNote> notes = visibleNotes(project_);
+    const std::vector<TabNote> notes = soundingNotes(project_);  // muted notes are not played
     const int rate = outRate_;
     const SoundSettings sound = sound_;
     const double total = durationS() / speed_ + 1.0;
@@ -1508,23 +1780,83 @@ void Controller::previewNote(int pitch, FretPosition position) {
         std::lock_guard lock(soundFontMutex_);  // loaded by the first tab render; the synth until then
         font = soundFont_;
     }
-    std::unique_ptr<GuitarVoice> v = makeVoice(entry, font, outRate_, sound_.tone);
-    if (!v) v = makeVoice(VoiceEntry{"", 0}, nullptr, outRate_, sound_.tone);
-    PerformanceNote n;
-    n.pitch = pitch;
-    n.string = position.string;
-    n.fret = position.fret;
-    n.durationS = 0.45;
-    n.velocity = 0.75;
-    std::vector<float> mono = v->renderNote(n, project_.instrument.stringCount());
-    mono.resize(std::min(mono.size(), static_cast<size_t>(0.9 * outRate_)));
-    for (size_t i = 0; i < mono.size(); ++i) {  // fade out the tail
-        const double left = static_cast<double>(mono.size() - i) / (0.1 * outRate_);
-        if (left < 1.0) mono[i] *= static_cast<float>(left);
-    }
+    // Rendered on a worker (a drag across pitches asks for many in a row); only the newest
+    // one is played.
+    const unsigned gen = ++previewGen_;
+    const int rate = outRate_;
+    const int strings = project_.instrument.stringCount();
+    const ToneSettings tone = sound_.tone;
+    const float gain = trackGain(track::kTab);
+    workers_.run([this, gen, entry, font, rate, strings, tone, gain, pitch, position] {
+        if (gen != previewGen_) return;
+        std::unique_ptr<GuitarVoice> v = makeVoice(entry, font, rate, tone);
+        if (!v) v = makeVoice(VoiceEntry{"", 0}, nullptr, rate, tone);
+        PerformanceNote n;
+        n.pitch = pitch;
+        n.string = position.string;
+        n.fret = position.fret;
+        n.durationS = 0.45;
+        n.velocity = 0.75;
+        std::vector<float> mono = v->renderNote(n, strings);
+        mono.resize(std::min(mono.size(), static_cast<size_t>(0.9 * rate)));
+        for (size_t i = 0; i < mono.size(); ++i) {  // fade out the tail
+            const double left = static_cast<double>(mono.size() - i) / (0.1 * rate);
+            if (left < 1.0) mono[i] *= static_cast<float>(left);
+        }
+        auto buf = std::make_shared<TrackBuffer>();
+        buf->channels = 1;
+        buf->samples = std::move(mono);
+        if (gen == previewGen_) transport_->playPreview(buf, gain);  // Transport is thread-safe
+    });
+}
+
+}  // namespace fl::ui
+
+namespace fl::ui {
+
+void Controller::renderSoundPreview(const SoundSettings& sound, double heldS, QObject* context,
+                                    std::function<void(std::vector<float>, int)> done) {
+    if (voices_.empty()) return;
+    const VoiceEntry entry = voices_[static_cast<size_t>(std::clamp(sound.profile, 0, static_cast<int>(voices_.size()) - 1))];
+    const int rate = output_.isOpen() ? outRate_ : 44100;
+    const int strings = project_.instrument.stringCount();
+    QPointer<QObject> guard(context);
+    workers_.run([this, entry, sound, heldS, rate, strings, guard, done = std::move(done)] {
+        std::shared_ptr<const SoundFont> font;
+        if (entry.sampled()) {
+            std::lock_guard lock(soundFontMutex_);
+            if (!soundFont_ && !soundFontFailed_) {
+                try {
+                    soundFont_ = loadSoundFont(fspath(soundFontPath()));
+                } catch (const std::exception&) {
+                    soundFontFailed_ = true;
+                }
+            }
+            font = soundFont_;
+        }
+        std::unique_ptr<GuitarVoice> v = makeVoice(entry, font, rate, sound.tone);
+        if (!v) v = makeVoice(VoiceEntry{"", 0}, nullptr, rate, sound.tone);
+        PerformanceNote n;
+        n.string = std::min(3, strings);
+        n.fret = 2;
+        n.pitch = 57;  // A3
+        n.durationS = heldS;
+        n.velocity = 0.8;
+        std::vector<float> mono = v->renderNote(n, strings);
+        QMetaObject::invokeMethod(
+            this,
+            [guard, done, mono = std::move(mono), rate]() mutable {
+                if (guard) done(std::move(mono), rate);
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void Controller::auditionPreview(const std::vector<float>& mono, int rate) {
+    if (!output_.isOpen() || mono.empty() || rate != outRate_) return;
     auto buf = std::make_shared<TrackBuffer>();
-    buf->channels = 1;
-    buf->samples = std::move(mono);
+    buf->channels = 2;
+    buf->samples = applyReverb(mono, rate, sound_.reverb);
     transport_->playPreview(buf, trackGain(track::kTab));
 }
 

@@ -1,6 +1,10 @@
 #pragma once
 
+#include <QHash>
+#include <QPixmap>
+#include <QStaticText>
 #include <QWidget>
+#include <map>
 #include <optional>
 #include <string>
 
@@ -24,9 +28,14 @@ class TimelineModel;
 //     Studio; Ctrl+Shift+drag adds to the selection; Shift+drag on empty space selects too
 //   note: click to select (Ctrl or Shift toggles), drag to move in time and pitch, drag an
 //     edge to change the start or length, Shift+drag a note to copy it
+//   right-click a note: delete it; right-drag: delete every note it passes over (FL Studio)
+//   Shift+right-click / Shift+right-drag: mute or unmute the notes (grey: not played or
+//     exported); M does the same for the selection
+//   velocity lane (bottom, toggled in the toolbar): drag to draw velocities, as in FL
+//     Studio's event editor; with notes selected only those change
 //   Alt while dragging: no snapping; the Snap box chooses the grid (or Off)
 //   middle button: drag to pan in time and pitch
-//   Del deletes, ↑/↓ moves a semitone (Shift: an octave), ←/→ one grid step; the tab
+//   Del deletes, ↑/↓ moves a semitone (Shift or Ctrl: an octave), ←/→ one grid step; the tab
 //   editor's letter keys (H, /, B, N, R, L, S, J, + - .) and Enter, Home, End work too.
 //   wheel scrolls time, Shift+wheel scrolls pitch, Ctrl+wheel zooms time.
 //   Alt+wheel over a note changes its velocity (the whole selection when the note is in
@@ -48,6 +57,9 @@ public:
     // Height of a key row in pixels (at least enough to fill the view), kept between sessions.
     double keyHeight() const { return keyH_; }
     void zoomRows(double factor, double anchorY = -1);  // anchorY: the pitch under it stays put
+    // The velocity lane along the bottom (FL Studio's event editor), kept between sessions.
+    bool velocityLane() const { return lane_; }
+    void setVelocityLane(bool on);
 
 signals:
     void hint(const QString& text);
@@ -64,7 +76,7 @@ protected:
     void leaveEvent(QEvent*) override;
 
 private:
-    enum class Drag { None, Seek, Create, Move, ResizeLeft, ResizeRight, Rubber, Pan };
+    enum class Drag { None, Seek, Create, Move, ResizeLeft, ResizeRight, Rubber, Pan, Erase, Mute, Velocity };
     enum class Part { None, Body, LeftEdge, RightEdge };
 
     int lowPitch() const;
@@ -72,6 +84,10 @@ private:
     int rows() const { return highPitch() - lowPitch() + 1; }
     double rowH() const;
     int visibleRows() const;
+    int rollBottom() const;   // bottom of the pitch rows (the lane, when shown, is below)
+    QRectF laneRect() const;  // the velocity lane; empty when hidden
+    void swipe(QPointF from, QPointF to);  // right-drag: collects the notes passed over
+    void drawVelocities(QPointF from, QPointF to);  // lane drag: sets the stems under the path
     double pitchTop(int pitch) const;  // y of the top of a pitch row
     int pitchAtY(double y) const;
     double tickX(Tick t) const;
@@ -99,6 +115,10 @@ private:
     double velocityShown_ = 0;
     int velocityTicket_ = 0;
     double lastPlayheadX_ = -1;
+    bool lane_ = true;
+    IdSet swiped_;            // notes a right-drag passed over (deleted or muted on release)
+    QPointF lastSwipe_;
+    int laneGesture_ = 0;
 
     Drag drag_ = Drag::None;
     QPointF pressPos_;
@@ -106,9 +126,20 @@ private:
     std::string dragNote_;
     Tick createStart_ = 0, createEnd_ = 0;
     int createPitch_ = 0;
+    std::optional<Tuning> createTuning_;  // drawing below the tuning: the tuning that reaches the note
     Tick deltaTicks_ = 0;
     int deltaPitch_ = 0;
-    Tick spanStart_ = 0, spanLength_ = 0;
+    Tick spanStart_ = 0, spanLength_ = 0;  // the dragged note's span while resizing
+    Tick resizeMin_ = 0;                  // shortest length while resizing
+    // A note's span while an edge is dragged: every selected note gets the dragged note's change
+    // (right edge: the same added length; left edge: the same start shift), FL Studio style.
+    std::pair<Tick, Tick> resizedSpan(const TabNote& n, const TabNote& dragged, bool leftEdge) const;
+    // Paint caches: "string/fret" labels laid out once per font, and the velocity-lane dots.
+    const QStaticText& fretLabel(int string, int fret) const;
+    const QPixmap& laneDot(const QColor& c, bool big) const;
+    mutable QHash<int, QStaticText> labels_;
+    mutable QHash<quint64, QPixmap> dots_;
+    QFont labelFont_;
     QRectF rubber_;
     bool rubberAdd_ = false;  // Ctrl+Shift: the rectangle adds to the selection
     IdSet rubberBase_;        // the selection when the rubber band started

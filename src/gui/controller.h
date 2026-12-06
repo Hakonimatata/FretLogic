@@ -84,7 +84,14 @@ public:
 
     // ---- analysis
     bool analysisRunning() const { return analysisRunning_; }
-    void analyze(std::optional<std::pair<double, double>> range = std::nullopt);
+    // scope: what to listen to (app/clips.h). Mix = every lane except muted and reference-only
+    // ones. A clip or lane analysis replaces only the notes that lane gave before, and its
+    // notes are tagged with the lane (tinted in the editors). range limits it further.
+    void analyze(std::optional<std::pair<double, double>> range = std::nullopt, AnalysisScope scope = {});
+    // The Analyze button: the loop range in the selected lane, else the selected clip or lane,
+    // else the whole recording. scopeText() says which (for the button and its tooltip).
+    void analyzeSelection();
+    QString selectionScopeText() const;
     void cancelAnalysis();
     static QString modelPath();
     static QString guitarModelPath();  // optional; see tools/fetch_guitar_model.sh
@@ -115,6 +122,20 @@ public:
     const WaveformPeaks* sourcePeaks(const std::string& take) const;  // null while loading
     QString clipName(const AudioClip& c) const;  // "Recording", "Take 2", ...
     const std::string& selectedClip() const { return selectedClip_; }
+    // The selected lane: the selected clip's, or one picked in the lane gutter (-1: none).
+    int selectedLane() const;
+    void selectLane(int lane);
+    // Lane (channel) settings: volume, mute, reference only (heard, not analysed with the
+    // recording), name. Undoable; fader drags on one lane merge into one step.
+    LaneSettings laneSettings(int lane) const;
+    QString laneName(int lane) const;
+    void setLaneGain(int lane, double gain);
+    void setLaneMuted(int lane, bool muted);
+    void setLaneReference(int lane, bool reference);
+    void renameLane(int lane, const QString& name);
+    // Adds an audio file on a new lane at 0 s (loaded in the background). With reference, the
+    // lane is marked reference only. Into an empty project it becomes the recording.
+    void importAudioLane(const QString& path, bool reference);
     void selectClip(const std::string& id);
     void splitClips();  // at the playhead: the selected clip, or every clip there
     void deleteClip(const std::string& id);
@@ -179,12 +200,25 @@ public:
     bool loopEnabled() const { return loopEnabled_; }
     void setMetronome(bool on);
     bool metronome() const { return metronome_; }
+    // Return to start (FL Studio): stopping with Space puts the playhead back where playback
+    // started (or where it was last clicked while playing). On by default; kept in the settings.
+    void setReturnToStart(bool on);
+    bool returnToStart() const { return returnToStart_; }
     void setTrackGain(const std::string& track, float gain);
     float trackGain(const std::string& track) const;
     void setTrackMuted(const std::string& track, bool muted);
     bool trackMuted(const std::string& track) const;
     void setTrackSoloed(const std::string& track, bool soloed);
     bool trackSoloed(const std::string& track) const;
+    // Focus (Alt+1/2/3): hear only this track (an exclusive solo). Focusing the focused track
+    // again hears everything. Focusing the recording or the tab also makes sure the source
+    // (Hear Original/Tab) does not silence it; focusing the metronome switches it on.
+    void focusTrack(const std::string& track);
+    bool trackFocused(const std::string& track) const;  // the only soloed track
+    void toggleTrackMuted(const std::string& track);
+    void resetMix();  // no mutes, no solos (Alt+0)
+    // Level meter: the loudest sample the track put into the output since the last call (0 ... ~1).
+    float takeTrackPeak(const std::string& track);
     void setSpeed(double speed);
     double speed() const { return speed_; }
     void setVoice(int voiceIndex);
@@ -198,6 +232,13 @@ public:
     void setSound(const SoundSettings& s);
     // Plays one note at once with the tab's guitar (the piano roll while drawing).
     void previewNote(int pitch, FretPosition position);
+    // The Guitar sound panel's envelope display: one note (A3 on the third string, held
+    // `heldS`) rendered with `s` on a worker thread (loads the SoundFont if needed). `done`
+    // runs on the GUI thread with the dry mono samples and their rate, unless `context` is gone.
+    void renderSoundPreview(const SoundSettings& s, double heldS, QObject* context,
+                            std::function<void(std::vector<float>, int)> done);
+    // Plays a dry mono preview at once, through the reverb of the current sound settings.
+    void auditionPreview(const std::vector<float>& mono, int rate);
     const SoundSettings& sound() const { return sound_; }
     QString audioDeviceDescription() const;
     bool audioOutputOk() const { return output_.isOpen(); }
@@ -271,6 +312,7 @@ private:
     uint64_t mixGeneration_ = 0;
     std::optional<std::pair<double, double>> analyzeAfterMix_;
     std::string selectedClip_;
+    int selectedLane_ = -1;  // picked in the lane gutter (without a clip)
     std::string mixSignature() const;
     void ensureTakeSources();
     void scheduleMix();
@@ -295,6 +337,8 @@ private:
     std::optional<std::pair<double, double>> loop_;
     bool loopEnabled_ = false;
     bool metronome_ = false;
+    bool returnToStart_ = true;
+    double playStartS_ = 0;  // where the current playback started (return to start)
     double speed_ = 1.0;
     SoundSettings sound_;
     QTimer soundDebounce_;
@@ -315,6 +359,7 @@ private:
 
     QTimer renderDebounce_;
     uint64_t tabGeneration_ = 0;
+    std::atomic<unsigned> previewGen_{0};  // the newest piano-roll note preview (rendered on a worker)
     std::shared_ptr<std::atomic<bool>> stretchCancel_;
     uint64_t stretchGeneration_ = 0;
     uint64_t audioGeneration_ = 0;

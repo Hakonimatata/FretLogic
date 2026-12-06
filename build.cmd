@@ -12,6 +12,11 @@ cd /d "%~dp0"
 set "TC=%~dp0.toolchain"
 set "QT=%TC%\Qt\6.10.2\mingw_64"
 
+rem Git Bash, found explicitly: a plain "bash" can be WSL (C:\Windows\System32\bash.exe).
+set "BASH="
+for %%G in ("%ProgramFiles%\Git\bin\bash.exe" "%LOCALAPPDATA%\Programs\Git\bin\bash.exe") do if not defined BASH if exist %%G set "BASH=%%~G"
+if not defined BASH for /f "delims=" %%G in ('where git 2^>nul') do if not defined BASH if exist "%%~dpG..\bin\bash.exe" set "BASH=%%~dpG..\bin\bash.exe"
+
 if /i "%~1"=="clean" (
     if exist build rmdir /s /q build
     if exist build-release rmdir /s /q build-release
@@ -26,17 +31,18 @@ if not exist "%TC%\onnxruntime\lib\onnxruntime.dll" goto setup
 goto env
 :setup
 echo == Installing toolchain into .toolchain\ (one time, a few minutes)...
-where bash >nul 2>nul || (echo ERROR: Git Bash is required ^(https://git-scm.com^). & exit /b 1)
+if not defined BASH (echo ERROR: Git Bash is required ^(https://git-scm.com^). & exit /b 1)
 where uv >nul 2>nul || (echo ERROR: uv is required ^(https://docs.astral.sh/uv/^). & exit /b 1)
-bash tools/setup_toolchain.sh || (echo ERROR: toolchain setup failed. & exit /b 1)
+"%BASH%" tools/setup_toolchain.sh || (echo ERROR: toolchain setup failed. & exit /b 1)
 
 :env
 set "PATH=%TC%\Qt\Tools\mingw1310_64\bin;%TC%\Qt\Tools\CMake_64\bin;%TC%\Qt\Tools\Ninja;%QT%\bin;%PATH%"
 set "CMAKE_PREFIX_PATH=%QT%"
 
 if /i "%~1"=="package" (
-    if not exist "%TC%\InnoSetup\ISCC.exe" bash tools/setup_toolchain.sh
-    bash tools/package.sh || exit /b 1
+    if not defined BASH (echo ERROR: Git Bash is required ^(https://git-scm.com^). & exit /b 1)
+    if not exist "%TC%\InnoSetup\ISCC.exe" "%BASH%" tools/setup_toolchain.sh
+    "%BASH%" tools/package.sh || exit /b 1
     exit /b 0
 )
 

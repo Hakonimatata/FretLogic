@@ -63,7 +63,7 @@ private:
     QComboBox* snap_;
     QAction* rollAct_;
     QAction* snapAct_;
-    QAction *rowsTallerAct_, *rowsShorterAct_, *expandAct_;
+    QAction *rowsTallerAct_, *rowsShorterAct_, *expandAct_, *laneAct_;
     QScrollArea* pageScroll_;
     QStackedWidget* stack_;
     QToolBar* bar_;

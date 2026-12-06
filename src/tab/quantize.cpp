@@ -38,6 +38,18 @@ TempoMap buildTempoMap(const TempoChoice& choice, const std::vector<double>& tra
         beats.push_back(choice.downbeatS);
         for (double b : trackedBeats)
             if (b > choice.downbeatS + 0.5 * period) beats.push_back(b);
+        if (beats.size() >= 2) {
+            // Bar 1 long before the first tracked beat (moved into a stretch the analysis did
+            // not cover): even beats in between, never one beat that lasts for seconds.
+            const double step = beats.size() >= 3 ? beats[2] - beats[1] : period;
+            const double gap = beats[1] - beats[0];
+            if (step > 0 && gap > 3.5 * step) {  // longer than any held (fermata) beat
+                const long n = std::lround(gap / step);
+                std::vector<double> fill;
+                for (long k = 1; k < n; ++k) fill.push_back(beats[0] + gap * static_cast<double>(k) / static_cast<double>(n));
+                beats.insert(beats.begin() + 1, fill.begin(), fill.end());
+            }
+        }
         double last = beats.back();
         const double lastPeriod = beats.size() >= 2 ? beats.back() - beats[beats.size() - 2] : period;
         while (last < durationS + lastPeriod) {

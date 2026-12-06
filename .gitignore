@@ -4,7 +4,8 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .pytest_cache/
-build/
+# Every build folder (build/, build-release/, build-<anything>/); build.cmd is a file and stays tracked
+build*/
 dist/
 *.egg-info/
 # Local spike outputs and downloaded third-party archives
@@ -13,7 +14,6 @@ research/spikes/_downloads/
 # Local test audio that is not part of the repo
 *.local.wav
 .toolchain/
-build-release/
 *.log
 # Benchmark media (downloaded with benchmark/fetch_media.sh, not redistributed)
 benchmark/media/

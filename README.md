@@ -1,5 +1,33 @@
 # FretLogic
 
+**Turn a guitar recording into tab you can actually play, and then make it right.**
+
+FretLogic listens to a guitar recording and writes it out as tablature with rhythm. It runs entirely on your
+own PC: no upload, no subscription, no time limit. Everything after the listening is built around one
+question: does the tab match what was played?
+
+- **Accurate on real fingerstyle.** The notes are heard by Xavier Riley's open guitar transcription model
+  (Queen Mary University of London; see [Credits](#credits)). It hears inner voices and adds fewer ghost
+  notes. On recordings that no setting was tuned on, it scores note F1 0.92 against 0.82 for Spotify's
+  widely used Basic Pitch model. F1 counts both missed notes and wrong extra notes.
+- **Follows the player, not a metronome.** Rubato, ritardandos and fermatas keep the bar lines on the music
+  instead of forcing it onto a fixed grid.
+- **Fingering you can play.** Strings and frets are chosen for the whole passage, low on the neck first. Hard
+  stretches are flagged, and FretLogic suggests the tuning and capo.
+- **Built for checking.** Every note shows how sure the analysis is. F3 jumps to the doubtful notes and plays
+  the recording and then the tab, so you hear the difference. You can loop, compare A/B and slow down
+  without changing pitch.
+- **A real editor.** Timeline, printable page and piano roll views. Techniques (hammer-on, pull-off, slide,
+  bend, harmonic), keyboard entry and undo. Record yourself and watch the tab appear as you play. Import MIDI
+  from anywhere and get it fingered for guitar.
+- **Fast and native.** Starts in well under a second and exports vector PDF and MIDI.
+
+> *Short version:* FretLogic is a Windows app that turns guitar recordings into playable tab. It works
+> offline with Xavier Riley's open guitar transcription model, lets the tempo follow rubato and picks
+> fingerings you can actually play. Its editor is made for checking every note against the recording.
+
+## About
+
 FretLogic is a Windows desktop studio for guitar transcription. It listens to a
 recording of a guitar and turns it into playable tablature with rhythm. You can
 then correct the result in a real tab editor, play the tab back with a
@@ -13,18 +41,19 @@ Python or other runtime.
 | Area | Status |
 |---|---|
 | Import | WAV, FLAC and MP3 (decoded in the background). Drag and drop is supported. |
-| Waveform and clips | The recording and recorded takes are clips on stacked lanes, like a DAW playlist. Drag a clip by its header to move it (also to another lane), drag its edges to trim, **S** splits at the playhead, **Del** deletes, **M** mutes; *Cut Audio in Loop Range* leaves silence. Every change can be undone; what is heard, drawn and analysed is the mix of the lanes. Right-click a clip for *Clip Gain*: a slider from −24 to +24 dB, *Normalize* (loudest peak at −1 dB) and *Reset*; the clip header shows the gain. Min/max pyramid, zoom and scroll, ruler with bars and beats, analysed range, loop range. Left button scrubs (click or drag anywhere, also the playhead); right-drag marks the loop range, a right-click opens the menu; Esc removes the loop range. |
+| Waveform and clips | The recording and recorded takes are clips on stacked lanes, like a DAW playlist. Drag a clip by its header to move it (also to another lane), drag its edges to trim. Clips never overlap on a lane: a clip stops flush against the one next to it, and jumps to the other side only once you drag it more than halfway past. **S** splits at the playhead, **Del** deletes, **M** mutes; *Cut Audio in Loop Range* leaves silence. Every change can be undone; what is heard, drawn and analysed is the mix of the lanes. Right-click a clip for *Clip Gain*: a slider from −24 to +24 dB, *Normalize* (loudest peak at −1 dB) and *Reset*; the clip header shows the gain. Min/max pyramid, zoom and scroll, ruler with bars and beats, analysed range, loop range. Left button scrubs (click or drag anywhere, also the playhead); right-drag marks the loop range, a right-click opens the menu; Esc removes the loop range. |
+| Lanes and analysis per clip | Audio goes straight into the timeline: **Import Audio** (Ctrl+I, also the ⤓ button in the transport bar, or a drop) makes the recording of an empty project and a new lane when there is audio already; nothing is replaced and nothing is analysed until you ask. **File › Import Audio as Reference…** adds a lane that is heard but left out when the recording is analysed. **Analyze** follows the selection in the timeline: the loop range in the selected lane, else the selected clip or lane (click a lane's name at the left), else the whole recording; split a clip with ✂ (or S) and analyse just that part. A clip or lane analysis replaces only the notes that lane gave before; its notes take a faint shade of the lane's colour in the tab, the page and the piano roll. Each lane has a volume, mute and *Reference only* (right-click its name, or the *Recording lanes* strips in the *Mix* card when there is more than one lane), saved in the project. |
 | Transcription | Two note models (*Note model* in the Transcription panel). **Basic Pitch** (ONNX, CPU, about 40× real time), then guitar-specific clean-up (re-pluck splitting by harmonic energy, overtone removal tuned for fingerstyle, chord snapping). **Guitar** (the default for new projects when installed; xavriley's guitar model, MIT, about 1.7× real time) is trained on guitar and needs no clean-up: on the benchmark it finds inner voices Basic Pitch misses and makes fewer extra notes (held-out note F1 0.92 against 0.82); it is an optional 99 MB file, see *Running*. Chords & fingerstyle (polyphonic) is the default; single-note mode is optional. Hammer-ons and pull-offs are detected from whether the previous note stops when the new one starts (one string sounds one pitch) and how much energy the new pitch had before its onset; slides also use the model's pitch contour (held-out legato F1 0.34 with Basic Pitch, 0.32 with the guitar model; was 0.24 / 0.17). Hammer-ons and pull-offs without a clear attack, where the model ended the previous note a little early or let it ring on, get a second chance decided by the audio (held-out legato F1 0.38 → 0.44, both models pooled). Every note has a confidence: the probability that the note is right, combined from the note model, Basic Pitch's onset and note activations at the note and whether the bars that repeat its bar have it (held-out ranking of right vs. wrong notes, AUC 0.84 → 0.87 with Basic Pitch, 0.82 → 0.90 with the guitar model). Low-confidence notes can be hidden (and deleted) with a slider. **F3** steps through the doubtful and hard-to-play notes, playing the recording and then the tab around each. How hard each note was played is measured from the audio (its harmonic energy just after the attack) and kept as the note's velocity, which the tab playback uses. Slow rolled chords and a thumb leading the melody are kept together as one chord. Benchmarked against six hand-made reference tabs ([benchmark/](benchmark/README.md)), four of them held out from all tuning: note F1 0.77–0.90 (mean 0.82 on the held-out songs), string/fret 0.95–1.00. |
 | Recording | **File › Record…** (Ctrl+Shift+N) records from any input (WASAPI; mix, left or right channel) with a level meter, clip warning and **Boost** (0–30 dB, for a weak laptop microphone; soft-limited above −1 dBFS). While you play, Basic Pitch runs on the incoming audio and a scrolling tab shows the notes of the last 10 seconds within about half a second. **Use Take** saves the take as WAV in `Documents/FretLogic/Recordings` and runs the full analysis with the chosen note model. With audio in the project, the take goes onto the timeline from the playhead while the song plays along: on a new lane (*layer*) or replacing the top lane there (*overwrite*); only its range is re-analysed. The delay between starting the input and hearing the song is compensated. |
 | Tempo | Music is often not played on a grid. Beats are taken from the played notes: the tempo may speed up and slow down from beat to beat, and fermatas or breaths are held beats that do not throw the rest off. Time signature, tempo octave and bar 1 come from where the bass falls and where the harmony changes, and bar lines stay on the music after a fermata (a 66 BPM waltz is not written as 132 BPM in 4/4). By default the grid follows the performance (variable tempo); *Timing › Constant tempo* straightens it. ÷2 and ×2, tap tempo, time signature and downbeat (drag the bar-1 tag in the ruler) can be changed. |
 | Quantisation | Grids of 1/4, 1/8, 1/16 and 1/32, plus triplets. Measured times are kept separately, so changing the grid re-quantises losslessly. |
 | String/fret | Global Viterbi optimisation over hand positions; low positions (counted from the capo) are preferred, so a passage is not played a string thicker and five frets up. **Suggest Tuning & Capo…** in the *Tuning & capo* panel (below *Transcription*; it needs the notes of an analysis) ranks preset tunings × capo 0–7 by how naturally the notes lie (right tuning and capo on all six benchmark songs). Five presets: easiest, minimum movement, beginner, advanced, near position. Locked notes are respected. Ranked alternative positions show their cost. Capo suggestions keep the sounding pitches. |
 | Tab editor | Three views with a toolbar: *Timeline* (aligned with the audio), *Page* (scrollable A4 sheets exactly as printed, zoomable) and *Piano Roll* (notes by pitch on the audio's time axis; enter and move notes by pitch with a chosen grid, triplets or no snapping, and the tab finds the easiest fingering for them). Optional white paper. Symbols for hammer-on/pull-off, slide, bend, natural harmonic and let ring. Rhythm stems, beams, flags and rests. Selection by click, rubber band, Ctrl+drag rectangle (as in FL Studio), Ctrl and Shift. Keyboard entry, move, split, merge, transpose, durations, lock, copy, paste and duplicate (Ctrl+D), context menus, undo and redo. Draggable playhead. Note colour shows confidence. |
-| Playback | A compact transport bar right above the waveform. Original, Tab, Both, or A/B (alternates each loop pass). Volume, mute and solo per track in the *Mix* menu. Loop range, metronome, and speed from 50 to 125 % (the original is time-stretched without changing pitch). Sampled guitars (steel, nylon, clean and jazz electric, from the free GeneralUser GS SoundFont) and four built-in Karplus-Strong voices, with string choking; all voices are levelled to the same loudness (within 1 dB). Playback sounds played rather than sequenced: each string is a few cents out of tune, a pluck starts slightly sharp and settles, chords are strummed (down and up), and onsets wander a few milliseconds. **Sound…** opens tone settings: preset, tone (round … bright), attack (finger … pick), body, sustain, variation (exact … loose: small random changes in timing, level and tone per note), dynamics (even … full, from each note's measured velocity), detune, strum and timing, and reverb (amount and room size). The guitar is chosen there too. WASAPI output with low latency. |
+| Playback | A compact transport bar right above the waveform. Original, Tab, Both, or A/B (alternates each loop pass). The *Mix* card in the right panel has a channel strip per track (recording, tab, metronome): a fader with a live level meter, the level in dB, mute and solo; click a name or press Alt+1/2/3 to hear only that track (again: all), Alt+Shift+1/2/3 mutes, Alt+0 turns everything back on; Space returns the playhead to where playback started (can be turned off). Loop range, metronome, and speed from 50 to 125 % (the original is time-stretched without changing pitch). Sampled guitars (steel, nylon, clean and jazz electric, from the free GeneralUser GS SoundFont) and four built-in Karplus-Strong voices, with string choking; all voices are levelled to the same loudness (within 1 dB). Playback sounds played rather than sequenced: each string is a few cents out of tune, a pluck starts slightly sharp and settles, chords are strummed (down and up), and onsets wander a few milliseconds. The **Guitar sound** card in the right panel shows one real note played by the chosen guitar on a dB scale, with a clean line over it tracing the attack, the held part and the release (drag a zone to change it, click to hear the note) and has knobs for the tone: tone (round … bright), attack (finger … pick), body, sustain and release, and for the feel: variation (exact … loose: small random changes in timing, level and tone per note), dynamics (even … full, from each note's measured velocity), detune, strum and timing. Presets and the guitar are chosen there too. The **Reverb** is a small plug-in below it: power switch, room presets, a display of the reverb's decay (time to fall 60 dB, pre-delay, how fast the highs die, stereo width), and knobs for amount, size, damping, pre-delay and width. Knobs: drag up or right (Shift for fine steps), double-click for the default. WASAPI output with low latency. |
 | Projects | `.fretlogic` format: a ZIP containing JSON, versioned, with a migration chain. Audio is an external reference by default (relative path plus SHA-256) or can be embedded. Saving is atomic. Autosave and crash recovery are included, plus a recent-files list. |
 | Export | Vector PDF engraved by the same layout code as the page view: A4 pages with title, tuning, capo, tempo, systems, TAB clef, rhythm, technique symbols and page numbers. Whole song or a bar range. Standard MIDI file with one channel per string. |
 | MIDI import | File › Import MIDI… (Ctrl+Shift+I) or drop a `.mid` on the window. Choose tracks (drums are off by default); replace the tab (optionally with the file's tempo and time signature) or add at the playhead's bar. Pitches outside the guitar move by octaves, chords with more notes than strings keep top, bottom and loudest notes, and the tab fingers the notes. A file from FretLogic's own MIDI export keeps its strings and frets. Opens in the piano roll. |
-| Tests | 134 Catch2 test cases (plus a hidden guitar-model benchmark), including live transcription matching the offline analysis, an end-to-end test that renders a guitar phrase, transcribes it and checks pitch, onset, BPM and string/fret, rubato tests (ritardando, fermata, rolled chords), and benchmark tests on six real fingerstyle recordings. A GUI smoke test is also included. |
+| Tests | 145 Catch2 test cases (plus a hidden guitar-model benchmark), including live transcription matching the offline analysis, an end-to-end test that renders a guitar phrase, transcribes it and checks pitch, onset, BPM and string/fret, rubato tests (ritardando, fermata, rolled chords), and benchmark tests on six real fingerstyle recordings. A GUI smoke test is also included. |
 
 MusicXML and Guitar Pro export and standard notation are on the [roadmap](ROADMAP.md).
 
@@ -52,7 +81,9 @@ tab is played by the built-in synthesiser.
 
 ## Using it
 
-1. Import a recording with **File › Import Audio** (Ctrl+I) or by dragging a file onto the window,
+1. Import a recording with **File › Import Audio** (Ctrl+I) or by dragging a file onto the window
+   (it lands in the timeline; more files become new lanes, *Import Audio as Reference* adds one to
+   listen along with),
    or play into the program with **File › Record…** (Ctrl+Shift+N): pick the input, press
    **Record**, watch the notes appear, then **Use Take**.
    With a recording already loaded, put the playhead where you want to play and record a
@@ -60,7 +91,8 @@ tab is played by the built-in synthesiser.
    If you know the tuning and capo, set them in the *Tuning & capo* panel. If not, analyse once,
    press **Suggest Tuning & Capo…** there (below *Transcription*), pick a suggestion and analyse again.
 2. Choose the *Note model*: *Basic Pitch* is fast; *Guitar* is more accurate on fingerstyle but
-   takes about 35 s per minute of audio. Press **Analyze Recording** (Ctrl+R). Notes appear as tab. The colour of a fret number shows
+   takes about 35 s per minute of audio. Press **Analyze Recording** (Ctrl+R), or select a clip, a lane
+   or a loop range in the timeline and press **Analyze** (its label says what it will listen to). Notes appear as tab. The colour of a fret number shows
    the detector's confidence: amber or red means check this note. *Note confidence › Hide below*
    hides doubtful notes; *Delete Hidden Notes* removes them. **F3** (Shift+F3 back) jumps to the
    next doubtful or hard-to-play note and plays the recording, then the tab, around it; Del removes
@@ -89,12 +121,23 @@ tab is played by the built-in synthesiser.
    Alt+wheel over a note changes its velocity (over a selected note: the whole selection; also in
    the tab views), shown as a bar along each note. Alt+wheel on the keys makes them taller or
    shorter, and F7 (or the expand button) gives the piano roll the waveform's height too.
+   As in FL Studio a right-click (or right-drag) deletes notes and Shift+right-click mutes them
+   (grey notes are not played or exported; M mutes in every view), dragging the edge of a selected
+   note lengthens the whole selection, and the Vel lane under the roll draws velocities.
+   No recording needed: in a new project draw the notes in the piano roll (rows below the tuning
+   switch to a tuning that reaches the note), then *Suggest Tuning & Capo…* in the left panel.
    The fingering is re-optimised after each change; lock a note to keep
    its string and fret.
-   *Mix* in the transport bar sets the volume of the recording and the tab; *Sound…* the guitar.
+   The right panel holds the selected note, the *Mix* (volume of the recording and the tab), the
+   guitar *Sound* and the *Reverb*, so you can change them while listening. Space stops and puts the
+   playhead back where playback started (the return button in the transport, or Playback ›
+   Return to Start on Stop, turns this off). Click the arrow on a panel's edge (or the toolbar
+   buttons at both ends) to slide the left or right panel away; drag the edge for its width.
+   Views, themes and panels move with short animations; *View › Animations* turns them off.
    A quiet recording: right-click its clip › *Clip Gain* › *Normalize*.
-   Edit the audio like clips: drag a clip header to move it, drag its edges to trim, S to
-   split at the playhead, Del to delete, M to mute (right-click for more).
+   Edit the audio like clips: drag a clip header to move it (it stops against the next clip),
+   drag its edges to trim, S to split at the playhead, Del to delete, M to mute (right-click
+   for more).
 6. Save as `.fretlogic`, or export to PDF (Ctrl+P) or MIDI.
 
 All shortcuts are listed under **Help › Keyboard Shortcuts**. Combo boxes, spin boxes and
@@ -112,6 +155,36 @@ tools/      toolchain setup, env, packaging, icon generator, fl_bench (benchmark
 benchmark/  hand-made reference tabs and scoring (recordings downloaded, not in git)
 research/   Python reference implementation and spikes (offline evaluation; not shipped)
 ```
+
+## Credits
+
+FretLogic stands on other people's research and open work.
+
+- **Guitar note model** ("Guitar (accurate)", the default): Xavier Riley's guitar transcription model, MIT
+  licence. From [hf_midi_transcription](https://github.com/xavriley/hf_midi_transcription), weights at
+  [xavriley/midi-transcription-models](https://huggingface.co/xavriley/midi-transcription-models), exported
+  unmodified to ONNX.
+  - It is trained on the GAPS classical guitar dataset (X. Riley, Z. Guo, D. Edwards, S. Dixon, ISMIR 2024,
+    [arXiv:2408.08653](https://arxiv.org/abs/2408.08653)).
+  - The method is described in X. Riley, D. Edwards, S. Dixon, "High Resolution Guitar Transcription via Domain
+    Adaptation", ICASSP 2024 ([arXiv:2402.15258](https://arxiv.org/abs/2402.15258)).
+  - Its architecture and post-processing come from Qiuqiang Kong's piano transcription model: Q. Kong et al.,
+    "High-Resolution Piano Transcription With Pedals by Regressing Onset and Offset Times", IEEE/ACM TASLP 2021
+    (`piano_transcription_inference`, MIT).
+- **Basic Pitch** (the fast note model, used for live recording and as a fallback): Spotify, Apache 2.0.
+  R. Bittner, J. J. Bosch, D. Rubinstein, G. Meseguer-Brocal, S. Ewert, "A Lightweight Instrument-Agnostic
+  Model for Polyphonic Note Transcription and Multipitch Estimation", ICASSP 2022. FretLogic decodes its
+  output with its own C++ implementation of the published post-processing.
+- **GeneralUser GS** SoundFont by S. Christian Collins: the sampled guitars in tab playback.
+- **Libraries:** Qt (LGPL v3), ONNX Runtime (Microsoft, MIT), miniaudio (David Reid), miniz, pocketfft
+  (Max-Planck-Society) and Catch2 for the tests.
+- **Evaluation data:** GuitarSet (Q. Xi, R. Bittner, J. Pauwels, X. Ye, J. P. Bello, ISMIR 2018, CC BY 4.0).
+  The six benchmark recordings are fingerstyle covers by the YouTube performers linked in
+  [benchmark/README.md](benchmark/README.md). They are used only for measuring, and the reference tabs are our
+  own.
+
+Licence details for everything that ships with the program are in
+[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
 
 ## Licence
 

@@ -88,6 +88,7 @@ add_library(fl_engine STATIC
     src/playback/performance.cpp
     src/playback/karplus.cpp
     src/playback/humanize.cpp
+    src/playback/envelope_shape.cpp
     src/playback/soundfont.cpp
     src/playback/voices.cpp
     src/playback/sound.cpp
@@ -133,7 +134,11 @@ qt_add_executable(FretLogic WIN32
     src/gui/panels.cpp
     src/gui/inspector.cpp
     src/gui/transport_bar.cpp
-    src/gui/sound_dialog.cpp
+    src/gui/sound_panel.cpp
+    src/gui/column_splitter.cpp
+    src/gui/motion.cpp
+    src/gui/knob.cpp
+    src/gui/sound_views.cpp
     src/gui/record_dialog.cpp
     src/gui/midi_import_dialog.cpp
     src/gui/controller.cpp
@@ -232,6 +237,11 @@ if(FRETLOGIC_BUILD_TESTS)
     tests/test_round6.cpp
     tests/test_round7.cpp
     tests/test_round8.cpp
+    tests/test_round9.cpp
+    tests/test_round10.cpp
+    tests/test_round11.cpp
+    tests/test_round12.cpp
+    tests/test_clip_tempo.cpp
     tests/test_midi_import.cpp)
     target_link_libraries(fl_tests PRIVATE fl_io catch2_main)
     target_include_directories(fl_tests PRIVATE tests)

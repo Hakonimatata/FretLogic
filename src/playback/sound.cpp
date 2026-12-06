@@ -126,4 +126,35 @@ std::vector<float> applyReverb(const std::vector<float>& mono, int sampleRate, c
     return out;
 }
 
+
+std::vector<float> reverbImpulseResponse(const ReverbSettings& r, int sampleRate) {
+    std::vector<float> click(static_cast<size_t>(std::max(1, sampleRate / 100)), 0.f);
+    click[0] = 1.f;
+    return applyReverb(click, sampleRate, r);
+}
+
+double reverbDecayS(const ReverbSettings& r, int sampleRate) {
+    if (!r.enabled()) return 0.0;
+    const std::vector<float> ir = reverbImpulseResponse(r, sampleRate);
+    // Schroeder backward integration of the wet energy (the dry click is left out).
+    const size_t frames = ir.size() / 2;
+    std::vector<double> edc(frames + 1, 0.0);
+    for (size_t i = frames; i-- > 1;) edc[i] = edc[i + 1] + double(ir[2 * i]) * ir[2 * i] + double(ir[2 * i + 1]) * ir[2 * i + 1];
+    size_t start = 1;
+    while (start < frames && edc[start] >= edc[1] * (1.0 - 1e-9)) ++start;  // pre-delay: nothing yet
+    const double e0 = edc[start > 1 ? start - 1 : 1];
+    if (e0 <= 0.0) return 0.0;
+    long t5 = -1, t35 = -1;
+    for (size_t i = start; i < frames; ++i) {
+        const double db = 10.0 * std::log10(std::max(edc[i], 1e-30) / e0);
+        if (t5 < 0 && db <= -5.0) t5 = static_cast<long>(i);
+        if (db <= -35.0) {
+            t35 = static_cast<long>(i);
+            break;
+        }
+    }
+    if (t5 < 0 || t35 <= t5) return static_cast<double>(frames) / sampleRate;
+    return 2.0 * static_cast<double>(t35 - t5) / sampleRate;
+}
+
 }  // namespace fl

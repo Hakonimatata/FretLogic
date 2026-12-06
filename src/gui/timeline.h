@@ -4,6 +4,8 @@
 
 #include <QObject>
 
+class QVariantAnimation;
+
 namespace fl::ui {
 
 class TimelineModel : public QObject {
@@ -29,13 +31,18 @@ public:
     void setPixelsPerSecond(double pps, double anchorTime);  // keeps anchorTime at the same x
     void zoom(double factor, double anchorTime);
     void fitAll();
-    void ensureVisible(double t, bool page);  // page = jump a page when following the playhead
+    // page = following the playhead: when it comes near the right edge the view glides on
+    // (a short animation) so the playhead lands near the left; otherwise a jump.
+    void ensureVisible(double t, bool page);
 
 signals:
     void changed();
 
 private:
     double maxScroll() const;
+    void applyScroll(double s);
+    void stopGlide();
+    QVariantAnimation* glide_ = nullptr;
     double pps_ = 120.0;
     double scroll_ = 0.0;
     double duration_ = 10.0;

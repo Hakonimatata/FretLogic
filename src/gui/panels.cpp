@@ -23,6 +23,7 @@
 #include "guitar/fingering.h"
 #include "gui/controller.h"
 #include "gui/icons.h"
+#include "gui/motion.h"
 #include "gui/theme.h"
 
 namespace fl::ui {
@@ -108,21 +109,6 @@ ProjectPanel::ProjectPanel(Controller* c, QWidget* parent) : QWidget(parent), c_
     file_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     card->addWidget(file_);
 
-    card = addCard(v, tr("Recording"));
-    audio_ = muted();
-    audio_->setMinimumWidth(10);
-    audio_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    card->addWidget(audio_);
-    auto* importBtn = new QPushButton(tr("Import Audio…"));
-    setIcon(importBtn, "import");
-    connect(importBtn, &QPushButton::clicked, this, &ProjectPanel::importRequested);
-    card->addWidget(importBtn);
-    embed_ = new QCheckBox(tr("Store audio in the project"));
-    embed_->setToolTip(tr("Off: the project references the audio file next to it (small project files).\n"
-                          "On: the audio is copied into the .fretlogic file (portable, larger)."));
-    connect(embed_, &QCheckBox::toggled, this, [this](bool on) { c_->setEmbedAudio(on); });
-    card->addWidget(embed_);
-
     card = addCard(v, tr("Transcription"));
     auto* f2 = form();
     mode_ = new QComboBox;
@@ -183,7 +169,7 @@ ProjectPanel::ProjectPanel(Controller* c, QWidget* parent) : QWidget(parent), c_
     advanced_->setLayout(f3);
     advanced_->setVisible(false);
     connect(advancedToggle_, &QPushButton::toggled, this, [this](bool on) {
-        advanced_->setVisible(on);
+        motion::reveal(advanced_, on);
         setIcon(advancedToggle_, on ? "chevron-down" : "chevron-right");
     });
     onset_ = new QDoubleSpinBox;
@@ -229,12 +215,16 @@ ProjectPanel::ProjectPanel(Controller* c, QWidget* parent) : QWidget(parent), c_
     setIcon(analyze_, "analyze");
     analyze_->setObjectName("primary");
     analyze_->setMinimumHeight(30);
-    connect(analyze_, &QPushButton::clicked, this, [this] { c_->analyze(); });
+    analyze_->setToolTip(tr("Transcribes what is selected in the timeline: the loop range in the selected lane,\n"
+                            "else the selected clip or lane, else the whole recording (muted and reference\n"
+                            "lanes left out). Notes you edited are kept."));
+    connect(analyze_, &QPushButton::clicked, this, [this] { c_->analyzeSelection(); });
     card->addWidget(analyze_);
     auto* row = new QHBoxLayout;
-    analyzeLoop_ = new QPushButton(tr("Analyze Loop"));
-    analyzeLoop_->setToolTip(tr("Re-transcribe only the loop range; edited notes elsewhere are kept."));
-    connect(analyzeLoop_, &QPushButton::clicked, this, [this] { c_->analyze(c_->loopRange()); });
+    analyzeLoop_ = new QPushButton(tr("Whole Recording"));
+    analyzeLoop_->setToolTip(tr("Transcribe the whole recording (every lane that is not muted or reference only),\n"
+                                "whatever is selected (Ctrl+R)."));
+    connect(analyzeLoop_, &QPushButton::clicked, this, [this] { c_->analyze(); });
     row->addWidget(analyzeLoop_);
     cancel_ = new QPushButton(tr("Cancel"));
     setIcon(cancel_, "cancel");
@@ -285,6 +275,9 @@ ProjectPanel::ProjectPanel(Controller* c, QWidget* parent) : QWidget(parent), c_
     connect(detect_, &QPushButton::clicked, this, &ProjectPanel::detectInstrument);
     card->addWidget(detect_);
 
+    // Tempo, grid and fingering: set once per song, so they live here in the recipe.
+    v->addWidget(new TempoPanel(c_, this, true));
+
     card = addCard(v, tr("Note confidence"));
     auto* legend = muted();
     legend->setTextFormat(Qt::RichText);
@@ -322,6 +315,7 @@ ProjectPanel::ProjectPanel(Controller* c, QWidget* parent) : QWidget(parent), c_
 
     connect(c_, &Controller::projectChanged, this, &ProjectPanel::refresh);
     connect(c_, &Controller::audioChanged, this, &ProjectPanel::refresh);
+    connect(c_, &Controller::clipSelectionChanged, this, &ProjectPanel::refresh);
     connect(c_, &Controller::fileChanged, this, &ProjectPanel::refresh);
     connect(c_, &Controller::playbackSettingsChanged, this, &ProjectPanel::refresh);
     connect(c_, &Controller::analysisStarted, this, [this] {
@@ -340,37 +334,31 @@ ProjectPanel::ProjectPanel(Controller* c, QWidget* parent) : QWidget(parent), c_
 
 void ProjectPanel::refresh() {
     const Project& p = c_->project();
-    const QSignalBlocker b1(title_), b2(embed_), b3(tuning_), b4(frets_), b5(capo_), b6(mode_), b7(onset_), b8(frame_),
+    const QSignalBlocker b1(title_), b3(tuning_), b4(frets_), b5(capo_), b6(mode_), b7(onset_), b8(frame_),
         b9(minNote_), b10(tempo_), b11(techniques_), b12(confidence_);
     if (!title_->hasFocus()) title_->setText(QString::fromStdString(p.title));
-    // Tuning and capo come after the analysis: changing them keeps every note's pitch and
-    // finds new strings and frets, so they can be set (or suggested) once the notes are in.
-    const bool hasNotes = !p.notes.empty();
+    // Changing tuning or capo keeps every note's pitch and finds new strings and frets, so they
+    // can be set (or suggested) once the notes are in: analysed, imported or drawn.
+    const bool hasNotes = p.notes.size() >= 3;
     instrumentHint_->setText(hasNotes ? tr("Changing these keeps every note's pitch and re-fingers the tab.")
-                                      : tr("Set them now if you know them, or analyze first and let FretLogic "
-                                           "suggest them from the notes."));
+                                      : tr("Set them now if you know them, or let FretLogic suggest them from the notes: "
+                                           "analyze a recording, import MIDI or draw notes in the piano roll."));
     detect_->setEnabled(hasNotes && !c_->analysisRunning());
-    detect_->setToolTip(hasNotes ? tr("Ranks the tunings and capo positions by how naturally the transcribed notes\n"
+    detect_->setToolTip(hasNotes ? tr("Ranks the tunings and capo positions by how naturally the notes\n"
                                       "lie on the neck in each (little hand movement, open strings).\n"
                                       "The tuning is usually right; the capo is a guess when several fit.")
-                                 : tr("Analyze the recording first: the suggestion is based on the notes."));
+                                 : tr("Needs a few notes first: analyze a recording, import MIDI or\n"
+                                      "draw notes in the piano roll (below the tuning is fine)."));
     file_->setText(c_->filePath() ? QString::fromStdWString(c_->filePath()->wstring()) : tr("Not saved yet"));
     if (p.audio) {
+        // The recording itself lives in the timeline now; a line here tells what it is.
         const QString name = QString::fromStdWString(utf8ToPath(p.audio->path).filename().wstring());
-        QString info = QString("%1\n%2 Hz · %3 ch · %4:%5")
+        QString info = tr("Recording: %1 · %2:%3")
                            .arg(name)
-                           .arg(p.audio->sampleRate)
-                           .arg(p.audio->channels)
                            .arg(static_cast<int>(p.audio->durationS) / 60)
                            .arg(static_cast<int>(p.audio->durationS) % 60, 2, 10, QChar('0'));
         if (c_->audioMissing()) info += tr("\nFile not found — use File › Relink Audio");
-        audio_->setText(info);
-        embed_->setEnabled(true);
-        embed_->setChecked(p.audio->embedded);
-    } else {
-        audio_->setText(tr("No recording. Import a WAV, FLAC or MP3 file — or write tab by hand."));
-        embed_->setEnabled(false);
-        embed_->setChecked(false);
+        file_->setText(file_->text() + "\n" + info);
     }
     int ti = -1;
     for (size_t i = 0; i < presetTunings().size(); ++i)
@@ -401,7 +389,8 @@ void ProjectPanel::refresh() {
     tempo_->setChecked(p.settings.analysis.estimateTempo);
     const bool running = c_->analysisRunning();
     analyze_->setEnabled(c_->hasAudio() && !running);
-    analyzeLoop_->setEnabled(c_->hasAudio() && !running && c_->loopRange().has_value());
+    analyze_->setText(c_->selectionScopeText());
+    analyzeLoop_->setEnabled(c_->hasAudio() && !running && c_->selectionScopeText() != tr("Analyze Recording"));
     cancel_->setEnabled(running);
     progress_->setVisible(running || progress_->value() > 0);
     if (!running && p.analysis.analyzed && analysisInfo_->text().isEmpty())
@@ -417,9 +406,9 @@ void ProjectPanel::applyConfidence() {
 
 // ------------------------------------------------------------------ TempoPanel
 
-TempoPanel::TempoPanel(Controller* c, QWidget* parent) : QWidget(parent), c_(c) {
+TempoPanel::TempoPanel(Controller* c, QWidget* parent, bool embedded) : QWidget(parent), c_(c) {
     auto* v = new QVBoxLayout(this);
-    v->setContentsMargins(10, 10, 10, 10);
+    v->setContentsMargins(embedded ? 0 : 10, embedded ? 0 : 10, embedded ? 0 : 10, embedded ? 0 : 10);
     v->setSpacing(10);
     QVBoxLayout* card = addCard(v, tr("Tempo & grid"));
     auto* f = form();
@@ -585,7 +574,7 @@ TempoPanel::TempoPanel(Controller* c, QWidget* parent) : QWidget(parent), c_(c) 
         c_->edit(tr("Unlock all"), [&](Project& p) { setLocked(p, all, false); });
     });
     card->addWidget(unlock);
-    v->addStretch(1);  // cards keep their height; spare room goes below them
+    if (!embedded) v->addStretch(1);  // cards keep their height; spare room goes below them
 
     connect(c_, &Controller::projectChanged, this, &TempoPanel::refresh);
     refresh();
@@ -615,13 +604,15 @@ void TempoPanel::refresh() {
 void ProjectPanel::detectInstrument() {
     const Project& p = c_->project();
     QMenu menu(this);
-    if (p.notes.size() < 8) {
-        menu.addAction(tr("Analyze a recording first"))->setEnabled(false);
+    if (p.notes.size() < 3) {
+        menu.addAction(tr("Add a few notes first"))->setEnabled(false);
         menu.exec(detect_->mapToGlobal(QPoint(0, detect_->height())));
         return;
     }
     const auto list = guessInstrument(p.notes, p.instrument, weightsFor(p.settings.fingering, p.settings.targetPosition));
     if (list.empty()) menu.addAction(tr("No tuning fits these notes"))->setEnabled(false);
+    else if (p.notes.size() < 12)
+        menu.addAction(tr("Only %n note(s): a rough guess", nullptr, static_cast<int>(p.notes.size())))->setEnabled(false);
     for (size_t i = 0; i < list.size() && i < 5; ++i) {
         const InstrumentGuess g = list[i];
         QString text = QString::fromStdString(g.tuning.name) + "  ·  " +

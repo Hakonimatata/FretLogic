@@ -68,6 +68,10 @@ struct TabNote {
     Technique technique = Technique::None;
     int bendSemitones = 0;   // Technique::Bend: 1 = half, 2 = full
     bool letRing = false;
+    bool muted = false;      // shown grey; not played and not exported (Shift+right-click, M)
+    // The audio lane the analysis found it in (tinted with the lane's colour); -1 = the whole
+    // mix, or a note that was drawn, typed or imported.
+    int sourceLane = -1;
 
     Tick endTick() const { return startTick + durationTicks; }
     bool operator==(const TabNote&) const = default;

@@ -35,9 +35,19 @@ PageView::PageView(Controller* c, TabEditor* editor, QWidget* parent) : QWidget(
         if (isVisible()) showTick(t);
     });
     connect(c_, &Controller::positionChanged, this, [this](double s) {
-        update();
+        // Repaint only the line (system) the playhead is in and the one it was in: that is
+        // where the playhead and the sounding notes are. A whole-page repaint on every tick
+        // took 25-40 ms and kept the GUI thread busy during playback.
+        const auto pos = layout_ ? layout_->position(c_->project().tempoMap.secondsToTicks(s)) : std::nullopt;
+        QRect sys;
+        if (pos)
+            sys = QRectF(toWidget(pos->page, 0, pos->top - 12), toWidget(pos->page, TabLayout::kPageW, pos->bottom + 4))
+                      .toAlignedRect()
+                      .adjusted(-6, -6, 6, 6);
+        if (sys.isNull() || lastSysRect_.isNull()) update();
+        else update(QRegion(sys) + QRegion(lastSysRect_));
+        lastSysRect_ = sys;
         if (!follow_ || !c_->isPlaying() || !layout_ || !isVisible()) return;
-        const auto pos = layout_->position(c_->project().tempoMap.secondsToTicks(s));
         if (!pos) return;
         if (pos->page != lastPlayPage_ || std::abs(pos->top - lastPlayTop_) > 0.1) {
             lastPlayPage_ = pos->page;
@@ -185,10 +195,12 @@ void PageView::paintEvent(QPaintEvent* ev) {
     const bool playing = c_->isPlaying();
     st.noteInk = [&](const TabNote& n) {
         if (sel.count(n.id)) return paper_ ? QColor(0, 0, 0) : pal.onAccent;
+        if (n.muted) return paper_ ? QColor(180, 180, 180) : pal.textFaint;  // muted: grey, not printed
         if (n.source != NoteSource::Detected) return paper_ ? QColor(30, 90, 170) : pal.edited;
-        if (n.confidence >= 0.85) return st.ink;
+        // Notes analysed from a lane (1+) take a shade of its colour (on screen; PDF export is plain).
+        if (n.confidence >= 0.85) return laneTint(st.ink, n.sourceLane, paper_ ? 0.6 : 0.55);
         const QColor c = confidenceColor(n.confidence);
-        return paper_ ? c.darker(140) : c;
+        return laneTint(paper_ ? c.darker(140) : c, n.sourceLane, 0.45);
     };
     st.noteHighlight = [&](const TabNote& n) {
         if (sel.count(n.id)) return pal.accent;
@@ -262,7 +274,7 @@ void PageView::paintEvent(QPaintEvent* ev) {
         p.setFont(uiFont(10));
         const QRectF r = pageRect(0);
         p.drawText(QRectF(r.left(), r.top() + 60 * pxPerMm(), r.width(), 30), Qt::AlignCenter,
-                   tr("Empty page - click on a staff line and type fret numbers, or analyze a recording."));
+                   tr("Empty page - click on a staff line and type fret numbers, draw notes in the Piano Roll, or analyze a recording."));
     }
 }
 

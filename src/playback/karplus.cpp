@@ -6,6 +6,7 @@
 #include <random>
 
 #include "core/pitch.h"
+#include "playback/envelope_shape.h"
 #include "playback/humanize.h"
 
 namespace fl {
@@ -64,6 +65,20 @@ Loop loopCoefficients(double period, double b) {
     }
     const double f = 0.5 * (lo + hi);
     return {n, (1 - b) * (1 - f), (1 - b) * f + b * (1 - f), b * f};
+}
+
+// The excitation is normalised to its peak, so the noisier pick/nail excitation carries
+// less energy into the string: without this, Attack 1 was 7-10 dB quieter than Attack 0.35
+// over the whole note (and Attack 0 about 3 dB louder). Measured level of the held note
+// (100-500 ms, five pitches, the four synth guitars averaged) against Attack; the gain
+// undoes it so Attack changes the pluck, not the volume.
+double attackLevelDb(double attack) {
+    static constexpr double a[] = {0.0, 0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 1.0};
+    static constexpr double db[] = {2.78, 2.09, 1.33, 0.0, -1.55, -3.39, -5.53, -8.53};
+    attack = std::clamp(attack, 0.0, 1.0);
+    for (int i = 1; i < 8; ++i)
+        if (attack <= a[i]) return db[i - 1] + (db[i] - db[i - 1]) * (attack - a[i - 1]) / (a[i] - a[i - 1]);
+    return db[7];
 }
 
 // Per-period gain giving -60 dB of the fundamental after t60 seconds.
@@ -190,7 +205,7 @@ std::vector<float> KarplusStrongGuitar::renderNote(const PerformanceNote& note, 
     t60 *= std::clamp(ts.sustain, 0.3, 2.0) * (1.0 + 0.1 * var * jitter(rng));
     brightness += 0.12 * (0.7 - velocity) - 0.09 * tone - 0.04 * (attack - 0.35) + 0.02 * var * jitter(rng);
     brightness = std::clamp(brightness, 0.03, 0.5);
-    double release = p.releaseS;
+    double release = p.releaseS * std::clamp(ts.release, 0.25, 4.0);
     if (note.articulation == Articulation::PalmMuted) {
         t60 = std::min(t60, 0.35);
         brightness = 0.5;
@@ -244,7 +259,10 @@ std::vector<float> KarplusStrongGuitar::renderNote(const PerformanceNote& note, 
     const double lp = std::min(baseLp * std::pow(2.0, 1.3 * tone), 0.45 * sr);
     if (lp < 0.45 * sr) Biquad::lowpass(lp, sr).process(out);
     if (tone < -0.3) Biquad::lowpass(std::min(lp * 1.4, 0.45 * sr), sr).process(out);  // extra roll-off: round
-    const double g = p.gain * (0.12 + 0.88 * std::pow(velocity, 1.3)) * (tone < 0 ? 1.0 - 0.15 * tone : 1.0);
+    // Attack shapes the first 150 ms the same way as on the sampled guitars (envelope_shape.h).
+    if (note.articulation != Articulation::Muted) applyAttack(out, sr, attack);
+    const double g = p.gain * (0.12 + 0.88 * std::pow(velocity, 1.3)) * (tone < 0 ? 1.0 - 0.15 * tone : 1.0) *
+                     std::pow(10.0, -attackLevelDb(attack) / 20.0);
     std::vector<float> result(out.size());
     const double k = 1.0 + 6.0 * p.drive;
     for (size_t i = 0; i < out.size(); ++i) {

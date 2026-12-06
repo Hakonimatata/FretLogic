@@ -31,6 +31,8 @@ struct TrackState {
     float gain = 1.f;
     bool muted = false;
     bool soloed = false;
+    // Loudest sample this track put into the mix (after gain) since the last takePeak().
+    mutable float peak = 0.f;
 };
 
 class Transport {
@@ -47,6 +49,9 @@ public:
     void setGain(const std::string& name, float gain);
     void setMuted(const std::string& name, bool muted);
     void setSoloed(const std::string& name, bool soloed);
+    // Level meter: the loudest sample the track put into the mix since the last call, then
+    // reset (0 while stopped, muted or not heard because another track is soloed).
+    float takePeak(const std::string& name);
 
     // Length of the material (longest track, or an explicit override).
     size_t lengthFrames() const;

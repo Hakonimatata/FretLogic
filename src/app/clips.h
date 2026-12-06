@@ -34,9 +34,18 @@ std::optional<std::string> splitClip(Project& p, const std::string& id, double a
 // Splits every clip under `atS` (in `lane` only, if given). Returns the number split.
 int splitAt(Project& p, double atS, std::optional<int> lane = std::nullopt);
 bool removeClip(Project& p, const std::string& id);
-// Moves a clip (start clamped to >= 0, lane to >= 0).
+// Clips never overlap on a lane: one dragged against another stops flush against it.
+// The start nearest `desiredS` where a clip of `lengthS` fits in `lane` without overlapping
+// the other clips there (clip `id` itself is ignored). Never below 0; past the last clip
+// there is always room, so a clip dragged far enough jumps over the one in its way.
+double freeClipStart(const Project& p, const std::string& id, int lane, double desiredS, double lengthS);
+// How far clip `id` may be trimmed on its lane: from the end of the clip before it (or 0)
+// to the start of the clip after it (or infinity). An existing overlap is not forced apart.
+std::pair<double, double> clipRoom(const Project& p, const std::string& id);
+// Moves a clip (lane clamped to >= 0) to the free start nearest startS (freeClipStart).
 bool moveClip(Project& p, const std::string& id, double startS, int lane);
-// New timeline start and end; the source offset follows, clamped to the source.
+// New timeline start and end; the source offset follows, clamped to the source and to the
+// neighbouring clips on the lane (clipRoom).
 bool trimClip(Project& p, const std::string& id, double startS, double endS);
 bool setClipMuted(Project& p, const std::string& id, bool muted);
 bool setClipGain(Project& p, const std::string& id, double gain);
@@ -45,6 +54,35 @@ bool setClipGain(Project& p, const std::string& id, double gain);
 int cutRange(Project& p, double fromS, double toS, std::optional<int> lane = std::nullopt);
 // The lane below the lowest used one (where a new layer goes).
 int nextFreeLane(const Project& p);
+
+// ---- lanes (channels)
+// The settings of a lane (defaults for a lane without an entry).
+LaneSettings laneSettings(const Project& p, int lane);
+void setLaneSettings(Project& p, int lane, const LaneSettings& s);
+// Display name: the lane's own name, else "Recording" (lane 0) or "Lane N".
+std::string laneName(const Project& p, int lane);
+// The clips as heard: lane volume multiplied into each clip's gain, clips on a muted lane muted.
+std::vector<AudioClip> audibleClips(const Project& p);
+
+// What an analysis listens to.
+struct AnalysisScope {
+    enum class Kind {
+        Mix,   // every lane that is not muted or reference only (Analysis › Analyze Recording)
+        Lane,  // one lane (its clips, also when the lane is muted or a reference)
+        Clip,  // one clip
+    };
+    Kind kind = Kind::Mix;
+    int lane = 0;
+    std::string clip;
+};
+// The clips of a scope with lane volumes applied; for Lane and Clip at full lane volume and
+// unmuted (you asked for exactly that audio). Muted clips are left out.
+std::vector<AudioClip> scopeClips(const Project& p, const AnalysisScope& scope);
+// The time span the scope's clips cover; nullopt when it has none.
+std::optional<std::pair<double, double>> scopeSpan(const Project& p, const AnalysisScope& scope);
+// The lane an analysis of the scope tags its notes with (-1 for the mix, unless all of it
+// is on one lane).
+int scopeLane(const Project& p, const AnalysisScope& scope);
 
 enum class TakeMode {
     Layer,      // on a new lane under the others

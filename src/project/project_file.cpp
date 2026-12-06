@@ -89,6 +89,8 @@ QJsonObject noteToJson(const TabNote& n) {
     if (n.technique != Technique::None) o["technique"] = toString(n.technique);
     if (n.bendSemitones) o["bendSemitones"] = n.bendSemitones;
     if (n.letRing) o["letRing"] = true;
+    if (n.muted) o["muted"] = true;
+    if (n.sourceLane >= 0) o["sourceLane"] = n.sourceLane;
     return o;
 }
 
@@ -123,6 +125,7 @@ QJsonObject projectObject(const Project& p) {
                    {"estimatedBpm", p.analysis.estimatedBpm},
                    {"tempoConfidence", p.analysis.tempoConfidence}};
     if (p.analysis.range) an["range"] = QJsonArray{p.analysis.range->first, p.analysis.range->second};
+    an["tempoFromSections"] = p.analysis.tempoFromSections;
     QJsonArray tracked;
     for (double b : p.analysis.trackedBeats) tracked.append(b);
     an["trackedBeats"] = tracked;
@@ -148,6 +151,12 @@ QJsonObject projectObject(const Project& p) {
         o["takes"] = takes;
     }
     if (p.clipsEdited) o["clipsEdited"] = true;
+    if (!p.lanes.empty()) {
+        QJsonArray lanes;
+        for (const LaneSettings& l : p.lanes)
+            lanes.append(QJsonObject{{"name", qs(l.name)}, {"gain", l.gain}, {"muted", l.muted}, {"reference", l.reference}});
+        o["lanes"] = lanes;
+    }
     if (!p.clips.empty()) {
         QJsonArray clips;
         for (const AudioClip& c : p.clips)
@@ -234,6 +243,10 @@ Project projectFromObject(const QJsonObject& o) {
         if (r.size() == 2) p.analysis.range = std::make_pair(r[0].toDouble(), r[1].toDouble());
     }
     for (const auto& b : info.value("trackedBeats").toArray()) p.analysis.trackedBeats.push_back(b.toDouble());
+    // Older files: an analysed tempo whose last analysis was a section came from sections.
+    p.analysis.tempoFromSections = info.contains("tempoFromSections")
+                                       ? info.value("tempoFromSections").toBool()
+                                       : p.analysis.range.has_value();
 
     if (o.value("audio").isObject()) {
         const QJsonObject a = o.value("audio").toObject();
@@ -259,6 +272,15 @@ Project projectFromObject(const QJsonObject& o) {
         take.ref.durationS = t.value("durationS").toDouble();
         if (take.id.empty() || take.ref.path.empty()) fail("Take without an id or a path");
         p.takes.push_back(take);
+    }
+    for (const auto& v : o.value("lanes").toArray()) {
+        const QJsonObject l = v.toObject();
+        LaneSettings s;
+        s.name = ss(l.value("name"));
+        s.gain = std::clamp(l.value("gain").toDouble(1.0), 0.0, 4.0);
+        s.muted = l.value("muted").toBool();
+        s.reference = l.value("reference").toBool();
+        if (p.lanes.size() < 64) p.lanes.push_back(s);
     }
     p.clipsEdited = o.value("clipsEdited").toBool() || o.value("clips").toArray().size() > 0;
     for (const auto& v : o.value("clips").toArray()) {
@@ -324,6 +346,8 @@ Project projectFromObject(const QJsonObject& o) {
         }
         n.bendSemitones = std::clamp(j.value("bendSemitones").toInt(0), 0, 3);
         n.letRing = j.value("letRing").toBool();
+        n.muted = j.value("muted").toBool();
+        n.sourceLane = std::clamp(j.value("sourceLane").toInt(-1), -1, 63);
         if (n.id.empty() || n.durationTicks <= 0 || n.startTick < 0) fail("Invalid note timing");
         if (!p.instrument.isValid(n.position) || p.instrument.pitchAt(n.position) != n.pitch)
             fail("Note " + n.id + " has a string/fret that does not match its pitch");

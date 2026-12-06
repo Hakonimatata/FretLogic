@@ -10,6 +10,7 @@ _out/results.json.
                (what the app would deliver with the model and no Basic Pitch clean-up)
   guitab       raw / full  (string/fret from the model at level raw)
   guitab+viterbi raw: guitab's notes with the positions removed, fingered by our optimiser
+  muscriptor_<size>[_gtr] raw / quant / full  (muscriptor/run.py; _gtr = decoding limited to guitars)
 
 Build first (.\\build.cmd), run the models (see README.md), then:
     uv run --no-project python research/model_eval/evaluate.py
@@ -25,6 +26,8 @@ ROOT = HERE.parents[1]
 BUILD = ROOT / "build"
 NOTES = HERE / "_out" / "notes"
 TUNED_ON = {"army_dreamers", "loneliness"}  # songs the clean-up rules were tuned on
+# MuScriptor variants (muscriptor/run.py) are picked up from their folders.
+MODELS = ("xavriley", "guitab") + tuple(sorted(p.name for p in NOTES.glob("muscriptor*") if p.is_dir()))
 
 F1 = re.compile(r"^notes F1 ([\d.]+) \(P ([\d.]+), R ([\d.]+); (\d+) matched / (\d+) predicted / (\d+) reference")
 POS = re.compile(r"^string/fret agreement on matched notes: ([\d.]+)")
@@ -67,7 +70,7 @@ def main():
         res["basic_pitch/raw"] = bench(song, "--notes-level", "raw")
         res["basic_pitch/quant"] = bench(song, "--notes-level", "quant")
         res["basic_pitch/full"] = bench(song)
-        for model in ("xavriley", "guitab"):
+        for model in MODELS:
             csv = NOTES / model / f"{song}.csv"
             if not csv.exists():
                 continue
@@ -83,6 +86,7 @@ def main():
 
     rows = ["basic_pitch/raw", "basic_pitch/quant", "basic_pitch/full", "xavriley/raw", "xavriley/quant", "xavriley/full", "guitab/raw",
             "guitab/quant", "guitab/full", "guitab+viterbi/raw"]
+    rows += [f"{m}/{lvl}" for m in MODELS[2:] for lvl in ("raw", "quant", "full")]
     print("\n| song | model / level | P | R | F1 | string/fret | bar lines |")
     print("|---|---|---|---|---|---|---|")
     for song in songs:

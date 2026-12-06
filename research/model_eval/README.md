@@ -11,6 +11,7 @@ Gitignored folders: `_ext/` (cloned code), `_weights/` (checkpoints), `_data/` (
 |---|---|---|---|
 | xavriley guitar model (`guitar-gaps.pth`, 99 MB) | [hf_midi_transcription](https://github.com/xavriley/hf_midi_transcription) @ `96f6797`, MIT | MIT | GAPS (classical guitar) |
 | guitab E25 (24.8 MB) | [DanieleMorotti/guitab](https://github.com/DanieleMorotti/guitab) @ `b2537dc`, MIT | CC BY-NC-SA 4.0 | GuitarSet players 00-03, GAPS, SynthTab, private data |
+| MuScriptor small / medium (412 MB / 1.2 GB) | [muscriptor](https://github.com/muscriptor/muscriptor) 0.4.0 (PyPI), MIT | CC BY-NC 4.0, gated: accept the terms on Hugging Face | Multi-instrument (MuScriptor paper, arXiv 2607.08168) |
 
 ## Setup (once)
 
@@ -26,6 +27,10 @@ uv venv .venv --python 3.11
 uv pip install --python .venv/Scripts/python.exe -r requirements.txt
 uv pip install --python .venv/Scripts/python.exe -e . --no-deps
 cd ../../../..
+
+# MuScriptor: accept the terms on huggingface.co/MuScriptor/muscriptor-small (and -medium) with
+# your own account, log in once (the token stays in your Hugging Face cache), then
+cd research/model_eval/muscriptor && uv sync --python 3.12 && uvx hf auth login && cd ../../..
 ```
 
 ## Benchmark songs
@@ -36,6 +41,7 @@ From the repo root, after `.\build.cmd` and `sh benchmark/fetch_media.sh`:
 uv run --no-project --with soundfile --with numpy python research/model_eval/prep_clips.py
 (cd research/model_eval/xavriley && PYTHONUTF8=1 HF_HOME=../_weights/hf uv run python run.py)
 research/model_eval/_ext/guitab/.venv/Scripts/python.exe research/model_eval/guitab_run.py
+(cd research/model_eval/muscriptor && uv run python run.py small && uv run python run.py medium)
 uv run --no-project python research/model_eval/evaluate.py      # table + _out/results.json
 ```
 

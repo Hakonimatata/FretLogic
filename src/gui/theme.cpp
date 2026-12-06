@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "gui/icons.h"
+#include "gui/motion.h"
 
 namespace fl::ui {
 
@@ -459,6 +460,31 @@ QFrame#hline { background: @border@; max-height: 1px; border: none; }
 QScrollArea#pageScroll { background: @pageBackdrop@; }
 QFrame#suggestBar { background: @accent36@; border-bottom: 1px solid @accent115@; }
 QFrame#suggestBar QLabel { background: transparent; }
+QToolBar#editorBar { background: @panel@; border: none; border-top: 1px solid @border@; border-bottom: 1px solid @border@;
+    padding: 2px 6px; spacing: 1px; }
+QToolBar#editorBar QToolButton { padding: 3px 4px; }
+QSplitter#editorSplit::handle { background: @strong@; border-top: 2px solid @window@; border-bottom: 2px solid @window@; }
+QSplitter#editorSplit::handle:hover { background: @accent@; }
+QFrame#vline { background: @border@; border: none; }
+QLabel#hearing { font-weight: 600; color: @info@; }
+QLabel#hearing[tab="true"] { color: @accent@; }
+QLabel#subsection { color: @faint@; font-size: 7pt; font-weight: 700; letter-spacing: 1px; padding-top: 4px; }
+QLabel#pluginTitle { color: @text@; font-size: 8.5pt; font-weight: 800; letter-spacing: 2px; background: transparent; }
+QLabel#pluginSub { color: @muted@; font-size: 7pt; background: transparent; }
+QComboBox#lcdCombo { background: @lcd@; color: @accent@; font-family: "Consolas"; font-size: 8.5pt;
+    border: 1px solid @strong@; border-radius: 4px; padding: 2px 20px 2px 6px; min-height: 16px; }
+QComboBox#lcdCombo::drop-down { width: 16px; }
+QToolButton#stepper { color: @muted@; font-size: 12pt; font-weight: 700; padding: 0px 3px; border-radius: 4px; }
+QToolButton#stepper:hover { color: @accent@; background: @raised@; }
+QPushButton#channelName { background: transparent; border: 1px solid transparent; border-radius: 4px; color: @text@;
+    font-weight: 600; padding: 2px 6px; text-align: left; }
+QPushButton#channelName:hover { background: @raised@; }
+QPushButton#channelName:checked { background: @accent36@; border-color: @accent115@; color: @accent@; }
+QToolButton#muteButton, QToolButton#soloButton { font-weight: 700; font-size: 7.5pt; padding: 1px 0px; }
+QToolButton#muteButton:checked { background: @record@; border-color: @record@; color: #ffffff; }
+QToolButton#soloButton:checked { background: @info@; border-color: @info@; color: #ffffff; }
+QLabel#dbReadout { color: @muted@; font-family: "Consolas"; font-size: 8pt; }
+QLabel#mixHint { color: @faint@; font-size: 7pt; }
 )";
     const QColor groove = c.dark ? c.raised : c.border;
     const QColor scroll = c.dark ? c.raisedHover : c.borderStrong;
@@ -487,6 +513,8 @@ QFrame#suggestBar QLabel { background: transparent; }
         {"@groove@", groove.name()},
         {"@scroll@", scroll.name()},
         {"@pageBackdrop@", c.backdrop.name()},
+        {"@info@", c.info.name()},
+        {"@lcd@", (c.dark ? c.window.darker(125) : c.surface).name()},
     };
     for (const auto& [k, v] : tokens) qss.replace(k, v);
     qss.replace("@IMG@", uiImageDir());
@@ -512,9 +540,22 @@ void applyTheme(QApplication& app) {
     installWheelGuard(app);
     current() = themePalette(QSettings().value("ui/theme", kDefaultTheme).toString());
     applyCurrentTheme(app);
+    applyMotionEffects();
+}
+
+void applyMotionEffects() {
+    // Menus and combo lists fold out, tooltips fade (Qt's own popup effects).
+    const bool on = motion::enabled();
+    for (Qt::UIEffect e : {Qt::UI_AnimateMenu, Qt::UI_FadeMenu, Qt::UI_AnimateCombo, Qt::UI_AnimateTooltip,
+                           Qt::UI_FadeTooltip})
+        QApplication::setEffectEnabled(e, on);
 }
 
 void setTheme(QApplication& app, const QString& name) {
+    // The new colours fade in over the old ones.
+    for (QWidget* w : QApplication::topLevelWidgets())
+        if (w->isVisible() && !w->isMinimized() && (w->windowType() == Qt::Window || w->windowType() == Qt::Dialog))
+            motion::crossfade(w, 320);
     current() = themePalette(name);
     QSettings().setValue("ui/theme", current().name);
     applyCurrentTheme(app);
@@ -533,6 +574,29 @@ QColor confidenceColor(double c) {
     };
     if (c < 0.5) return mix(p.lowConfidence, p.midConfidence, (c - 0.3) / 0.2);
     return mix(p.midConfidence, p.success, (c - 0.6) / 0.25);
+}
+
+}  // namespace fl::ui
+
+namespace fl::ui {
+
+QColor laneColor(int lane) {
+    const Palette& p = colors();
+    if (lane <= 0) return p.waveform;
+    // Hues away from the accent (amber), the confidence colours and the loop blue.
+    static constexpr int kHues[] = {285, 160, 330, 45, 250, 110};
+    const int hue = kHues[(lane - 1) % 6];
+    return QColor::fromHsl(hue, p.dark ? 150 : 170, p.dark ? 150 : 110);
+}
+
+QColor laneTint(const QColor& base, int lane, double amount) {
+    if (lane < 1) return base;
+    const QColor c = laneColor(lane);
+    const float t = static_cast<float>(std::clamp(amount, 0.0, 1.0));
+    QColor out = QColor::fromRgbF(base.redF() + (c.redF() - base.redF()) * t, base.greenF() + (c.greenF() - base.greenF()) * t,
+                                  base.blueF() + (c.blueF() - base.blueF()) * t);
+    out.setAlpha(base.alpha());
+    return out;
 }
 
 }  // namespace fl::ui

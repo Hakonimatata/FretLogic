@@ -117,6 +117,31 @@ void drawGlyph(QPainter& p, const QString& name, double s, const QColor& fg) {
             p.drawPolyline(QPolygonF({{16, 6.5}, {18.5, 9}, {21, 6.5}}));
             p.drawPolyline(QPolygonF({{16, 17.5}, {18.5, 15}, {21, 17.5}}));
         }
+    } else if (name == "velocity") {
+        // Velocity lane: stems with round heads at different heights (FL Studio's event editor).
+        const double xs[] = {5, 10, 15, 20}, ys[] = {12, 6, 15, 9};
+        p.drawLine(QPointF(3, 20.5), QPointF(22, 20.5));
+        for (int i = 0; i < 4; ++i) {
+            p.drawLine(QPointF(xs[i], 20.5), QPointF(xs[i], ys[i]));
+            p.setBrush(fg);
+            p.drawEllipse(QPointF(xs[i], ys[i]), 1.8, 1.8);
+            p.setBrush(Qt::NoBrush);
+        }
+    } else if (name == "return") {
+        // Return to start on stop: an arrow curving back to a start line.
+        p.drawLine(QPointF(5, 5), QPointF(5, 19));
+        QPainterPath arc;
+        arc.moveTo(19, 16);
+        arc.cubicTo(19, 7, 12, 6.5, 9.5, 10.5);
+        p.drawPath(arc);
+        p.drawPolyline(QPolygonF({{9, 6.5}, {9.2, 10.8}, {13.2, 11.2}}));
+    } else if (name == "panel-left" || name == "panel-right") {
+        p.drawRoundedRect(QRectF(3.5, 5, 17, 14), 2, 2);
+        const double x = name == "panel-left" ? 9 : 15;
+        p.drawLine(QPointF(x, 5), QPointF(x, 19));
+        p.setPen(Qt::NoPen);
+        p.setBrush(fg);
+        p.drawRect(name == "panel-left" ? QRectF(3.5, 5, 5.5, 14) : QRectF(15, 5, 5.5, 14));
     } else if (name == "expand") {
         // Maximise the editor: corners pushed outwards.
         p.drawPolyline(QPolygonF({{4, 9}, {4, 4}, {9, 4}}));

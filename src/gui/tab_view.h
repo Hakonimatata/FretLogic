@@ -2,6 +2,8 @@
 
 #include <QWidget>
 #include <optional>
+#include <string>
+#include <unordered_set>
 
 #include "app/editing.h"
 #include "core/notes.h"
@@ -81,6 +83,7 @@ private:
     IdSet rubberBase_;        // the selection when a Ctrl/Shift rectangle started
     double panScrollS_ = 0;
     double lastPlayheadX_ = -1;
+    std::unordered_set<std::string> sounding_;  // notes drawn as sounding (partial repaints while playing)
 };
 
 }  // namespace fl::ui

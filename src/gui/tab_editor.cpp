@@ -209,6 +209,12 @@ void TabEditor::setTechnique(Technique t) {
     editSelection(tr(names[static_cast<int>(t)]), [t](Project& p, const IdSet& ids) { fl::setTechnique(p, ids, t); });
 }
 
+void TabEditor::toggleMute() {
+    bool muted = false;
+    editSelection(tr("Mute notes"), [&muted](Project& p, const IdSet& ids) { muted = fl::toggleMuted(p, ids); });
+    if (!c_->selection().empty()) emit hint(muted ? tr("Muted - grey notes are not played or exported (M again to unmute)") : tr("Unmuted"));
+}
+
 void TabEditor::toggleLetRing() {
     editSelection(tr("Let ring"), [](Project& p, const IdSet& ids) { fl::toggleLetRing(p, ids); });
 }
@@ -316,6 +322,7 @@ bool TabEditor::handleKey(QKeyEvent* e) {
         case Qt::Key_B: setTechnique(Technique::Bend); return true;
         case Qt::Key_N: setTechnique(Technique::Harmonic); return true;
         case Qt::Key_R: toggleLetRing(); return true;
+        case Qt::Key_M: toggleMute(); return true;
         default: return false;
     }
 }
@@ -373,6 +380,7 @@ void TabEditor::fillContextMenu(QMenu& m, const TabNote* hit) {
         });
         m.addSeparator();
         m.addAction(n->locked ? tr("Unlock position\tL") : tr("Lock position\tL"), this, [this] { toggleLock(); });
+        m.addAction(n->muted ? tr("Unmute\tM") : tr("Mute\tM"), this, [this] { toggleMute(); });
         m.addAction(tr("Split\tS"), this, [this] { splitSelection(); });
         QAction* merge = m.addAction(tr("Merge\tJ"), this, [this] { mergeSelection(); });
         merge->setEnabled(c_->selection().size() >= 2);

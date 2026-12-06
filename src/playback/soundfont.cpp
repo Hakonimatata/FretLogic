@@ -5,11 +5,13 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <stdexcept>
 
 #include "core/pitch.h"
+#include "playback/envelope_shape.h"
 #include "playback/humanize.h"
 
 namespace fl {
@@ -138,6 +140,26 @@ struct Biquad {
 };
 
 double seconds(double timecents) { return timecents <= -12000 ? 0.0 : std::pow(2.0, timecents / 1200.0); }
+
+// Samples before the string sounds in a recorded note. GeneralUser's nylon samples start up
+// to 50 ms before the pluck (steel up to 20 ms, different for every key), which made the tab
+// play late and smeared chords. The onset is where the level first reaches -20 dB of the
+// sample's peak (in its first 0.5 s), minus 2 ms so the pluck itself is kept.
+long leadInSamples(const SoundFont& f, const SfZone& z) {
+    if (z.sample < 0 || static_cast<size_t>(z.sample) >= f.samples.size()) return 0;
+    const SfSample& s = f.samples[static_cast<size_t>(z.sample)];
+    const long start = std::max<long>(0, static_cast<long>(s.start) + z.startOffset);
+    const long end = std::min<long>(static_cast<long>(f.data.size()), static_cast<long>(s.end) + z.endOffset);
+    const long scan = std::min<long>(end, start + static_cast<long>(0.5 * s.sampleRate));
+    int peak = 0;
+    for (long i = start; i < scan; ++i) peak = std::max(peak, std::abs(static_cast<int>(f.data[static_cast<size_t>(i)])));
+    if (peak < 64) return 0;
+    const int threshold = std::max(1, static_cast<int>(peak * 0.1));  // -20 dB: above the finger noise before the pluck
+    for (long i = start; i < scan; ++i)
+        if (std::abs(static_cast<int>(f.data[static_cast<size_t>(i)])) >= threshold)
+            return std::max<long>(0, i - start - s.sampleRate / 500);
+    return 0;
+}
 
 }  // namespace
 
@@ -270,7 +292,19 @@ std::shared_ptr<const SoundFont> loadSoundFont(const std::filesystem::path& file
 
 SampledGuitar::SampledGuitar(std::shared_ptr<const SoundFont> font, const SfPreset* preset, std::string name,
                              int sampleRate, unsigned seed, ToneSettings tone)
-    : font_(std::move(font)), preset_(preset), name_(std::move(name)), sr_(sampleRate), seed_(seed), tone_(tone) {}
+    : font_(std::move(font)), preset_(preset), name_(std::move(name)), sr_(sampleRate), seed_(seed), tone_(tone) {
+    if (!font_ || !preset_) return;
+    // Found once per preset of a loaded font (a voice is made for every render and preview).
+    static std::mutex mutex;
+    static std::map<std::pair<const SoundFont*, const SfPreset*>, std::vector<long>> cache;
+    std::lock_guard lock(mutex);
+    auto& lead = cache[{font_.get(), preset_}];
+    if (lead.size() != preset_->zones.size()) {
+        lead.clear();
+        for (const SfZone& z : preset_->zones) lead.push_back(leadInSamples(*font_, z));
+    }
+    leadIn_ = lead;
+}
 
 std::vector<float> SampledGuitar::renderNote(const PerformanceNote& note, int stringCount) const {
     (void)stringCount;
@@ -307,19 +341,26 @@ std::vector<float> SampledGuitar::renderNote(const PerformanceNote& note, int st
 
     const bool muted = note.articulation == Articulation::Muted;
     const bool palm = note.articulation == Articulation::PalmMuted;
-    const double sustainMul = std::clamp(ts.sustain, 0.3, 2.0) * (1.0 + 0.1 * var * jitter(rng));
+    const double sustain = std::clamp(ts.sustain, 0.3, 2.0) * (1.0 + 0.1 * var * jitter(rng));
     const PitchCurve curve = pitchCurveFor(velocity, ts.detune, noteSeed);
     // Small round-robin: start a few samples into the attack (or not), a hair of extra tuning.
     const double cents0 = note.detuneCents + jitter(rng) * 1.0 * var;
 
-    double releaseS = 0.25;
-    for (const SfZone* z : zones) releaseS = std::max(releaseS, std::min(seconds(z->releaseTc), 1.5));
+    const double releaseMul = std::clamp(ts.release, 0.25, 4.0);
+    double releaseS = 0.25 * releaseMul;
+    for (const SfZone* z : zones) releaseS = std::max(releaseS, std::min(seconds(z->releaseTc), 1.5) * releaseMul);
     if (muted) releaseS = 0.03;
     else if (palm) releaseS = 0.08;
     const double held = muted ? 0.04 : palm ? std::min(note.durationS, 0.35) : note.durationS;
     const long nSamples = static_cast<long>((held + releaseS * 1.2) * sr) + 1;
     std::vector<double> out(static_cast<size_t>(nSamples), 0.0);
     const long releaseAt = static_cast<long>(held * sr);
+    // Start every zone at the pluck (one shift for all zones, so stereo pairs stay aligned).
+    long lead = 1L << 30;
+    for (const SfZone* z : zones) {
+        const auto idx = static_cast<size_t>(z - preset_->zones.data());
+        lead = std::min(lead, idx < leadIn_.size() ? leadIn_[idx] : 0L);
+    }
 
     for (const SfZone* z : zones) {
         const SfSample& s = font_->samples[static_cast<size_t>(z->sample)];
@@ -337,11 +378,12 @@ std::vector<float> SampledGuitar::renderNote(const PerformanceNote& note, int st
         // Envelope (SF2: delay, linear attack, hold, decay in dB to sustain, release in dB).
         const double delay = seconds(z->delayTc), attack = seconds(z->attackTc);
         const double hold = seconds(z->holdTc + z->keyToHold * (60 - key));
-        double decay = seconds(z->decayTc + z->keyToDecay * (60 - key)) * sustainMul;
+        double decay = seconds(z->decayTc + z->keyToDecay * (60 - key));  // Sustain: applySustain below
         const double sustainDb = -std::clamp(z->sustainCb, 0.0, 1440.0) / 10.0;
         if (decay <= 0.0) decay = 1e-3;
         const double decayDbPerS = 100.0 / decay;
-        const double releaseDbPerS = 100.0 / std::max(muted ? 0.03 : palm ? 0.08 : seconds(z->releaseTc), 0.02);
+        const double releaseDbPerS =
+            100.0 / std::max(muted ? 0.03 : palm ? 0.08 : seconds(z->releaseTc) * releaseMul, 0.02);
         // Attenuation scaled by 0.4 like EMU hardware and FluidSynth (banks are voiced for it).
         // The default velocity -> attenuation modulator (96 dB) is too steep for a guitar:
         // velocity follows the KS voice instead, shaped by ToneSettings::dynamics.
@@ -349,7 +391,8 @@ std::vector<float> SampledGuitar::renderNote(const PerformanceNote& note, int st
         const double velGain = 0.12 + 0.88 * std::pow(velocity, 1.3);
         const double gain = std::pow(10.0, gainDb / 20.0) * velGain;
 
-        double pos = static_cast<double>(start);
+        const long skip = loops && start + lead >= loopStart ? 0 : lead;
+        double pos = static_cast<double>(start + skip);
         double levelDb = 0.0;      // decay/release level
         double releaseFrom = 0.0;  // envelope amplitude when the release starts
         bool released = false;
@@ -398,6 +441,10 @@ std::vector<float> SampledGuitar::renderNote(const PerformanceNote& note, int st
         // Stereo pairs (left + right zones) and layers: keep the level of one zone.
         for (double& v : out) v *= 1.0 / std::sqrt(static_cast<double>(zones.size()));
     }
+    // Sustain and Attack shape the level (envelope_shape.h): the recording decays by itself,
+    // so the SF2 envelope alone hardly changed anything.
+    if (!muted && !palm) applySustain(out, sr, sustain, static_cast<size_t>(releaseAt));
+    if (!muted) applyAttack(out, sr, ts.attack);
 
     // Tone: velocity and the tone control move a gentle low-pass; a pick adds bite.
     const double tone = std::clamp(ts.tone, -1.0, 1.0), attack = std::clamp(ts.attack, 0.0, 1.0);

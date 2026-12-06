@@ -89,9 +89,11 @@ TEST_CASE("split, cut, trim, move and delete clips") {
         CHECK(findClip(p, "main")->startS == 0.0);
         CHECK(findClip(p, "main")->lengthS == Approx(3.0));
         const std::string right = p.clips[1].id;
-        CHECK(trimClip(p, right, 2.0, 20.0));  // the right part can grow back to 2 s ... 10 s
-        CHECK(findClip(p, right)->startS == Approx(2.0));
-        CHECK(findClip(p, right)->sourceStartS == Approx(2.0));
+        // The right part grows back to 10 s, and on the left until it meets "main" at 3 s
+        // (clips never overlap on a lane; the source alone would allow 0 s).
+        CHECK(trimClip(p, right, 0.0, 20.0));
+        CHECK(findClip(p, right)->startS == Approx(3.0));
+        CHECK(findClip(p, right)->sourceStartS == Approx(3.0));
         CHECK(findClip(p, right)->endS() == Approx(10.0));
     }
     SECTION("move to another lane; delete everything stays deleted") {
