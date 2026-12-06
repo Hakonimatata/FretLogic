@@ -36,7 +36,7 @@ string-aware guitar sound next to the original, and export it to PDF or MIDI.
 Native C++20 / Qt 6 application. It starts in well under a second and needs no
 Python or other runtime.
 
-## What works today (v0.3)
+## What works today (v1.0)
 
 | Area | Status |
 |---|---|

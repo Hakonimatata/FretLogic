@@ -145,6 +145,24 @@ icon, the `.fretlogic` file type, "Open with" for WAV/FLAC/MP3 and an uninstalle
 images in `resources/installer/` are drawn from the logo code: regenerate them with
 `cmake --build build --target installer_art`.
 
+## Branches and releases
+
+`main` is always releasable; new work happens on a branch (one per round, fix or experiment)
+and is merged when it builds and the tests pass. Versions follow semantic versioning
+(MAJOR.MINOR.PATCH) and live in one place, `project(... VERSION x.y.z)` in `CMakeLists.txt`:
+the app (*Help › About*, project files), the zip and the installer read it from there.
+
+```bat
+.\build.cmd release 1.1.0
+```
+
+`tools/release.sh` refuses unless you are on a clean `main`, the version is newer than the
+current one, its tag is new and `CHANGELOG.md` has entries under `## Unreleased`. It sets the
+version, turns `## Unreleased` into `## 1.1.0 - <date>`, runs `tools/package.sh` (build, tests,
+zip, installer; on failure both files are restored), commits "Release 1.1.0" and creates the
+annotated tag `v1.1.0` with the changelog section. Nothing is pushed; the script prints the
+`git push` and `gh release create` commands for publishing the installer as a GitHub Release.
+
 ## Icon
 
 The logo is vector code in `src/gui/icons.cpp` (`appIconImage`). To regenerate

@@ -4,6 +4,8 @@ rem   build.cmd           build (Release) and run the tests
 rem   build.cmd run       build and start FretLogic
 rem   build.cmd package   build, test and create the installer dist\FretLogic-Setup-<version>.exe
 rem                       (plus dist\FretLogic-<version>-win64.zip); installs Inno Setup on first use
+rem   build.cmd release X.Y.Z   on a clean main: set the version, build, test, package,
+rem                       commit "Release X.Y.Z" and tag vX.Y.Z (tools/release.sh; nothing is pushed)
 rem   build.cmd clean     remove build folders
 rem The toolchain (Qt, MinGW, CMake, Ninja, ONNX Runtime) is installed in .toolchain\ on first use.
 setlocal
@@ -38,6 +40,13 @@ where uv >nul 2>nul || (echo ERROR: uv is required ^(https://docs.astral.sh/uv/^
 :env
 set "PATH=%TC%\Qt\Tools\mingw1310_64\bin;%TC%\Qt\Tools\CMake_64\bin;%TC%\Qt\Tools\Ninja;%QT%\bin;%PATH%"
 set "CMAKE_PREFIX_PATH=%QT%"
+
+if /i "%~1"=="release" (
+    if not defined BASH (echo ERROR: Git Bash is required ^(https://git-scm.com^). & exit /b 1)
+    if not exist "%TC%\InnoSetup\ISCC.exe" "%BASH%" tools/setup_toolchain.sh
+    "%BASH%" tools/release.sh %2 || exit /b 1
+    exit /b 0
+)
 
 if /i "%~1"=="package" (
     if not defined BASH (echo ERROR: Git Bash is required ^(https://git-scm.com^). & exit /b 1)
