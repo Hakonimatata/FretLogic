@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(FretLogic
-    VERSION 0.3.0
+    VERSION 1.0.0
     DESCRIPTION "Intelligent guitar transcription and tablature studio"
     LANGUAGES C CXX)
 

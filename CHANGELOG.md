@@ -10,6 +10,8 @@ New entries go under **Unreleased**. `build.cmd release X.Y.Z` turns that headin
 
 ## Unreleased
 
+## 1.0.0 - 2026-12-06
+
 ### Piano roll and editing (FL Studio workflow)
 - Right-click or right-drag deletes notes. Shift+right-click mutes them (grey); **M** mutes in every view.
 - Muted notes are left out of playback, PDF and MIDI export.
