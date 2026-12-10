@@ -37,6 +37,11 @@ public:
     View view() const;
     void setView(View v);
     void setFollowPlayhead(bool on);
+    // Zoom follows the view: the shared time axis in Timeline and Piano Roll (the waveform
+    // zooms with it), the sheet in Page. Fit: the whole song, or the page width.
+    void zoomIn();
+    void zoomOut();
+    void fit();
     void focusEditor();
     // Edit > Paste: after the selected note, else at the caret (tab views) or at the
     // playhead (piano roll, which has no caret).
@@ -68,7 +73,14 @@ private:
     QStackedWidget* stack_;
     QToolBar* bar_;
     QAction *timelineAct_, *pageAct_, *paperAct_, *zoomOutAct_, *zoomInAct_, *fitAct_, *zoomLabelAct_;
-    QList<QAction*> noteActs_;  // enabled only with a selection
+    QAction* layoutAct_ = nullptr;  // the page layout menu (page view only)
+    // The note tools (techniques, durations, legato, lock, delete) show only with a selection;
+    // without one a short hint stands in their place. They are the last items in the bar, so
+    // nothing else moves when they come and go.
+    QList<QAction*> noteActs_;
+    QAction* noteHintAct_ = nullptr;
+    bool notesShown_ = true;
+    TimelineModel* timeline_;
     QLabel* zoomLabel_;
     bool fitPending_ = true;
 };

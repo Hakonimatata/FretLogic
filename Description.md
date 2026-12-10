@@ -212,8 +212,28 @@ Avslutt med en oppsummering til meg: hva som ble kjørt, hvilke tall som kom ut,
 - Noen ganger mister jeg lyden. Det skjer typisk når jeg lager et nytt prosjekt og importerer en ny fil
 
 - Når jeg bruker A/B for å høre på opptaket kommer det fram en "original" tekst som flytter på gui og er veldig forstyrrende. Lag en indikator som ikke flytter på GUI.
-
+tips
 - Kan ikke fjerne en slide ved å klikke på slide. Noen ganger funker det ikke.
 
 
 - Mulighet for å ta det som repiterer seg og kondensere pdf man lager. Undersøke hvordan vi kan ha en repeat funksjon?
+
+## Runde 14
+
+- Auto Legato knappen bør kun fungere på markerte noter.
+
+- Jeg legger inn en piano note så hopper visningen nedover (mulig bare første note det skjen).
+
+- Gjør innholdet i note litt mer kompakt i høyden. Scrolling i noteforslag scroller hele vinduet til panelet også. Finn en løsning. 
+
+- jeg vil dra et opptak uten at en kanal dukker opp. Flytter på mye og er forstyrrende. La meg heller få en veldig tynn bar nederst med "+" som jeg kan dra den inn i så blir den en større kanal. Få med animasjoner som er smooth.
+
+## Runde 15
+
+- Samme vst plugin stil som reverb på de andre gruppene i panelene. Gjerne gi litt forskjellig shade og gjør dem litt gjennkjennbare. Mix kan gjøres mye kulere, slideren er fin, men mute og solo kan bli knapper.
+
+- La boksen med note ha en fast størrelse i høyden som man kan justere med en bar, så kan man scrolle ned til reverb feks uten at note forsvinner helt.
+
+- Få alle valgene i panelet til å være enkle kanpper i toolbar med ekstra instillinger feks. Ikke fjern noe funksjonalitet, bare fytt og lag en ryddig løsning på det. Gjør det fint i stil med resten og gi dem ikoner. Hold de gruppert og relativt kompakt. Få det til å se litt minimalistisk ut.
+
+- Nå som flytter alt som er i panalet til venstre til toolbar, så kan vi flytte det som før var på høyre siden bare rett over på venstre side. Det føles mer naturlig

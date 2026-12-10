@@ -3,6 +3,7 @@
 #include <QActionGroup>
 #include <QComboBox>
 #include <QLabel>
+#include <QMenu>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
@@ -20,10 +21,11 @@
 #include "gui/tab_editor.h"
 #include "gui/tab_view.h"
 #include "gui/theme.h"
+#include "gui/timeline.h"
 
 namespace fl::ui {
 
-TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWidget(parent), c_(c) {
+TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWidget(parent), c_(c), timeline_(timeline) {
     editor_ = new TabEditor(c_, this);
     auto* v = new QVBoxLayout(this);
     v->setContentsMargins(0, 0, 0, 0);
@@ -81,21 +83,79 @@ TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWid
         QSettings().setValue("editor/paper", on);
     });
 
-    zoomOutAct_ = bar_->addAction(tr("Smaller page"));
+    zoomOutAct_ = bar_->addAction(tr("Zoom out"));
     setIcon(zoomOutAct_, "zoom-out");
-    connect(zoomOutAct_, &QAction::triggered, this, [this] { page_->setZoom(page_->zoom() / 1.15); });
+    connect(zoomOutAct_, &QAction::triggered, this, &TabPane::zoomOut);
     zoomLabel_ = new QLabel;
     zoomLabel_->setMinimumWidth(40);
     zoomLabel_->setAlignment(Qt::AlignCenter);
     zoomLabel_->setObjectName("muted");
     zoomLabelAct_ = bar_->addWidget(zoomLabel_);
-    zoomInAct_ = bar_->addAction(tr("Larger page"));
+    zoomInAct_ = bar_->addAction(tr("Zoom in"));
     setIcon(zoomInAct_, "zoom-in");
-    connect(zoomInAct_, &QAction::triggered, this, [this] { page_->setZoom(page_->zoom() * 1.15); });
-    fitAct_ = bar_->addAction(tr("Fit page width"));
+    connect(zoomInAct_, &QAction::triggered, this, &TabPane::zoomIn);
+    fitAct_ = bar_->addAction(tr("Fit"));
     setIcon(fitAct_, "fit");
-    connect(fitAct_, &QAction::triggered, this, [this] { page_->fitWidth(pageScroll_->viewport()->width()); });
+    connect(fitAct_, &QAction::triggered, this, &TabPane::fit);
     connect(page_, &PageView::zoomChanged, this, [this](double z) { zoomLabel_->setText(QString("%1 %").arg(std::lround(z))); });
+    // Page layout: repeats, bars per row and note values (the same settings as the PDF export).
+    auto* layoutButton = new QToolButton;
+    layoutButton->setObjectName("layoutButton");  // no menu indicator (theme.cpp): the text has its own arrow
+    layoutButton->setText(tr("Layout ▾"));
+    layoutButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    layoutButton->setPopupMode(QToolButton::InstantPopup);
+    layoutButton->setToolTip(tr("Page layout: show or condense repeats, bars per row, note values.\n"
+                                "The PDF export uses the same choices."));
+    auto* layoutMenu = new QMenu(layoutButton);
+    layoutButton->setMenu(layoutMenu);
+    connect(layoutMenu, &QMenu::aboutToShow, this, [this, layoutMenu] {
+        layoutMenu->clear();
+        const PageLayoutSettings ls = PageLayoutSettings::load();
+        auto change = [this](auto fn) {
+            PageLayoutSettings l = PageLayoutSettings::load();
+            fn(l);
+            l.save();
+            page_->relayout();
+        };
+        layoutMenu->addSection(tr("Repeats"));
+        QAction* mark = layoutMenu->addAction(tr("Show What Repeats"), this,
+                                              [change](bool on) { change([on](PageLayoutSettings& l) { l.markRepeats = on; }); });
+        mark->setCheckable(true);
+        mark->setChecked(ls.markRepeats);
+        mark->setEnabled(!ls.condenseRepeats);
+        mark->setToolTip(tr("Blue: a passage that is played again (x2, x3); green: a bar that repeats an earlier one (= 5)"));
+        QAction* condense = layoutMenu->addAction(
+            tr("Write Repeats Once (Repeat Signs)"), this,
+            [change](bool on) { change([on](PageLayoutSettings& l) { l.condenseRepeats = on; }); });
+        condense->setCheckable(true);
+        condense->setChecked(ls.condenseRepeats);
+        condense->setToolTip(tr("Repeated bars are written once between |: and :|; the playhead goes back to the repeat sign"));
+        auto* tolGroup = new QActionGroup(layoutMenu);
+        const QString tolNames[3] = {tr("Only Exactly Alike Bars"), tr("Also 1 Note Different"), tr("Also Up to 2 Notes Different")};
+        for (int t = 0; t < 3; ++t) {
+            QAction* a = layoutMenu->addAction(tolNames[t], this,
+                                               [change, t] { change([t](PageLayoutSettings& l) { l.repeatTolerance = t; }); });
+            a->setCheckable(true);
+            a->setChecked(ls.repeatTolerance == t);
+            tolGroup->addAction(a);
+        }
+        layoutMenu->addSection(tr("Bars per Row"));
+        auto* rowGroup = new QActionGroup(layoutMenu);
+        for (int n : {0, 2, 3, 4, 5, 6, 8}) {
+            QAction* a = layoutMenu->addAction(n == 0 ? tr("Flowing (as many as fit)") : tr("%1 Bars").arg(n), this,
+                                               [change, n] { change([n](PageLayoutSettings& l) { l.barsPerRow = n; }); });
+            a->setCheckable(true);
+            a->setChecked(ls.barsPerRow == n);
+            rowGroup->addAction(a);
+        }
+        layoutMenu->addSection(tr("Notes"));
+        QAction* rhythm = layoutMenu->addAction(tr("Show Note Values (Rhythm)"), this,
+                                                [change](bool on) { change([on](PageLayoutSettings& l) { l.rhythm = on; }); });
+        rhythm->setCheckable(true);
+        rhythm->setChecked(ls.rhythm);
+        rhythm->setToolTip(tr("Stems, beams and rests under the tab; off: only the fret numbers"));
+    });
+    layoutAct_ = bar_->addWidget(layoutButton);
     // Piano roll snapping
     snap_ = new QComboBox;
     snap_->addItems(PianoRollView::snapNames());
@@ -129,7 +189,11 @@ TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWid
     connect(expandAct_, &QAction::toggled, this, &TabPane::expandToggled);
     bar_->addSeparator();
 
-    // ---- note tools
+    // ---- note tools (shown only with a selection; the hint stands in for them)
+    auto* noteHint = new QLabel(tr("Select notes for techniques, note values and legato"));
+    noteHint->setObjectName("muted");
+    noteHint->setContentsMargins(6, 0, 6, 0);
+    noteHintAct_ = bar_->addWidget(noteHint);
     auto noteAct = [this](const QString& iconName, const QString& text, const QString& tip, auto fn) {
         QAction* a = bar_->addAction(text);
         setIcon(a, iconName);
@@ -146,7 +210,7 @@ TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWid
     noteAct("harmonic", tr("Natural harmonic"), tr("Natural harmonic, written <12> (N)"),
             [this] { editor_->setTechnique(Technique::Harmonic); });
     noteAct("letring", tr("Let ring"), tr("Let ring (R)"), [this] { editor_->toggleLetRing(); });
-    bar_->addSeparator();
+    noteActs_.append(bar_->addSeparator());
     const std::pair<QString, Tick> durations[] = {{"1/1", 4 * kPPQ}, {"1/2", 2 * kPPQ}, {"1/4", kPPQ},
                                                   {"1/8", kPPQ / 2}, {"1/16", kPPQ / 4}};
     const QString durNames[] = {tr("Whole note"), tr("Half note"), tr("Quarter note"), tr("Eighth note"), tr("Sixteenth note")};
@@ -157,7 +221,10 @@ TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWid
         connect(a, &QAction::triggered, this, [this, t] { editor_->setDuration(t); });
         noteActs_.append(a);
     }
-    bar_->addSeparator();
+    // Quick legato (FL Studio's Ctrl+L): the selected notes only (Description.md "Runde 14").
+    noteAct("legato", tr("Quick legato"), tr("Quick legato: each selected note lasts until the next one starts (Ctrl+L)"),
+            [this] { editor_->legato(); });
+    noteActs_.append(bar_->addSeparator());
     noteAct("lock", tr("Lock position"), tr("Lock string/fret so re-optimizing keeps it (L)"), [this] { editor_->toggleLock(); });
     noteAct("delete", tr("Delete"), tr("Delete the selected notes (Del)"), [this] { editor_->deleteSelection(); });
 
@@ -194,8 +261,11 @@ void TabPane::setView(View v) {
     timelineAct_->setChecked(v == TimelineView);
     pageAct_->setChecked(page);
     rollAct_->setChecked(v == PianoRoll);
-    for (QAction* a : {zoomOutAct_, zoomInAct_, fitAct_}) a->setVisible(page);
+    layoutAct_->setVisible(page);
     zoomLabelAct_->setVisible(page);
+    zoomOutAct_->setToolTip(page ? tr("Smaller page (Ctrl+-)") : tr("Zoom out the time axis (Ctrl+-, or Ctrl+wheel)"));
+    zoomInAct_->setToolTip(page ? tr("Larger page (Ctrl++)") : tr("Zoom in the time axis (Ctrl++, or Ctrl+wheel)"));
+    fitAct_->setToolTip(page ? tr("Fit the page width (Ctrl+0)") : tr("Fit the whole song (Ctrl+0)"));
     snapAct_->setVisible(v == PianoRoll);
     rowsShorterAct_->setVisible(v == PianoRoll);
     rowsTallerAct_->setVisible(v == PianoRoll);
@@ -215,6 +285,21 @@ void TabPane::setView(View v) {
 }
 
 void TabPane::setFollowPlayhead(bool on) { page_->setFollowPlayhead(on); }
+
+void TabPane::zoomIn() {
+    if (pageMode()) page_->setZoom(page_->zoom() * 1.15);
+    else timeline_->zoom(1.4, c_->positionS());
+}
+
+void TabPane::zoomOut() {
+    if (pageMode()) page_->setZoom(page_->zoom() / 1.15);
+    else timeline_->zoom(1 / 1.4, c_->positionS());
+}
+
+void TabPane::fit() {
+    if (pageMode()) page_->fitWidth(pageScroll_->viewport()->width());
+    else timeline_->fitAll();
+}
 
 bool TabPane::expanded() const { return expandAct_->isChecked(); }
 
@@ -247,7 +332,11 @@ void TabPane::resizeEvent(QResizeEvent* e) {
 
 void TabPane::updateActions() {
     const bool any = !c_->selection().empty();
-    for (QAction* a : noteActs_) a->setEnabled(any);
+    if (any == notesShown_) return;
+    notesShown_ = any;
+    if (isVisible()) motion::crossfade(bar_, 120);  // the tools fade in where the hint was
+    for (QAction* a : noteActs_) a->setVisible(any);
+    noteHintAct_->setVisible(!any);
 }
 
 }  // namespace fl::ui

@@ -55,6 +55,8 @@ private:
 
     double snap(double t, bool force) const;
     bool nearPlayhead(double x) const;
+    int nearLoopEdge(double x) const;  // -1 / 1: within reach of the loop range's start / end
+    int loopEdge_ = 0;                  // dragging that edge
     int lanesShown() const;  // lanes + one empty lane while moving a clip or recording to a new lane
     bool recordsNewLane() const;
     void paintLiveTake(QPainter& p, const QRect& dirty);  // the take growing while recording

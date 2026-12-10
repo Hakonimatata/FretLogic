@@ -5,6 +5,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QSettings>
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
@@ -68,8 +69,38 @@ PageView::PageView(Controller* c, TabEditor* editor, QWidget* parent) : QWidget(
 
 PageView::~PageView() = default;
 
+PageLayoutSettings PageLayoutSettings::load() {
+    QSettings s;
+    PageLayoutSettings l;
+    // The PDF dialog kept the repeat choice under export/ before the page view had it.
+    l.condenseRepeats = s.value("layout/condenseRepeats", s.value("export/condenseRepeats", false)).toBool();
+    l.repeatTolerance = std::clamp(s.value("layout/repeatTolerance", s.value("export/repeatTolerance", 0)).toInt(), 0, 2);
+    l.barsPerRow = std::clamp(s.value("layout/barsPerRow", 0).toInt(), 0, 8);
+    l.rhythm = s.value("layout/rhythm", true).toBool();
+    l.markRepeats = s.value("layout/markRepeats", true).toBool();
+    return l;
+}
+
+void PageLayoutSettings::save() const {
+    QSettings s;
+    s.setValue("layout/condenseRepeats", condenseRepeats);
+    s.setValue("layout/repeatTolerance", repeatTolerance);
+    s.setValue("layout/barsPerRow", barsPerRow);
+    s.setValue("layout/rhythm", rhythm);
+    s.setValue("layout/markRepeats", markRepeats);
+}
+
+void PageView::relayout() { rebuild(); }
+
 void PageView::rebuild() {
-    layout_ = std::make_unique<TabLayout>(c_->project(), visibleNotes(c_->project()));
+    const PageLayoutSettings ls = PageLayoutSettings::load();
+    LayoutOptions lo;
+    lo.condenseRepeats = ls.condenseRepeats;
+    lo.repeatTolerance = ls.repeatTolerance;
+    lo.barsPerRow = ls.barsPerRow;
+    lo.rhythm = ls.rhythm;
+    lo.markRepeats = ls.markRepeats;
+    layout_ = std::make_unique<TabLayout>(c_->project(), visibleNotes(c_->project()), lo);
     updateGeometry();
     resize(sizeHint());
     update();
@@ -199,6 +230,7 @@ void PageView::paintEvent(QPaintEvent* ev) {
     const auto& sel = c_->selection();
     const double play = c_->positionS();
     const bool playing = c_->isPlaying();
+    const double playTicks = layout_->printedTicks(proj.tempoMap.secondsToTicks(play));
     st.noteInk = [&](const TabNote& n) {
         if (sel.count(n.id)) return paper_ ? QColor(0, 0, 0) : pal.onAccent;
         if (n.muted) return paper_ ? QColor(180, 180, 180) : pal.textFaint;  // muted: grey, not printed
@@ -215,9 +247,10 @@ void PageView::paintEvent(QPaintEvent* ev) {
             warn.setAlpha(paper_ ? 70 : 95);
             return warn;
         }
-        const double ns = proj.tempoMap.ticksToSeconds(static_cast<double>(n.startTick));
-        const double ne = proj.tempoMap.ticksToSeconds(static_cast<double>(n.endTick()));
-        if ((playing || play > 0) && play >= ns && play < ne) return paper_ ? QColor(255, 222, 160) : pal.playingBg;
+        // In the printed bars: a later pass of a condensed repeat lights up the notes written for it.
+        if ((playing || play > 0) && playTicks >= static_cast<double>(n.startTick) &&
+            playTicks < static_cast<double>(n.endTick()))
+            return paper_ ? QColor(255, 222, 160) : pal.playingBg;
         return QColor(0, 0, 0, 0);
     };
 
@@ -230,6 +263,31 @@ void PageView::paintEvent(QPaintEvent* ev) {
         p.setClipRect(QRectF(0, 0, r.width(), r.height()));
         layout_->paintPage(p, pg, pxPerMm(), st);
         p.restore();
+    }
+
+    // What repeats (on screen only): the first pass of a repeated passage in blue with "x3",
+    // its later passes in green with the bars they repeat ("= 5-6", "≈" when only nearly alike).
+    for (const TabLayout::RepeatMark& m : layout_->repeatMarks()) {
+        const QRectF r(toWidget(m.page, m.x0 + 0.3, m.top - 3.6), toWidget(m.page, m.x1 - 0.3, m.bottom + 1.2));
+        if (!r.intersects(ev->rect())) continue;
+        QColor c = m.source ? pal.info : pal.success;
+        if (paper_) c = c.darker(125);
+        QColor fill = c;
+        fill.setAlpha(paper_ ? 30 : 34);
+        p.setPen(Qt::NoPen);
+        p.setBrush(fill);
+        p.drawRoundedRect(r, 3, 3);
+        QColor edge = c;
+        edge.setAlpha(150);
+        p.setPen(QPen(edge, 1.2));
+        p.drawLine(r.topLeft() + QPointF(2, 0), r.topRight() - QPointF(2, 0));
+        const QString bars = m.ofFirst == m.ofLast ? QString::number(m.ofFirst + 1)
+                                                   : QString("%1–%2").arg(m.ofFirst + 1).arg(m.ofLast + 1);
+        const QString label = m.source ? QString("×%1").arg(m.times)
+                                       : (m.varies ? QString::fromUtf8("≈ ") : QStringLiteral("= ")) + bars;
+        p.setFont(uiFont(7.5, true));
+        p.setPen(c);
+        p.drawText(QRectF(r.left() + 3, r.top() + 1, r.width() - 6, 12), Qt::AlignLeft | Qt::AlignTop, label);
     }
 
     // Caret

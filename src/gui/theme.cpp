@@ -465,6 +465,7 @@ QFrame#suggestBar QLabel { background: transparent; }
 QToolBar#editorBar { background: @panel@; border: none; border-top: 1px solid @border@; border-bottom: 1px solid @border@;
     padding: 2px 6px; spacing: 1px; }
 QToolBar#editorBar QToolButton { padding: 3px 4px; }
+QToolButton#layoutButton::menu-indicator, QToolButton#exportButton::menu-indicator { image: none; width: 0px; }
 QSplitter#editorSplit::handle { background: @strong@; border-top: 2px solid @window@; border-bottom: 2px solid @window@; }
 QSplitter#editorSplit::handle:hover { background: @accent@; }
 QFrame#vline { background: @border@; border: none; }
@@ -474,6 +475,13 @@ QFrame#transport QToolButton[hearing="tab"] { background: @accent36@; border-col
 /* Recording: the record button glows red (count-in: only its border) */
 QFrame#transport QToolButton#recordButton[recording="recording"] { background: @record36@; border: 1px solid @record@; }
 QFrame#transport QToolButton#recordButton[recording="countin"] { border: 1px solid @record@; }
+/* Its arrow (the record menu) is part of the button, not a box of its own */
+QFrame#transport QToolButton#recordButton { padding-right: 15px; }
+QFrame#transport QToolButton#recordButton::menu-button { width: 13px; border: none; border-left: 1px solid transparent; background: transparent;
+    border-top-right-radius: 6px; border-bottom-right-radius: 6px; }
+QFrame#transport QToolButton#recordButton::menu-button:hover { background: @hover@; border-left-color: @border@; }
+QFrame#transport QToolButton#recordButton::menu-arrow { image: url(@IMG@/down.png); width: 8px; height: 8px; }
+QFrame#transport QToolButton#recordButton::menu-arrow:open { image: url(@IMG@/down-hover.png); }
 QLabel#subsection { color: @faint@; font-size: 7pt; font-weight: 700; letter-spacing: 1px; padding-top: 4px; }
 QLabel#pluginTitle { color: @text@; font-size: 8.5pt; font-weight: 800; letter-spacing: 2px; background: transparent; }
 QLabel#pluginSub { color: @muted@; font-size: 7pt; background: transparent; }

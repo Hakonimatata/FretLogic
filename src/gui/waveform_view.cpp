@@ -310,9 +310,6 @@ void WaveformView::paintEvent(QPaintEvent* ev) {
     // Loop range
     if (const auto& loop = c_->loopRange()) {
         const double x0 = tl_->xForTime(loop->first), x1 = tl_->xForTime(loop->second);
-        QColor fill = pal.info;
-        fill.setAlpha(c_->loopEnabled() ? 46 : 18);
-        p.fillRect(QRectF(x0, 0, x1 - x0, height()), fill);
         QColor edge = pal.info;
         edge.setAlpha(c_->loopEnabled() ? 220 : 90);
         p.fillRect(QRectF(x0, 0, x1 - x0, 4), edge);
@@ -365,6 +362,18 @@ void WaveformView::paintEvent(QPaintEvent* ev) {
                                       ? tr("No audio clips — record a take (Ctrl+Shift+N) or undo (Ctrl+Z)")
                                       : tr("Drop a WAV, FLAC or MP3 file here, or use File › Import Audio (Ctrl+I)");
         if (!c_->recorder()->active()) p.drawText(wave, Qt::AlignCenter, msg);
+    }
+    // The loop range (right-drag) over the clips: a faint tint with edges you can drag.
+    if (const auto& loop = c_->loopRange()) {
+        const double x0 = tl_->xForTime(loop->first), x1 = tl_->xForTime(loop->second);
+        QColor fill = pal.info;
+        fill.setAlpha(c_->loopEnabled() ? 40 : 22);
+        p.fillRect(QRectF(x0, kRulerH, x1 - x0, height() - kRulerH), fill);
+        QColor edge = pal.info;
+        edge.setAlpha(c_->loopEnabled() ? 200 : 110);
+        p.setPen(QPen(edge, loopEdge_ != 0 ? 2.0 : 1.0));
+        p.drawLine(QPointF(x0, kRulerH), QPointF(x0, height()));
+        p.drawLine(QPointF(x1, kRulerH), QPointF(x1, height()));
     }
     paintLiveTake(p, ev->rect());
     // Left gutter with lane names
@@ -466,6 +475,15 @@ double WaveformView::snap(double t, bool force) const {
     return tm.ticksToSeconds(tick);
 }
 
+int WaveformView::nearLoopEdge(double x) const {
+    const auto& loop = c_->loopRange();
+    if (!loop || x < tl_->leftMargin()) return 0;
+    const double x0 = tl_->xForTime(loop->first), x1 = tl_->xForTime(loop->second);
+    const double d0 = std::abs(x - x0), d1 = std::abs(x - x1);
+    if (std::min(d0, d1) > 5.0) return 0;
+    return d0 <= d1 ? -1 : 1;
+}
+
 bool WaveformView::nearPlayhead(double x) const {
     return std::abs(x - tl_->xForTime(c_->positionS())) <= 6;
 }
@@ -514,6 +532,15 @@ void WaveformView::mousePressEvent(QMouseEvent* e) {
         return;
     }
     if (e->button() != Qt::LeftButton) return;
+    // An edge of the loop range: drag it (the playhead wins when they meet).
+    if (!nearPlayhead(e->position().x())) {
+        if (const int edge = nearLoopEdge(e->position().x())) {
+            loopEdge_ = edge;
+            setCursor(Qt::SizeHorCursor);
+            update();
+            return;
+        }
+    }
     // Grab the playhead (or click/drag in the ruler) to scrub.
     if (nearPlayhead(e->position().x()) || e->position().y() < kRulerH) {
         scrubbing_ = true;
@@ -545,6 +572,14 @@ void WaveformView::mouseMoveEvent(QMouseEvent* e) {
     if (bar1Drag_) {
         bar1Drag_ = std::clamp(tl_->timeForX(e->position().x()), 0.0, std::max(0.0, c_->durationS()));
         update();
+        return;
+    }
+    if (loopEdge_ != 0) {
+        if (const auto loop = c_->loopRange()) {
+            const double t = snap(std::max(0.0, tl_->timeForX(e->position().x())), !(e->modifiers() & Qt::AltModifier));
+            if (loopEdge_ < 0) c_->setLoopRange(std::make_pair(std::min(t, loop->second - 0.05), loop->second));
+            else c_->setLoopRange(std::make_pair(loop->first, std::max(t, loop->first + 0.05)));
+        }
         return;
     }
     if (scrubbing_) {
@@ -587,6 +622,12 @@ void WaveformView::mouseMoveEvent(QMouseEvent* e) {
         return;
     }
     if (!dragStart_) {
+        if (const int edge = nearLoopEdge(e->position().x()); edge != 0 && !nearPlayhead(e->position().x())) {
+            setCursor(Qt::SizeHorCursor);
+            setToolTip(edge < 0 ? tr("Drag to move the start of the loop range (Alt: no snapping)")
+                                : tr("Drag to move the end of the loop range (Alt: no snapping)"));
+            return;
+        }
         if (e->position().x() < tl_->leftMargin() && e->position().y() >= kRulerH) {
             const int lane = laneAt(e->position().y());
             const bool ring = QLineF(e->position(), armCenter(lane)).length() <= 7.0 || lane >= c_->laneCount();
@@ -658,6 +699,12 @@ void WaveformView::mouseReleaseEvent(QMouseEvent* e) {
             c_->edit(tr("Move bar 1"), [&](Project& p) { setDownbeat(p, t, dur); });
         else  // a click on the flag: seek there, as anywhere in the ruler
             c_->seek(std::clamp(tl_->timeForX(e->position().x()), 0.0, dur));
+        update();
+        return;
+    }
+    if (e->button() == Qt::LeftButton && loopEdge_ != 0) {
+        loopEdge_ = 0;
+        setCursor(Qt::SizeHorCursor);
         update();
         return;
     }
@@ -805,11 +852,6 @@ void WaveformView::laneMenu(QMenu& m, int lane) {
     });
     setIcon(an, "analyze");
     an->setEnabled(c_->hasAudio() && !c_->analysisRunning());
-    QAction* arm = m.addAction(tr("Arm for Recording"), this, [this, lane] { c_->recorder()->armLane(lane); });
-    setIcon(arm, "record");
-    arm->setCheckable(true);
-    arm->setChecked(c_->recorder()->armedLane() == lane);
-    arm->setEnabled(!c_->recorder()->active());
     m.addSeparator();
     QAction* mute = m.addAction(tr("&Mute Lane"), this, [this, lane, s] { c_->setLaneMuted(lane, !s.muted); });
     mute->setCheckable(true);

@@ -1,5 +1,6 @@
 #include "gui/transport_bar.h"
 
+#include <QAction>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QFormLayout>
@@ -64,6 +65,15 @@ QIcon loadingIcon(const QString& base, int angle, bool pending) {
     return QIcon(pm);
 }
 
+QToolButton* actionButton(QAction* a) {
+    auto* b = new QToolButton;
+    b->setDefaultAction(a);
+    b->setIconSize(QSize(18, 18));
+    b->setAutoRaise(true);
+    b->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    return b;
+}
+
 QFrame* vline() {
     auto* f = new QFrame;
     f->setFixedWidth(1);
@@ -114,13 +124,9 @@ public:
         title->setObjectName("subsection");
         form->addRow(title);
 
-        target_ = new QComboBox;
-        target_->setToolTip(tr("The lane the take goes to. A lane with audio is recorded over from the playhead;\n"
-                               "you can also arm a lane with the circle at its left in the timeline."));
-        QObject::connect(target_, &QComboBox::activated, this, [this] {
-            const int want = target_->currentData().toInt();
-            if (r_->armedLane() != want) r_->armLane(want);
-        });
+        // Where the take goes (arm a lane with the ring at its left in the timeline).
+        target_ = new QLabel;
+        target_->setWordWrap(true);
         form->addRow(tr("Into"), target_);
 
         device_ = new QComboBox;
@@ -175,15 +181,7 @@ public:
     }
 
     void sync() {
-        {
-            const QSignalBlocker b(target_);
-            target_->clear();
-            target_->addItem(tr("Automatic: %1").arg(automaticText()), -1);
-            const int lanes = c_->laneCount();
-            for (int i = 0; i < lanes; ++i) target_->addItem(tr("%1 (record over)").arg(c_->laneName(i)), i);
-            target_->addItem(tr("A new lane"), lanes);
-            target_->setCurrentIndex(std::max(0, target_->findData(std::min(r_->armedLane(), lanes))));
-        }
+        target_->setText(tr("%1 - arm another lane with the ring at its left").arg(r_->targetText()));
         {
             const QSignalBlocker b(device_);
             device_->clear();
@@ -200,18 +198,14 @@ public:
         playAlong_->setChecked(r_->playAlong());
         analyze_->setChecked(r_->analyzeAfter());
         const bool idle = !r_->active();
-        for (QWidget* w : std::initializer_list<QWidget*>{target_, device_, channel_, countIn_}) w->setEnabled(idle);
+        for (QWidget* w : std::initializer_list<QWidget*>{device_, channel_, countIn_}) w->setEnabled(idle);
     }
 
 private:
-    QString automaticText() const {
-        // What the take does with nothing armed (targetText() follows the armed lane).
-        return c_->clips().empty() ? tr("the first lane") : tr("a new lane");
-    }
-
     Controller* c_;
     Recorder* r_;
-    QComboBox *target_, *device_, *channel_, *countIn_;
+    QLabel* target_;
+    QComboBox *device_, *channel_, *countIn_;
     QSlider* boost_;
     QLabel* boostText_;
     LevelMeter* meter_;
@@ -221,7 +215,7 @@ private:
 
 TransportBar::TransportBar(Controller* c, QWidget* parent) : QFrame(parent), c_(c) {
     setObjectName("transport");
-    auto* h = new QHBoxLayout(this);
+    auto* h = layout_ = new QHBoxLayout(this);
     h->setContentsMargins(8, 2, 8, 2);
     h->setSpacing(4);
 
@@ -230,7 +224,7 @@ TransportBar::TransportBar(Controller* c, QWidget* parent) : QFrame(parent), c_(
     connect(play_, &QToolButton::clicked, c_, &Controller::togglePlay);
     auto* stop = toolButton("stop", tr("Stop and return (Shift+Space)"));
     connect(stop, &QToolButton::clicked, c_, &Controller::stop);
-    loop_ = toolButton("loop", tr("Loop the selected range (L) — right-drag in the waveform to set it"), true);
+    loop_ = toolButton("loop", tr("Loop the selected range (Ctrl+Shift+L) — right-drag in the waveform to set it"), true);
     connect(loop_, &QToolButton::toggled, c_, &Controller::setLoopEnabled);
     // Record into the timeline: the button records from the playhead, its arrow opens the
     // input settings (no window of its own).
@@ -315,6 +309,7 @@ TransportBar::TransportBar(Controller* c, QWidget* parent) : QFrame(parent), c_(
     analyze_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     analyze_->setObjectName("analyzeScope");
     connect(analyze_, &QToolButton::clicked, c_, [this] { c_->analyzeSelection(); });
+    makeCompactable(analyze_);
     h->addWidget(analyze_);
 
     h->addStretch(1);
@@ -380,6 +375,48 @@ void TransportBar::updateLoading() {
                                         : tr("%1\nPlay now plays what is ready; the rest joins when loaded").arg(what));
 }
 
+void TransportBar::addWindowButtons(QAction* leftPanel, QAction* rightPanel, const QList<QAction*>& playback,
+                                    const QList<QWidget*>& trailing) {
+    int at = layout_->indexOf(return_) + 1;
+    for (QAction* a : playback) layout_->insertWidget(at++, actionButton(a));
+    layout_->insertWidget(0, actionButton(leftPanel));
+    layout_->insertWidget(1, vline());
+    for (QWidget* w : trailing) {
+        layout_->addWidget(w);
+        if (auto* b = qobject_cast<QToolButton*>(w); b && b->toolButtonStyle() == Qt::ToolButtonTextBesideIcon) makeCompactable(b);
+    }
+    layout_->addWidget(vline());
+    layout_->addWidget(actionButton(rightPanel));
+}
+
+void TransportBar::makeCompactable(QToolButton* b) {
+    compactables_.append(b);
+    // An explicit minimum lets the layout squeeze the button to its icon, so the window can
+    // get narrower than the full row; updateCompact then drops the text.
+    b->setMinimumWidth(b->iconSize().width() + 14);
+    b->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+}
+
+void TransportBar::resizeEvent(QResizeEvent* e) {
+    QFrame::resizeEvent(e);
+    updateCompact();
+}
+
+void TransportBar::updateCompact() {
+    // The width the full row would need (measured from the compact one when compact).
+    int full = layout_->sizeHint().width();
+    if (compact_) {
+        const QFontMetrics fm(font());
+        for (QToolButton* b : compactables_) full += fm.horizontalAdvance(b->text()) + 8;
+        full += time_->sizeHint().width() + layout_->spacing();
+    }
+    const bool want = full > width();
+    if (want == compact_) return;
+    compact_ = want;
+    for (QToolButton* b : compactables_) b->setToolButtonStyle(want ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
+    time_->setVisible(!want);
+}
+
 void TransportBar::refresh() {
     const bool playing = c_->isPlaying();
     refreshRecord();
@@ -418,6 +455,7 @@ void TransportBar::refresh() {
     split_->setEnabled(has);
     analyze_->setEnabled(has && !c_->analysisRunning());
     analyze_->setText(c_->selectionScopeText());
+    updateCompact();
     analyze_->setToolTip(tr("%1 — select a clip or a lane (click its name at the left), or right-drag a loop range\n"
                             "to analyse only that. Nothing selected: the whole recording.")
                              .arg(c_->selectionScopeText()));

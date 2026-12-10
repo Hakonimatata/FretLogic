@@ -27,6 +27,7 @@ public:
     QSize minimumSizeHint() const override { return {200, 190}; }
     void setPaper(bool paper);  // white page colours instead of the dark theme
     bool paper() const { return paper_; }
+    QRectF noteRect(const TabNote& n) const;  // where a note is drawn (also for the smoke tests)
 
 signals:
     void hint(const QString& text);
@@ -57,7 +58,6 @@ private:
     double tickX(Tick t) const;
     Tick tickAtX(double x, bool snap) const;
     int stringAtY(double y) const;
-    QRectF noteRect(const TabNote& n) const;
     const TabNote* noteAt(QPointF pos) const;
     // The note whose slide or slur mark (drawn before it) is under pos: a click on the mark
     // selects that note, so / or H removes the mark.

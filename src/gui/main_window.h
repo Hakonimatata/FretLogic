@@ -7,6 +7,7 @@ class QLabel;
 class QMenu;
 class QScrollBar;
 class QSplitter;
+class QToolButton;
 class QWidget;
 
 namespace fl::ui {
@@ -15,6 +16,7 @@ class Controller;
 class TimelineModel;
 class WaveformView;
 class TabPane;
+class TransportBar;
 class ColumnSplitter;
 
 class MainWindow : public QMainWindow {
@@ -36,7 +38,7 @@ protected:
 private:
     void buildActions();
     void buildMenus();
-    void buildToolbar();
+    void buildToolbar();  // the window's buttons, in the transport bar (no main toolbar)
     void buildDocks();  // the side panels (collapsible columns, not dock widgets)
     QMenu* createPopupMenu() override { return nullptr; }  // no "hide toolbar" right-click menu
     void updateTitle();
@@ -50,7 +52,6 @@ private:
     void openPath(const QString& path);
     void importAudio(bool reference = false);
     void record();
-    void recordLayer();
     void relinkAudio();
     void exportPdf();
     void exportMidi();
@@ -63,6 +64,8 @@ private:
     TimelineModel* timeline_;
     WaveformView* waveform_;
     TabPane* pane_;
+    TransportBar* transport_;
+    QToolButton* exportButton_ = nullptr;  // Export ▾ (PDF, MIDI) in the transport bar
     QScrollBar* hscroll_;
     QSplitter* split_;        // waveform (top) over the tab editor
     QWidget* audioPane_;
@@ -74,6 +77,7 @@ private:
     bool followPlayhead_ = true;
     bool updatingScroll_ = false;
 
+    QAction *legatoAct_ = nullptr;
     QAction *newAct_, *openAct_, *saveAct_, *saveAsAct_, *importAct_, *importMidiAct_, *recordAct_, *relinkAct_, *importRefAct_, *embedAct_, *exportPdfAct_, *exportMidiAct_;
     QAction *undoAct_, *redoAct_, *cutAct_, *copyAct_, *pasteAct_, *deleteAct_, *selectAllAct_, *splitAct_, *mergeAct_,
         *lockAct_, *duplicateAct_;

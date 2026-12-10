@@ -49,6 +49,7 @@ public:
     void toggleLetRing();
     void toggleMute();  // M: muted notes are grey, not played and not exported
     void setDuration(Tick ticks);
+    void legato();  // quick legato (Ctrl+L): only the selected notes
     void escape();  // clear the selection, then the loop range
 
     // Returns true when the key was handled.

@@ -30,6 +30,9 @@ struct LayoutOptions {
     bool header = true;
     bool condenseRepeats = false;  // |: :| for bars that repeat (the PDF option)
     int repeatTolerance = 0;       // notes a folded bar may differ in (0 = exactly alike)
+    int barsPerRow = 0;            // bars in each row (system); 0 = as many as fit (flowing)
+    bool markRepeats = false;      // without condenseRepeats: find the repeats for repeatMarks() (screen only)
+    bool rhythm = true;            // note values (stems, beams, rests) under the staff; off: fret numbers only
 };
 
 struct EngraveStyle {
@@ -73,8 +76,25 @@ public:
         double x = 0, y = 0;         // mm
         double top = 0, bottom = 0;  // staff top/bottom of the system (mm)
     };
-    // Where a musical position lies on the pages (interpolated between events).
+    // Where a musical position lies on the pages (interpolated between events). With condensed
+    // repeats a bar of a later pass lies in the printed bar it repeats, so the playhead goes
+    // back to the repeat sign.
     std::optional<PagePos> position(double ticks, int string = 1) const;
+    // The position in the printed bars: ticks of a later pass of a condensed repeat are moved
+    // to the bar that is printed for it (unchanged otherwise).
+    double printedTicks(double ticks) const;
+
+    // Bars that repeat earlier bars (markRepeats, not condensed), one mark per run in a row:
+    // a first pass (source) or a later pass (repeat of ofFirst..ofLast, 0-based song bars).
+    struct RepeatMark {
+        int page = 0;
+        double x0 = 0, x1 = 0, top = 0, bottom = 0;  // mm, the staff of the row
+        bool source = false;  // the first pass: played `times` times in all
+        int times = 0;
+        int ofFirst = 0, ofLast = 0;  // a later pass: the bars it repeats
+        bool varies = false;  // only nearly alike (tolerance)
+    };
+    const std::vector<RepeatMark>& repeatMarks() const { return marks_; }
     // Musical position (ticks, not snapped) and string under a point on a page.
     std::optional<std::pair<double, int>> hit(int page, double xMm, double yMm, double* rowEndTicks = nullptr) const;
 
@@ -116,9 +136,13 @@ private:
     std::vector<System> systems_;
     std::vector<Page> pages_;
     std::vector<NoteBox> boxes_;
+    std::vector<std::pair<int, int>> laidOf_;  // per song bar: (system, bar in it) where it is printed
+    std::vector<RepeatMark> marks_;
     int strings_ = 6;
     int firstBar_ = 0, lastBar_ = 0;
     bool header_ = true;
+    bool rhythm_ = true;
+    double rhythmDepth_ = 9.0;  // room under the staff: stems and beams, or a small gap without them
 };
 
 }  // namespace fl

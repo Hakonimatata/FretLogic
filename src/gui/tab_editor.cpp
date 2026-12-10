@@ -223,6 +223,18 @@ void TabEditor::setDuration(Tick ticks) {
     editSelection(tr("Set duration"), [ticks](Project& p, const IdSet& ids) { setDurationTicks(p, ids, ticks); });
 }
 
+void TabEditor::legato() {
+    // Only the selected notes (Description.md "Runde 14"): nothing selected does nothing.
+    const IdSet ids = c_->selection();
+    if (ids.empty()) {
+        emit hint(tr("Quick legato: select the notes first (Ctrl+drag or Ctrl+A)"));
+        return;
+    }
+    int changed = 0;
+    if (c_->edit(tr("Quick legato"), [&](Project& p) { changed = legatoNotes(p, ids); }))
+        emit hint(tr("%n note(s) now last until the next one", nullptr, changed));
+}
+
 void TabEditor::escape() {
     digitBuffer_.clear();
     if (!c_->selection().empty()) {

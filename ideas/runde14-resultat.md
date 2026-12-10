@@ -114,3 +114,21 @@ cd C:\Users\hakon\repos\FretLogic-runde13
 .\build.cmd        # bygg + tester
 .\build.cmd run
 ```
+
+## Tillegg etter runden (grenen `fix-record-button`)
+
+- **Opptak, enklere:** bare opptaksknappen i transportlinja og ringen på et spor. Verktøylinjeknappen, *Record a Layer* og *Arm for Recording* er fjernet. Opptaksmenyen viser hvilket spor opptaket havner i, og pila ved knappen er ryddet opp.
+- **Quick legato (Ctrl+L):** hver note varer til neste note starter, som i FL Studio. Gjelder utvalget, ellers alle noter, og finnes også som knapp. Loop er flyttet til Ctrl+Shift+L.
+- **Loop-området** tegnes svakt over opptakene, og kantene kan dras (Alt gir fri plassering).
+- **Page › Layout-menyen:**
+  - *Show What Repeats* fargelegger første gang med «×N» og gjentakelsene med «= takter» eller «≈ takter».
+  - *Write Repeats Once* kondenserer arket. Spillehodet går da over de gjentatte taktene igjen ved hver runde.
+  - Antall takter per rad: flytende, eller 2–8.
+  - *Show Note Values* slår rytmen av og på.
+  - PDF-dialogen bruker de samme innstillingene.
+- **Tester:**
+  - 187 testtilfeller er grønne.
+  - Røyktester:
+    - `--smoke-view clips` dekker nå også loop-området (høyredrag, begge kantene);
+    - `--smoke-layout` er ny;
+    - `--smoke-record` er fortsatt OK.

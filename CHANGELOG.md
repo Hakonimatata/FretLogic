@@ -10,11 +10,18 @@ New entries go under **Unreleased**. `build.cmd release X.Y.Z` turns that headin
 
 ## Unreleased
 
+### One row of buttons
+- The main toolbar is gone. Its buttons joined the transport bar: the panel buttons at its ends, *Follow Playhead* as a small button after Return to Start, Undo, Redo and one *Export ▾* button (PDF, MIDI). New, Open and Save are in the File menu (Ctrl+N, O, S); Import and Analyze were there twice and are now only in the transport bar, where Analyze follows the selection.
+- In a narrow window the transport bar gets compact (Analyze and Export show only their icon, the clock time hides) instead of making the window wider.
+- One zoom: the editor toolbar's zoom and fit work in every view (the time axis in Timeline and Piano Roll, the page in Page), as do Ctrl++, Ctrl+- and Ctrl+0.
+- The editor toolbar shows the note tools (techniques, note values, legato, lock, delete) only when notes are selected; otherwise a short hint stands in their place. They are the last items in the bar, so nothing else moves.
+
 ### Recording in the timeline
 - The Record window is gone: recording happens in the timeline. Arm a lane with the ring in its gutter (or leave it: a new lane), press the record button in the transport bar (Ctrl+Shift+N), and play after the count-in.
 - The take's waveform grows in its lane and the notes you play appear in the tab and the page view (red outlines) while you record.
 - Space, Stop or the record button keeps the take as a clip from where you started, over what the armed lane had there or on a new lane. One Ctrl+Z removes it. Esc throws it away.
 - The arrow on the record button holds the input, channel, boost with a level meter, count-in (off, 1 or 2 bars), play along and *Analyze the take when it is done*.
+- Fewer ways in, to keep it simple: the record button in the transport bar and the ring on a lane. The toolbar button, *Record a Layer* and the lane menu's *Arm for Recording* are gone; the record menu says which lane the take goes into. The arrow next to the record button looks tidier.
 
 ### Playback
 - An imported file plays sooner: resampling is about 4× faster and clip edits no longer resample the audio again. While audio loads, the play button shows a turning ring, and Play starts by itself once the audio is in.
@@ -23,9 +30,17 @@ New entries go under **Unreleased**. `build.cmd release X.Y.Z` turns that headin
 
 ### Editing
 - A slide (or hammer-on/pull-off) can always be removed: also when the note before it no longer fits or has gone, from the note it starts on, and by clicking the slide line or slur itself (it selects the note; press / or H).
+- **Quick legato** (Ctrl+L, as in FL Studio): each selected note lasts until the next note starts (nothing selected: a hint, no change). Also a toolbar button. Loop on/off moved to Ctrl+Shift+L.
+- The loop range (right-drag in the timeline) is tinted over the clips, and its edges can be dragged (Alt: no snapping).
+
+### Page view
+- A *Layout* menu in the page view's toolbar: *Show What Repeats* tints the first pass with "×N" and later passes with "= bars" (alike) or "≈ bars" (nearly alike); *Write Repeats Once* condenses the page with repeat signs, and the playhead goes over the repeated bars again on each pass.
+- Bars per row: flowing as before, or a fixed 2, 3, 4, 5, 6 or 8 per row.
+- *Show Note Values* turns rhythm (stems, beams, rests) on or off, leaving only the tab.
 
 ### PDF export
 - *Write repeated bars once, with repeat signs*: repeated passages print once between repeat signs with "3x", with first and second endings when the last bar differs. Optionally nearly alike bars (1 or 2 notes different) fold too, marked ≈. The dialog shows how many bars will print.
+- The PDF dialog also has bars per row and note values on/off. These choices are shared with the page view's *Layout* menu, so the page shows what will print.
 
 ## 1.0.0 - 2026-12-06
 

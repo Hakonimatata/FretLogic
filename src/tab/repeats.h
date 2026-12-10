@@ -23,6 +23,7 @@ struct PrintedBar {
     int times = 0;             // passes of the repeat that ends after this bar (written when > 2)
     int ending = 0;            // 1 or 2: the bar is a first or second ending
     bool varies = false;       // folded with a tolerance: a later pass differs a little
+    std::vector<int> plays;    // the song's bars this printed bar stands for, in playing order
 };
 
 // What a bar prints: its rhythm (note values, rests) and every note's string, fret and

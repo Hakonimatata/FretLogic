@@ -814,6 +814,25 @@ void setNoteSpans(Project& p, const std::vector<NoteSpan>& spans) {
     else sortNotes(p.notes);
 }
 
+int legatoNotes(Project& p, const IdSet& ids) {
+    std::vector<Tick> starts;
+    for (const TabNote& n : p.notes)
+        if (ids.count(n.id)) starts.push_back(n.startTick);
+    std::sort(starts.begin(), starts.end());
+    starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+    std::vector<NoteSpan> spans;
+    for (const TabNote& n : p.notes) {
+        if (!ids.count(n.id)) continue;
+        const auto next = std::upper_bound(starts.begin(), starts.end(), n.startTick);
+        if (next == starts.end()) continue;  // the last notes keep their length
+        const Tick d = *next - n.startTick;
+        if (d != n.durationTicks) spans.push_back({n.id, n.startTick, d});
+    }
+    if (spans.empty()) throw EditError("The notes already last until the next one");
+    setNoteSpans(p, spans);
+    return static_cast<int>(spans.size());
+}
+
 std::vector<std::string> duplicateNotes(Project& p, const IdSet& ids, Tick deltaTicks, int deltaPitch) {
     std::vector<TabNote> copies;
     for (const TabNote& n : p.notes)

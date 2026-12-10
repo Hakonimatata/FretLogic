@@ -15,6 +15,8 @@ struct PdfOptions {
     // Bars that print exactly alike are written once between repeat signs (tab/repeats.h).
     bool condenseRepeats = false;
     int repeatTolerance = 0;  // also fold bars that differ in at most this many notes
+    int barsPerRow = 0;       // bars in each row; 0 = as many as fit
+    bool rhythm = true;       // note values (stems, beams, rests) under the staff
     std::string appVersion;
 };
 

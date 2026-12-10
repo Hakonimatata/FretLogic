@@ -167,7 +167,9 @@ void TabLayout::layout(const LayoutOptions& o) {
     for (const PrintedBar& b : printed_) measureIdx_.push_back(static_cast<size_t>(b.measure));
     if (measureIdx_.empty()) return;
 
-    const double systemH = kAbove + staffH() + kRhythmDepth + kSystemGap;
+    rhythm_ = o.rhythm;
+    rhythmDepth_ = rhythm_ ? kRhythmDepth : 2.5;  // without note values the rows sit closer
+    const double systemH = kAbove + staffH() + rhythmDepth_ + kSystemGap;
     const double contentW = kPageW - 2 * kMarginX;
     // Room for the repeat signs (thick and thin line with two dots) inside the bar.
     auto signPad = [](const PrintedBar& b) { return (b.repeatStart ? kRepeatSignW : 0.0) + (b.repeatEnd ? kRepeatSignW : 0.0); };
@@ -184,15 +186,24 @@ void TabLayout::layout(const LayoutOptions& o) {
         const double avail = contentW - kClefW - (s.showTimeSig ? kTimeSigW : 0.0);
         double used = 0;
         std::vector<size_t> ks;  // positions in measureIdx_
-        while (i < measureIdx_.size() && (ks.empty() || used + minWidth[i] <= avail)) {
+        // A fixed number of bars per row, or as many as fit (flowing).
+        const int perRow = std::max(0, o.barsPerRow);
+        while (i < measureIdx_.size() &&
+               (ks.empty() || (perRow > 0 ? static_cast<int>(ks.size()) < perRow : used + minWidth[i] <= avail))) {
             used += minWidth[i];
             ks.push_back(i);
             ++i;
         }
         s.last = i >= measureIdx_.size();
         double scale = avail / used;
-        if (s.last && scale > 1.5) scale = 1.0;  // do not stretch a short final line
-        scale = std::max(scale, 0.5);
+        if (perRow > 0) {
+            // Fixed bars per row: every row fills the width (bars squeezed if need be); a short
+            // last row keeps the width its bars would have in a full row.
+            if (static_cast<int>(ks.size()) < perRow) scale *= static_cast<double>(ks.size()) / perRow;
+        } else {
+            if (s.last && scale > 1.5) scale = 1.0;  // do not stretch a short final line
+            scale = std::max(scale, 0.5);
+        }
         s.x0 = kMarginX;
         s.contentX = s.x0 + kClefW + (s.showTimeSig ? kTimeSigW : 0.0);
         double x = s.contentX;
@@ -244,9 +255,95 @@ void TabLayout::layout(const LayoutOptions& o) {
                     boxes_.push_back({ni, s.page, le.x, s.top + (n.position.string - 1) * kLine, w});
                 }
             }
+    // Where each bar of the song is printed (a later pass of a repeat: in the bar it repeats).
+    laidOf_.assign(measures_.size(), {-1, -1});
+    for (size_t si = 0; si < systems_.size(); ++si)
+        for (size_t mi = 0; mi < systems_[si].measures.size(); ++mi)
+            for (int m : systems_[si].measures[mi].bar.plays)
+                if (m >= 0 && static_cast<size_t>(m) < measures_.size())
+                    laidOf_[static_cast<size_t>(m)] = {static_cast<int>(si), static_cast<int>(mi)};
+
+    // Repeat marks for the screen: every bar written out, the repeats found as for condensing.
+    if (o.markRepeats && !o.condenseRepeats) {
+        const auto fold = printedBars(measures_, notes_, firstBar_, lastBar_, true, o.repeatTolerance);
+        const size_t n = measures_.size();
+        std::vector<int> repeatOf(n, -1), times(n, 0), block(n, -1);
+        std::vector<bool> varies(n, false);
+        int blockId = -1;
+        for (const PrintedBar& b : fold) {
+            if (b.repeatStart || b.ending == 2 || b.plays.size() < 2) ++blockId;
+            for (size_t t = 0; t < b.plays.size(); ++t) {
+                const auto m = static_cast<size_t>(b.plays[t]);
+                if (m >= n) continue;
+                block[m] = blockId;
+                varies[m] = b.varies;
+                if (t == 0) times[m] = static_cast<int>(b.plays.size());
+                else repeatOf[m] = b.plays[0];
+            }
+        }
+        for (const System& s : systems_) {
+            RepeatMark cur;
+            bool open = false;
+            int prevM = -1;
+            auto flush = [&] {
+                if (open) marks_.push_back(cur);
+                open = false;
+            };
+            for (const LaidMeasure& lm : s.measures) {
+                const int m = static_cast<int>(lm.measure);
+                const bool isRepeat = repeatOf[static_cast<size_t>(m)] >= 0;
+                const bool isSource = !isRepeat && times[static_cast<size_t>(m)] >= 2;
+                if (!isRepeat && !isSource) {
+                    flush();
+                    prevM = m;
+                    continue;
+                }
+                // A run goes on in the same block, with the next bar it repeats.
+                const bool goesOn = open && prevM == m - 1 && block[static_cast<size_t>(m)] == block[static_cast<size_t>(prevM)] &&
+                                    cur.source == isSource &&
+                                    (isSource || repeatOf[static_cast<size_t>(m)] == cur.ofLast + 1);
+                if (!goesOn) {
+                    flush();
+                    cur = RepeatMark{};
+                    cur.page = s.page;
+                    cur.x0 = lm.x0;
+                    cur.top = s.top;
+                    cur.bottom = s.top + staffH();
+                    cur.source = isSource;
+                    cur.times = times[static_cast<size_t>(m)];
+                    cur.ofFirst = isRepeat ? repeatOf[static_cast<size_t>(m)] : m;
+                    cur.ofLast = cur.ofFirst - 1;
+                    open = true;
+                }
+                cur.x1 = lm.x1;
+                cur.ofLast = isRepeat ? repeatOf[static_cast<size_t>(m)] : m;
+                cur.varies = cur.varies || varies[static_cast<size_t>(m)];
+                prevM = m;
+            }
+            flush();
+        }
+    }
 }
 
-std::optional<TabLayout::PagePos> TabLayout::position(double ticks, int string) const {
+double TabLayout::printedTicks(double ticks) const {
+    if (measures_.empty() || laidOf_.empty()) return ticks;
+    // The song bar holding the position (past the end: the last bar).
+    size_t sm = measures_.size() - 1;
+    for (size_t i = 0; i < measures_.size(); ++i)
+        if (ticks < static_cast<double>(measures_[i].end)) {
+            sm = i;
+            break;
+        }
+    if (ticks < static_cast<double>(measures_[sm].start)) return ticks;
+    const auto [si, mi] = laidOf_[sm];
+    if (si < 0) return ticks;
+    const size_t pm = systems_[static_cast<size_t>(si)].measures[static_cast<size_t>(mi)].measure;
+    if (pm == sm) return ticks;
+    return ticks - static_cast<double>(measures_[sm].start) + static_cast<double>(measures_[pm].start);
+}
+
+std::optional<TabLayout::PagePos> TabLayout::position(double songTicks, int string) const {
+    const double ticks = printedTicks(songTicks);
     for (const System& s : systems_)
         for (const LaidMeasure& lm : s.measures) {
             const Measure& m = measures_[lm.measure];
@@ -279,14 +376,14 @@ std::optional<std::pair<double, int>> TabLayout::hit(int page, double xMm, doubl
     double bestDist = 1e9;
     for (const System& s : systems_) {
         if (s.page != page || s.measures.empty()) continue;
-        const double top = s.top - kAbove, bottom = s.top + staffH() + kRhythmDepth;
+        const double top = s.top - kAbove, bottom = s.top + staffH() + rhythmDepth_;
         const double d = yMm < top ? top - yMm : yMm > bottom ? yMm - bottom : 0.0;
         if (d < bestDist) {
             bestDist = d;
             best = &s;
         }
     }
-    if (!best || bestDist > kAbove + kRhythmDepth) return std::nullopt;
+    if (!best || bestDist > kAbove + rhythmDepth_) return std::nullopt;
     const System& s = *best;
     const int string = std::clamp(static_cast<int>(std::lround((yMm - s.top) / kLine)) + 1, 1, strings_);
     if (rowEndTicks) *rowEndTicks = static_cast<double>(measures_[s.measures.back().measure].end);
@@ -378,7 +475,7 @@ void TabLayout::paintPage(QPainter& painter, int pg, double pxPerMm, const Engra
                 const double cx = le.x;
                 stemX[le.event] = cx;
                 if (e.rest) {
-                    drawRest(g, cx, top, strings_, e.value, st.ink);
+                    if (rhythm_) drawRest(g, cx, top, strings_, e.value, st.ink);
                     continue;
                 }
                 for (size_t ni : e.notes) {
@@ -389,6 +486,7 @@ void TabLayout::paintPage(QPainter& painter, int pg, double pxPerMm, const Engra
                     const QColor hl = highlightOf(n);
                     g.text(cx, ny, label, fretFont, Qt::AlignHCenter | Qt::AlignVCenter, inkOf(n), &st.paper, &hl);
                 }
+                if (!rhythm_) continue;  // fret numbers only
                 const double stemTop = bottom + 1.6;
                 const double stemBottom = bottom + (e.value.base >= 2 ? kRhythmDepth - 1.5 : 0);
                 if (e.value.base == 2) g.line(cx, stemTop, cx, stemTop + (stemBottom - stemTop) * 0.5, 0.2, st.ink);
@@ -404,7 +502,7 @@ void TabLayout::paintPage(QPainter& painter, int pg, double pxPerMm, const Engra
                 }
             }
             // Beams
-            for (size_t ei = 0; ei < m.events.size(); ++ei) {
+            for (size_t ei = 0; rhythm_ && ei < m.events.size(); ++ei) {
                 const RhythmEvent& e = m.events[ei];
                 if (e.beamGroup < 0 || e.rest) continue;
                 size_t ej = ei;

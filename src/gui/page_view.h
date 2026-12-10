@@ -17,6 +17,18 @@ class TabLayout;
 
 namespace fl::ui {
 
+// How the tab is laid out on the pages, shared by the page view and the PDF export (one set
+// of settings, so the page shows what will be printed). markRepeats is screen-only.
+struct PageLayoutSettings {
+    bool condenseRepeats = false;  // repeated bars written once between repeat signs
+    int repeatTolerance = 0;       // notes a folded bar may differ in
+    int barsPerRow = 0;            // 0 = as many as fit
+    bool rhythm = true;            // note values under the staff
+    bool markRepeats = true;       // tint the bars that repeat earlier bars (page view only)
+    static PageLayoutSettings load();
+    void save() const;
+};
+
 class Controller;
 class TabEditor;
 
@@ -31,6 +43,7 @@ public:
     void setZoom(double percent);  // 100 % = real size on a 96 dpi screen
     double zoom() const { return zoomPercent_; }
     void fitWidth(int viewportWidth);
+    void relayout();  // after the page layout settings changed
     void setFollowPlayhead(bool on) { follow_ = on; }
     QSize sizeHint() const override;
 

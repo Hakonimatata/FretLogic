@@ -7,6 +7,7 @@
 #include <QAction>
 #include <QFile>
 #include <QFileInfo>
+#include <QLabel>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QSettings>
@@ -799,7 +800,7 @@ void runRecordSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString&
 
     const int lanesBefore = c.laneCount();
     const size_t clipsBefore = c.clips().size();
-    // Arm lane 1 with its ring, click again to disarm; then arm a new lane (as the menu does).
+    // Arm lane 1 with its ring, click again to disarm; then arm a new lane (as the record panel's "Into" text explains).
     click(wave, wave->armCenter(0));
     *report << QString("ring click on lane 1: armed=%1").arg(rec->armedLane());
     click(wave, wave->armCenter(0));
@@ -912,12 +913,32 @@ int main(int argc, char* argv[]) {
     QCommandLineOption smokeView("smoke-view",
                                  "Developer: open the file in this view (timeline, page or piano), save --smoke-screenshot and quit",
                                  "view");
+    QCommandLineOption smokeLayout("smoke-layout",
+                                   "Developer: page layout for this run, e.g. condense=1,marks=1,rows=4,rhythm=0,tol=1 "
+                                   "(your settings are put back)",
+                                   "spec");
     for (auto* o : {&smokeImport, &smokeAnalyze, &smokeShot, &smokeSave, &smokePdf, &smokeLog, &smokeSize, &smokeSound,
-                    &smokeGuitar, &smokeRecord, &smokeLayer, &smokeView, &smokeMidi, &smokeTheme}) {
+                    &smokeGuitar, &smokeRecord, &smokeLayer, &smokeView, &smokeMidi, &smokeTheme, &smokeLayout}) {
         o->setFlags(QCommandLineOption::HiddenFromHelp);
         cli.addOption(*o);
     }
     cli.process(app);
+    if (cli.isSet(smokeLayout)) {
+        // The page layout for this run only: the user's choices come back when it quits.
+        const fl::ui::PageLayoutSettings saved = fl::ui::PageLayoutSettings::load();
+        fl::ui::PageLayoutSettings l = saved;
+        for (const QString& kv : cli.value(smokeLayout).split(',', Qt::SkipEmptyParts)) {
+            const QString k = kv.section('=', 0, 0).trimmed();
+            const int v = kv.section('=', 1, 1).toInt();
+            if (k == "condense") l.condenseRepeats = v != 0;
+            else if (k == "marks") l.markRepeats = v != 0;
+            else if (k == "rows") l.barsPerRow = v;
+            else if (k == "rhythm") l.rhythm = v != 0;
+            else if (k == "tol") l.repeatTolerance = v;
+        }
+        l.save();
+        QObject::connect(&app, &QCoreApplication::aboutToQuit, [saved] { saved.save(); });
+    }
 
     fl::ui::Controller controller;
     fl::ui::MainWindow window(&controller);
@@ -1000,6 +1021,140 @@ int main(int argc, char* argv[]) {
                 });
             });
         });
+    } else if (cli.isSet(smokeView) && cli.value(smokeView) == "toolbar" && !cli.positionalArguments().isEmpty()) {
+        // One row of buttons and note tools that follow the selection (Description.md "Runde 14"
+        // and the GUI clean-up): checks that the main toolbar is gone and the window's buttons sit
+        // in the transport bar, that the editor bar shows a hint and no note tools without a
+        // selection (screenshot out.png), that Ctrl+L does nothing then, that a real click on a
+        // note brings the tools in without moving anything to their left (out_selected.png),
+        // that Quick legato works on the selection, and that the bar fits a 1280 px window
+        // (out_narrow.png). Not saved.
+        const QString path = QDir::fromNativeSeparators(cli.positionalArguments().first());
+        const QString png = cli.value(smokeShot), log = cli.value(smokeLog);
+        QTimer::singleShot(0, &window, [&window, &controller, path, png, log] {
+            window.openFromCommandLine(path);
+            QTimer::singleShot(1500, &window, [&window, &controller, png, log] {
+                QStringList report;
+                auto shot = [png](QWidget* w, const QString& suffix) {
+                    if (png.isEmpty()) return;
+                    QString name = png;
+                    name.insert(name.lastIndexOf('.'), suffix);
+                    w->grab().save(name);
+                };
+                controller.pause();
+                window.tabPane()->setView(fl::ui::TabPane::TimelineView);
+                controller.clearSelection();
+                QApplication::processEvents();
+                auto button = [&window](const QString& text) -> QToolButton* {
+                    for (QToolButton* b : window.findChildren<QToolButton*>())
+                        if (b->defaultAction() && b->defaultAction()->text() == text) return b;
+                    return nullptr;
+                };
+                auto action = [&window](const QString& text) -> QAction* {
+                    for (QAction* a : window.findChildren<QAction*>())
+                        if (a->text() == text) return a;
+                    return nullptr;
+                };
+                auto visible = [button](const QString& text) {
+                    QToolButton* b = button(text);
+                    return b && b->isVisible();
+                };
+                QLabel* noteHint = nullptr;
+                for (QLabel* l : window.tabPane()->findChildren<QLabel*>())
+                    if (l->text().startsWith("Select notes for")) noteHint = l;
+                QToolButton* expand = button("Expand editor");
+                QWidget* transport = window.findChild<QWidget*>("transport");
+                QToolButton* exportButton = window.findChild<QToolButton*>("exportButton");
+                const bool inTransport = exportButton && transport && transport->isAncestorOf(exportButton) &&
+                                         button("&Undo") && transport->isAncestorOf(button("&Undo"));
+                report << QString("main toolbar gone=%1, export/undo in the transport bar=%2, export enabled=%3")
+                              .arg(window.findChild<QWidget*>("mainToolbar") == nullptr)
+                              .arg(inTransport)
+                              .arg(exportButton && exportButton->isEnabled());
+                const int expandX = expand ? expand->mapTo(&window, QPoint(0, 0)).x() : -1;
+                report << QString("no selection: hint shown=%1, note tools shown=%2 (hammer %3, legato %4, delete %5)")
+                              .arg(noteHint && noteHint->isVisible())
+                              .arg(visible("Hammer-on / pull-off") || visible("Quick legato") || visible("Delete"))
+                              .arg(visible("Hammer-on / pull-off"))
+                              .arg(visible("Quick legato"))
+                              .arg(visible("Delete"));
+                shot(&window, "");
+                const QString undoBefore = controller.undoText();
+                if (QAction* legato = action("Quick &Legato")) legato->trigger();
+                QApplication::processEvents();
+                report << QString("Ctrl+L with nothing selected: undo unchanged=%1, status \"%2\"")
+                              .arg(controller.undoText() == undoBefore)
+                              .arg(window.statusBar()->currentMessage());
+                // A real click on the first note drawn well inside the timeline tab.
+                auto* view = window.findChild<fl::ui::TabView*>();
+                QPointF at(-1, -1);
+                for (const fl::TabNote& n : controller.project().notes) {
+                    const QRectF r = view->noteRect(n);
+                    if (r.left() > 120 && r.right() < view->width() - 40 && r.top() > 0 && r.bottom() < view->height()) {
+                        at = r.center();
+                        break;
+                    }
+                }
+                auto click = [view](QPointF pos) {
+                    QMouseEvent press(QEvent::MouseButtonPress, pos, view->mapToGlobal(pos), Qt::LeftButton, Qt::LeftButton,
+                                      Qt::NoModifier);
+                    QApplication::sendEvent(view, &press);
+                    QMouseEvent release(QEvent::MouseButtonRelease, pos, view->mapToGlobal(pos), Qt::LeftButton,
+                                        Qt::NoButton, Qt::NoModifier);
+                    QApplication::sendEvent(view, &release);
+                    QApplication::processEvents();
+                };
+                if (at.x() >= 0) click(at);
+                QTimer::singleShot(300, &window, [&window, &controller, report, shot, visible, noteHint, expand, expandX,
+                                                  action, view, png, log]() mutable {
+                    const int expandXAfter = expand ? expand->mapTo(&window, QPoint(0, 0)).x() : -2;
+                    report << QString("click a note: selected=%1, hint shown=%2, note tools shown=%3 (hammer %4, legato "
+                                      "%5, delete %6), expand button x %7 -> %8 (unmoved=%9)")
+                                  .arg(controller.selection().size())
+                                  .arg(noteHint && noteHint->isVisible())
+                                  .arg(visible("Hammer-on / pull-off") && visible("Quick legato") && visible("Delete"))
+                                  .arg(visible("Hammer-on / pull-off"))
+                                  .arg(visible("Quick legato"))
+                                  .arg(visible("Delete"))
+                                  .arg(expandX)
+                                  .arg(expandXAfter)
+                                  .arg(expandX == expandXAfter);
+                    shot(&window, "_selected");
+                    // Quick legato on a selection of the first bars' notes.
+                    window.tabPane()->editor()->selectAll();
+                    QApplication::processEvents();
+                    const size_t selected = controller.selection().size();
+                    if (QAction* legato = action("Quick &Legato")) legato->trigger();
+                    QApplication::processEvents();
+                    report << QString("Ctrl+L on %1 selected notes: undo=\"%2\", status \"%3\"")
+                                  .arg(selected)
+                                  .arg(controller.undoText())
+                                  .arg(window.statusBar()->currentMessage());
+                    if (controller.undoText() == "Quick legato") controller.undo();
+                    controller.clearSelection();
+                    // A smaller window: does the one row still fit?
+                    window.showNormal();
+                    window.resize(1280, 800);
+                    QTimer::singleShot(400, &window, [&window, report, shot, png, log]() mutable {
+                        QWidget* transport = window.findChild<QWidget*>("transport");
+                        auto* exportButton = window.findChild<QToolButton*>("exportButton");
+                        report << QString("1280 px window (got %1 px): transport bar %2 px wide, needs at least %3 px (fits=%4), "
+                                          "compact (Export shows its icon only)=%5")
+                                      .arg(window.width())
+                                      .arg(transport->width())
+                                      .arg(transport->minimumSizeHint().width())
+                                      .arg(transport->width() >= transport->minimumSizeHint().width())
+                                      .arg(exportButton && exportButton->toolButtonStyle() == Qt::ToolButtonIconOnly);
+                        shot(&window, "_narrow");
+                        if (!log.isEmpty()) {
+                            QFile f(log);
+                            if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(report.join('\n').toUtf8() + '\n');
+                        }
+                        QApplication::exit(0);
+                    });
+                });
+            });
+        });
     } else if (cli.isSet(smokeView) && cli.value(smokeView) == "clips" && !cli.positionalArguments().isEmpty()) {
         // Clips never overlap on a lane (Description.md "Runde 12"): open the project, cut the
         // recording into A [0, 10] and B [14, end], then drag with real mouse events (Alt: no
@@ -1026,14 +1181,14 @@ int main(int argc, char* argv[]) {
                 tl->setScroll(0.0);
                 QApplication::processEvents();
                 const double headerY = 22 + 6;  // lane 0's clip header (kRulerH = 22)
-                auto drag = [view, tl](double fromT, double toT, double y) {
+                auto drag = [view, tl](double fromT, double toT, double y, Qt::MouseButton button = Qt::LeftButton) {
                     const QPointF from(tl->xForTime(fromT), y), to(tl->xForTime(toT), y);
-                    auto send = [view](QEvent::Type type, QPointF pos, Qt::MouseButtons buttons) {
-                        QMouseEvent ev(type, pos, view->mapToGlobal(pos), Qt::LeftButton, buttons, Qt::AltModifier);
+                    auto send = [view, button](QEvent::Type type, QPointF pos, Qt::MouseButtons buttons) {
+                        QMouseEvent ev(type, pos, view->mapToGlobal(pos), button, buttons, Qt::AltModifier);
                         QApplication::sendEvent(view, &ev);
                     };
-                    send(QEvent::MouseButtonPress, from, Qt::LeftButton);
-                    for (int i = 1; i <= 10; ++i) send(QEvent::MouseMove, from + (to - from) * (i / 10.0), Qt::LeftButton);
+                    send(QEvent::MouseButtonPress, from, button);
+                    for (int i = 1; i <= 10; ++i) send(QEvent::MouseMove, from + (to - from) * (i / 10.0), button);
                     send(QEvent::MouseButtonRelease, to, Qt::NoButton);
                     QApplication::processEvents();
                 };
@@ -1050,6 +1205,18 @@ int main(int argc, char* argv[]) {
                 report << QString("move B by -2 s -> B starts at %1 (expected 12)").arg(clip(b).startS, 0, 'f', 3);
                 drag(13.0, 8.0, headerY);
                 report << QString("move B by -5 s more -> B starts at %1 (expected 10, flush with A)").arg(clip(b).startS, 0, 'f', 3);
+                // The loop range: a right-drag marks 20-25 s (drawn over the clips), then its right
+                // edge is dragged with the left button to 27 s.
+                drag(20.0, 25.0, 120.0, Qt::RightButton);
+                auto loopText = [&controller] {
+                    const auto& r = controller.loopRange();
+                    return r ? QString("[%1, %2]").arg(r->first, 0, 'f', 2).arg(r->second, 0, 'f', 2) : QString("none");
+                };
+                report << QString("right-drag 20 -> 25 -> loop %1 (expected [20.00, 25.00])").arg(loopText());
+                drag(25.0, 27.0, 120.0);
+                report << QString("drag the loop's right edge to 27 -> loop %1 (expected [20.00, 27.00])").arg(loopText());
+                drag(20.0, 18.0, 120.0);
+                report << QString("drag the loop's left edge to 18 -> loop %1 (expected [18.00, 27.00])").arg(loopText());
                 report << QString("undo=%1").arg(controller.undoText());
                 if (!png.isEmpty()) window.grab().save(png);
                 if (!log.isEmpty()) {

@@ -58,7 +58,7 @@ std::vector<PrintedBar> printedBars(const std::vector<Measure>& measures, const 
     first = std::max(first, 0);
     if (last < first) return out;
     if (!condense) {
-        for (int m = first; m <= last; ++m) out.push_back({m});
+        for (int m = first; m <= last; ++m) out.push_back({m, false, false, 0, 0, false, {m}});
         return out;
     }
     std::vector<std::string> key(measures.size());
@@ -110,7 +110,7 @@ std::vector<PrintedBar> printedBars(const std::vector<Measure>& measures, const 
             }
         }
         if (bestSaving == 0) {
-            out.push_back({i});
+            out.push_back({i, false, false, 0, 0, false, {i}});
             ++i;
             continue;
         }
@@ -122,6 +122,9 @@ std::vector<PrintedBar> printedBars(const std::vector<Measure>& measures, const 
             PrintedBar b{i + k};
             b.varies = varies;
             b.repeatStart = k == 0;
+            // The passes it stands for: every pass, except that a first ending is played once.
+            const int plays = bestVolta && k == bestLen - 1 ? 1 : passes;
+            for (int t = 0; t < plays; ++t) b.plays.push_back(i + k + t * bestLen);
             if (k == bestLen - 1) {
                 b.repeatEnd = true;
                 b.times = bestTimes;
@@ -132,6 +135,7 @@ std::vector<PrintedBar> printedBars(const std::vector<Measure>& measures, const 
         if (bestVolta) {
             PrintedBar second{i + 2 * bestLen - 1};
             second.ending = 2;
+            second.plays = {i + 2 * bestLen - 1};
             out.push_back(second);
             i += 2 * bestLen;
         } else {

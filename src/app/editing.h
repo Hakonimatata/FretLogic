@@ -107,6 +107,10 @@ struct NoteSpan {
     Tick durationTicks = 0;
 };
 void setNoteSpans(Project& p, const std::vector<NoteSpan>& spans);
+// FL Studio's quick legato (Ctrl+L): each note lasts until the next of the given notes starts
+// (notes that start together end together); the last ones keep their length. Returns how
+// many notes changed; throws when none would.
+int legatoNotes(Project& p, const IdSet& ids);
 
 // ---- duplicating
 // Copies of the notes, moved by deltaTicks (and deltaPitch). Copies at the same pitch keep

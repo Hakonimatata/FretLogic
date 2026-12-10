@@ -237,6 +237,13 @@ void drawGlyph(QPainter& p, const QString& name, double s, const QColor& fg) {
         f.setPixelSize(7);
         p.setFont(f);
         p.drawText(QRectF(2, 3, 20, 9), Qt::AlignLeft | Qt::AlignVCenter, "let ring");
+    } else if (name == "legato") {
+        // Quick legato: three piano-roll notes, each reaching the start of the next.
+        p.drawRoundedRect(QRectF(3, 15, 6, 4), 1, 1);
+        p.drawRoundedRect(QRectF(9, 10, 6, 4), 1, 1);
+        p.drawRoundedRect(QRectF(15, 5, 6, 4), 1, 1);
+        p.drawLine(QPointF(9, 13), QPointF(9, 19));
+        p.drawLine(QPointF(15, 8), QPointF(15, 14));
     } else if (name == "delete") {
         p.drawLine(QPointF(5, 7), QPointF(19, 7));
         p.drawPolyline(QPolygonF({{7, 7}, {8, 20}, {16, 20}, {17, 7}}));

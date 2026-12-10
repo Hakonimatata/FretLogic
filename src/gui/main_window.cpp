@@ -45,6 +45,7 @@
 #include "gui/inspector.h"
 #include "gui/midi_import_dialog.h"
 #include "gui/panels.h"
+#include "gui/page_view.h"
 #include "gui/recorder.h"
 #include "gui/sound_panel.h"
 #include "gui/tab_editor.h"
@@ -86,7 +87,7 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
     auto* av = new QVBoxLayout(audioPane);
     av->setContentsMargins(0, 0, 0, 0);
     av->setSpacing(0);
-    auto* transport = new TransportBar(c_);
+    auto* transport = transport_ = new TransportBar(c_);
     connect(transport, &TransportBar::importRequested, this, [this] { importAudio(false); });
     av->addWidget(transport);
     av->addWidget(waveform_, 1);
@@ -153,8 +154,8 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
 
     buildActions();
     buildMenus();
-    buildToolbar();
     buildDocks();
+    buildToolbar();
     if (QMenu* view = menuBar()->findChild<QMenu*>("viewMenu")) {
         view->addSeparator();
         QMenu* themes = view->addMenu(tr("&Theme"));
@@ -311,6 +312,8 @@ void MainWindow::buildActions() {
     selectAllAct_ = act(tr("Select &All"), "", QKeySequence::SelectAll, [this] { pane_->editor()->selectAll(); });
     splitAct_ = act(tr("&Split Note\tS"), "", QKeySequence(), [this] { pane_->editor()->splitSelection(); });
     mergeAct_ = act(tr("&Merge Notes\tJ"), "", QKeySequence(), [this] { pane_->editor()->mergeSelection(); });
+    legatoAct_ = act(tr("Quick &Legato"), "legato", QKeySequence(Qt::CTRL | Qt::Key_L), [this] { pane_->editor()->legato(); });
+    legatoAct_->setToolTip(tr("Each selected note lasts until the next one starts (as in FL Studio)"));
     lockAct_ = act(tr("&Lock/Unlock Position\tL"), "lock", QKeySequence(), [this] { pane_->editor()->toggleLock(); });
 
     analyzeAct_ = act(tr("&Analyze Recording"), "analyze", QKeySequence(Qt::CTRL | Qt::Key_R), [this] { c_->analyze(); });
@@ -321,7 +324,7 @@ void MainWindow::buildActions() {
 
     playAct_ = act(tr("&Play / Pause"), "play", QKeySequence(Qt::Key_Space), [this] { c_->togglePlay(); });
     stopAct_ = act(tr("&Stop"), "stop", QKeySequence(Qt::SHIFT | Qt::Key_Space), [this] { c_->stop(); });
-    loopAct_ = act(tr("&Loop"), "loop", QKeySequence(Qt::CTRL | Qt::Key_L), [this] { c_->setLoopEnabled(!c_->loopEnabled()); });
+    loopAct_ = act(tr("&Loop"), "loop", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_L), [this] { c_->setLoopEnabled(!c_->loopEnabled()); });
     loopAct_->setCheckable(true);
     metronomeAct_ = act(tr("&Metronome"), "metronome", QKeySequence(Qt::CTRL | Qt::Key_K), [this] { c_->setMetronome(!c_->metronome()); });
     metronomeAct_->setCheckable(true);
@@ -333,11 +336,15 @@ void MainWindow::buildActions() {
     }
 
     zoomInAct_ = act(tr("Zoom &In"), "zoom-in", QKeySequence(Qt::CTRL | Qt::Key_Equal),
-                     [this] { timeline_->zoom(1.4, c_->positionS()); });
+                     [this] { pane_->zoomIn(); });
     zoomInAct_->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Equal), QKeySequence(Qt::CTRL | Qt::Key_Plus)});
     zoomOutAct_ = act(tr("Zoom &Out"), "zoom-out", QKeySequence(Qt::CTRL | Qt::Key_Minus),
-                      [this] { timeline_->zoom(1 / 1.4, c_->positionS()); });
-    fitAct_ = act(tr("&Fit Song"), "fit", QKeySequence(Qt::CTRL | Qt::Key_0), [this] { timeline_->fitAll(); });
+                      [this] { pane_->zoomOut(); });
+    fitAct_ = act(tr("&Fit"), "fit", QKeySequence(Qt::CTRL | Qt::Key_0), [this] { pane_->fit(); });
+    // Zoom follows the editor view: the time axis (waveform, timeline, piano roll) or the page.
+    zoomInAct_->setToolTip(tr("Zoom in (Ctrl++): the time axis in Timeline and Piano Roll, the page in Page"));
+    zoomOutAct_->setToolTip(tr("Zoom out (Ctrl+-): the time axis in Timeline and Piano Roll, the page in Page"));
+    fitAct_->setToolTip(tr("Fit (Ctrl+0): the whole song in Timeline and Piano Roll, the page width in Page"));
     followAct_ = act(tr("Follow &Playhead"), "follow", QKeySequence(), [this] {
         followPlayhead_ = followAct_->isChecked();
         pane_->setFollowPlayhead(followPlayhead_);
@@ -392,6 +399,7 @@ void MainWindow::buildMenus() {
     edit->addSeparator();
     edit->addAction(splitAct_);
     edit->addAction(mergeAct_);
+    edit->addAction(legatoAct_);
     edit->addAction(lockAct_);
     edit->addSeparator();
     QAction* selectHard = edit->addAction(tr("Select &Hard-to-Play Notes"), this, [this] {
@@ -448,8 +456,6 @@ void MainWindow::buildMenus() {
     });
     setIcon(muteClip, "mute");
     audio->addAction(tr("&Cut Audio in Loop Range"), this, [this] { c_->cutLoopRange(); });
-    QAction* layer = audio->addAction(tr("Record a &Layer"), this, [this] { recordLayer(); });
-    setIcon(layer, "layers");
     connect(audio, &QMenu::aboutToShow, this, [this, audio] {
         const bool has = c_->hasAudio(), sel = !c_->selectedClip().empty();
         const auto acts = audio->actions();
@@ -533,35 +539,32 @@ void MainWindow::buildMenus() {
 }
 
 void MainWindow::buildToolbar() {
-    auto* tb = addToolBar(tr("Main"));
-    tb->setObjectName("mainToolbar");
-    tb->setMovable(false);
-    tb->setFloatable(false);
-    tb->toggleViewAction()->setVisible(false);
-    tb->setIconSize(QSize(20, 20));
-    tb->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    for (QAction* a : {newAct_, openAct_, saveAct_}) tb->addAction(a);
-    tb->addSeparator();
-    tb->addAction(importAct_);
-    tb->addAction(recordAct_);
-    tb->addAction(analyzeAct_);
-    tb->addSeparator();
-    tb->addAction(undoAct_);
-    tb->addAction(redoAct_);
-    tb->addSeparator();
-    tb->addAction(zoomOutAct_);
-    tb->addAction(zoomInAct_);
-    tb->addAction(fitAct_);
-    tb->addAction(followAct_);
-    auto* spacer = new QWidget;
-    spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    tb->addWidget(spacer);
-    tb->addAction(exportPdfAct_);
-    tb->addAction(exportMidiAct_);
-    // Icons only for the familiar ones (the text is the tooltip): the toolbar keeps its width
-    // when the Undo text changes, and fits beside the panel buttons.
-    for (QAction* a : {undoAct_, redoAct_, zoomOutAct_, zoomInAct_, fitAct_})
-        if (auto* b = qobject_cast<QToolButton*>(tb->widgetForAction(a))) b->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    // One row for everything: the window's few buttons join the transport bar (New, Open
+    // and Save are in the File menu, Import and Analyze are the bar's own buttons, and zoom
+    // is in the editor toolbar). Export is one button with a menu.
+    exportButton_ = new QToolButton;
+    exportButton_->setObjectName("exportButton");  // no menu indicator (theme.cpp): the text has its own arrow
+    ui::setIcon(exportButton_, "pdf");
+    exportButton_->setIconSize(QSize(18, 18));
+    exportButton_->setText(tr("Export ▾"));
+    exportButton_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    exportButton_->setAutoRaise(true);
+    exportButton_->setPopupMode(QToolButton::InstantPopup);
+    exportButton_->setToolTip(tr("Export the tab as PDF (Ctrl+P) or as a MIDI file"));
+    auto* exportMenu = new QMenu(exportButton_);
+    exportMenu->addAction(exportPdfAct_);
+    exportMenu->addAction(exportMidiAct_);
+    exportButton_->setMenu(exportMenu);
+    auto iconButton = [](QAction* a) {
+        auto* b = new QToolButton;
+        b->setDefaultAction(a);  // the tooltip follows the action ("Undo Trim clip")
+        b->setIconSize(QSize(18, 18));
+        b->setAutoRaise(true);
+        b->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        return b;
+    };
+    transport_->addWindowButtons(leftPanelAct_, rightPanelAct_, {followAct_},
+                                 {iconButton(undoAct_), iconButton(redoAct_), exportButton_});
 }
 
 void MainWindow::buildDocks() {
@@ -623,15 +626,6 @@ void MainWindow::buildDocks() {
         view->addAction(leftPanelAct_);
         view->addAction(rightPanelAct_);
     }
-    if (auto* tb = findChild<QToolBar*>("mainToolbar")) {
-        const QList<QAction*> acts = tb->actions();
-        tb->insertAction(acts.isEmpty() ? nullptr : acts.first(), leftPanelAct_);
-        if (!acts.isEmpty()) tb->insertSeparator(acts.first());
-        tb->addSeparator();
-        tb->addAction(rightPanelAct_);
-        for (QAction* a : {leftPanelAct_, rightPanelAct_})
-            if (auto* b = qobject_cast<QToolButton*>(tb->widgetForAction(a))) b->setToolButtonStyle(Qt::ToolButtonIconOnly);
-    }
 }
 
 // ------------------------------------------------------------------ state
@@ -663,6 +657,7 @@ void MainWindow::updateActions() {
     const bool hasNotes = !c_->project().notes.empty();
     exportPdfAct_->setEnabled(hasNotes);
     exportMidiAct_->setEnabled(hasNotes);
+    if (exportButton_) exportButton_->setEnabled(hasNotes);
     loopAct_->setChecked(c_->loopEnabled());
     metronomeAct_->setChecked(c_->metronome());
     for (int i = 0; i < 4; ++i) modeActs_[i]->setChecked(static_cast<int>(c_->mode()) == i);
@@ -820,17 +815,6 @@ void MainWindow::record() {
     r->toggle();
 }
 
-void MainWindow::recordLayer() {
-    // A layer: a take on a new lane, whatever is armed.
-    Recorder* r = c_->recorder();
-    if (r->active()) {
-        r->stop(true);
-        return;
-    }
-    if (c_->analysisRunning()) return;
-    if (r->armedLane() != c_->laneCount()) r->armLane(c_->laneCount());
-    r->start();
-}
 
 void MainWindow::relinkAudio() {
     const QString path = QFileDialog::getOpenFileName(this, tr("Locate Audio File"), lastDir(),
@@ -872,7 +856,9 @@ void MainWindow::exportPdf() {
     auto* condense = new QCheckBox(tr("Write repeated bars once, with repeat signs"));
     condense->setToolTip(tr("Bars that repeat in a row are written once between |: and :| (\"3x\" for more\n"
                             "passes); a passage that comes back with another last bar gets 1. and 2. endings."));
-    condense->setChecked(QSettings().value("export/condenseRepeats", false).toBool());
+    // The page view's layout settings: the PDF prints what the page view shows.
+    const PageLayoutSettings pageLayout = PageLayoutSettings::load();
+    condense->setChecked(pageLayout.condenseRepeats);
     auto* tolerance = new QComboBox;
     tolerance->addItem(tr("Only bars that are exactly alike"), 0);
     tolerance->addItem(tr("Also bars with 1 note different"), 1);
@@ -880,7 +866,7 @@ void MainWindow::exportPdf() {
     tolerance->setToolTip(tr("A transcription of a real performance seldom repeats note for note. With a tolerance,\n"
                              "nearly alike bars are folded too: the first pass is printed and the repeat sign gets\n"
                              "a ≈ (the notes of the later passes that differ are not on the page)."));
-    tolerance->setCurrentIndex(std::clamp(QSettings().value("export/repeatTolerance", 0).toInt(), 0, 2));
+    tolerance->setCurrentIndex(pageLayout.repeatTolerance);
     auto* condenseInfo = new QLabel;
     condenseInfo->setObjectName("muted");
     auto* tolRow = new QHBoxLayout;
@@ -889,6 +875,19 @@ void MainWindow::exportPdf() {
     tolRow->addWidget(condenseInfo, 1);
     v->addWidget(condense);
     v->addLayout(tolRow);
+    // Bars per row and note values.
+    auto* perRow = new QComboBox;
+    perRow->addItem(tr("As many as fit (flowing)"), 0);
+    for (int n : {2, 3, 4, 5, 6, 8}) perRow->addItem(tr("%1 bars").arg(n), n);
+    perRow->setCurrentIndex(std::max(0, perRow->findData(pageLayout.barsPerRow)));
+    auto* perRowRow = new QHBoxLayout;
+    perRowRow->addWidget(new QLabel(tr("Bars per row")));
+    perRowRow->addWidget(perRow);
+    perRowRow->addStretch(1);
+    v->addLayout(perRowRow);
+    auto* rhythm = new QCheckBox(tr("Show note values (stems, beams and rests under the tab)"));
+    rhythm->setChecked(pageLayout.rhythm);
+    v->addWidget(rhythm);
     auto barsChosen = [=] {
         LayoutOptions lo;
         if (range->isChecked()) {
@@ -926,8 +925,15 @@ void MainWindow::exportPdf() {
     }
     opt.condenseRepeats = condense->isChecked();
     opt.repeatTolerance = tolerance->currentData().toInt();
-    QSettings().setValue("export/condenseRepeats", opt.condenseRepeats);
-    QSettings().setValue("export/repeatTolerance", tolerance->currentIndex());
+    opt.barsPerRow = perRow->currentData().toInt();
+    opt.rhythm = rhythm->isChecked();
+    PageLayoutSettings saved = pageLayout;
+    saved.condenseRepeats = opt.condenseRepeats;
+    saved.repeatTolerance = opt.repeatTolerance;
+    saved.barsPerRow = opt.barsPerRow;
+    saved.rhythm = opt.rhythm;
+    saved.save();
+    pane_->pageView()->relayout();  // the page view follows the choices
     const QString base = c_->filePath() ? QString::fromStdWString(c_->filePath()->stem().wstring())
                                         : QString::fromStdString(c_->project().title);
     const QString path = QFileDialog::getSaveFileName(this, tr("Export PDF"), QDir(lastDir()).filePath(base + ".pdf"),
@@ -983,7 +989,8 @@ void MainWindow::shortcuts() {
            "<tr><td colspan=2><b>Playback</b></td></tr>"
            "<tr><td><b>Space</b></td><td>Play / pause</td></tr>"
            "<tr><td><b>Shift+Space</b></td><td>Stop</td></tr>"
-           "<tr><td><b>Ctrl+L</b></td><td>Loop on/off</td></tr>"
+           "<tr><td><b>Ctrl+Shift+L</b></td><td>Loop on/off</td></tr>"
+           "<tr><td><b>Ctrl+L</b></td><td>Quick legato: each selected note lasts until the next one</td></tr>"
            "<tr><td><b>Ctrl+K</b></td><td>Metronome</td></tr>"
            "<tr><td><b>Ctrl+1…4</b></td><td>Hear original / tab / both / A-B</td></tr>"
            "<tr><td><b>Alt+1 / 2 / 3</b></td><td>Focus the recording / tab / metronome (hear only it; again = all)</td></tr>"

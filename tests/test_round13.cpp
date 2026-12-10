@@ -17,6 +17,7 @@
 #include "test_helpers.h"
 
 using namespace fl;
+using Catch::Approx;
 
 namespace {
 
@@ -253,4 +254,87 @@ TEST_CASE("a tolerance folds nearly alike bars and marks them") {
     CHECK(bars[0].repeatEnd);
     CHECK(bars[0].varies);
     CHECK_FALSE(bars[1].varies);
+}
+
+TEST_CASE("quick legato makes each note last until the next one") {
+    Project p;
+    p.tempoMap = TempoMap::constant(120, 8);
+    // A two-note chord at 0, then single notes at 1.5 and 3 beats, all a 16th long.
+    const std::string a = addNote(p, 0, 5, 3, kPPQ / 4);
+    const std::string b = addNote(p, 0, 3, 2, kPPQ / 4);
+    const std::string c = addNote(p, kPPQ + kPPQ / 2, 2, 1, kPPQ / 4);
+    const std::string d = addNote(p, 3 * kPPQ, 1, 0, kPPQ / 4);
+    CHECK(legatoNotes(p, {a, b, c, d}) == 3);
+    CHECK(findNote(p, a)->durationTicks == kPPQ + kPPQ / 2);  // the chord ends together at c
+    CHECK(findNote(p, b)->durationTicks == kPPQ + kPPQ / 2);
+    CHECK(findNote(p, c)->durationTicks == kPPQ + kPPQ / 2);
+    CHECK(findNote(p, d)->durationTicks == kPPQ / 4);  // the last note keeps its length
+    CHECK(findNote(p, a)->startTick == 0);
+    // Only the given notes count: without c, b reaches d.
+    findNote(p, b)->durationTicks = kPPQ / 4;
+    legatoNotes(p, {b, d});
+    CHECK(findNote(p, b)->durationTicks == 3 * kPPQ);
+    // Nothing left to change: refused, so no empty undo step.
+    CHECK_THROWS_AS(legatoNotes(p, {b, d}), EditError);
+}
+
+TEST_CASE("page layout: bars per row, rhythm off and the playhead in condensed repeats") {
+    Project p;
+    p.tempoMap = TempoMap::constant(120, 64);
+    // A B A B C D E F: |: A B :| then four other bars.
+    for (int r = 0; r < 2; ++r) {
+        addBar(p, 2 * r, {0, 2, 3, 5});
+        addBar(p, 2 * r + 1, {7, 5, 3, 2});
+    }
+    for (int b = 4; b < 8; ++b) addBar(p, b, {b, b, b, b});
+    SECTION("a fixed number of bars per row") {
+        LayoutOptions lo;
+        lo.barsPerRow = 3;
+        const TabLayout layout(p, p.notes, lo);
+        CHECK(layout.systemCount() == 3);  // 3 + 3 + 2
+        lo.barsPerRow = 0;
+        CHECK(TabLayout(p, p.notes, lo).systemCount() < 3);  // flowing: as many as fit
+    }
+    SECTION("without note values the rows sit closer") {
+        LayoutOptions lo;
+        lo.barsPerRow = 1;
+        const TabLayout with(p, p.notes, lo);
+        lo.rhythm = false;
+        const TabLayout without(p, p.notes, lo);
+        const auto a = with.position(4.0 * 4 * kPPQ), b = without.position(4.0 * 4 * kPPQ);  // bar 5
+        REQUIRE(a);
+        REQUIRE(b);
+        CHECK(b->top < a->top);
+    }
+    SECTION("the second pass of a repeat is shown in the printed bar") {
+        LayoutOptions lo;
+        lo.condenseRepeats = true;
+        const TabLayout layout(p, p.notes, lo);
+        REQUIRE(layout.barCount() == 6);
+        const double barTicks = 4.0 * kPPQ;
+        CHECK(layout.printedTicks(2 * barTicks + 100) == Approx(100));            // bar 3 = bar 1 again
+        CHECK(layout.printedTicks(3 * barTicks + 50) == Approx(barTicks + 50));  // bar 4 = bar 2
+        CHECK(layout.printedTicks(5 * barTicks) == Approx(5 * barTicks));         // not repeated
+        const auto first = layout.position(100), again = layout.position(2 * barTicks + 100);
+        REQUIRE(first);
+        REQUIRE(again);
+        CHECK(again->x == Approx(first->x));
+        CHECK(again->top == Approx(first->top));
+    }
+    SECTION("written out, the repeats are marked on screen") {
+        LayoutOptions lo;
+        lo.markRepeats = true;
+        const TabLayout layout(p, p.notes, lo);
+        REQUIRE(layout.repeatMarks().size() == 2);
+        const auto& source = layout.repeatMarks()[0];
+        const auto& repeat = layout.repeatMarks()[1];
+        CHECK(source.source);
+        CHECK(source.times == 2);
+        CHECK_FALSE(repeat.source);
+        CHECK(repeat.ofFirst == 0);
+        CHECK(repeat.ofLast == 1);
+        CHECK(repeat.x0 > source.x1 - 1e-6);
+        lo.markRepeats = false;
+        CHECK(TabLayout(p, p.notes, lo).repeatMarks().empty());
+    }
 }
