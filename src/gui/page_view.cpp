@@ -22,6 +22,22 @@ namespace fl::ui {
 
 namespace {
 constexpr double kGap = 24.0;  // pixels between pages
+
+// A soft shadow under a page, a little lower than it, so the page lifts off the desk: rings that
+// fade out, stacked (the alpha adds up towards the edge).
+void paintPageShadow(QPainter& p, const QRectF& r, bool dark) {
+    constexpr int kSpread = 14;
+    constexpr double kDrop = 4.0;
+    const int peak = dark ? 26 : 16;  // a dark page needs more to stand out from a dark desk
+    p.save();
+    p.setPen(Qt::NoPen);
+    for (int k = kSpread; k >= 1; --k) {
+        const double t = 1.0 - static_cast<double>(k) / (kSpread + 1);
+        p.setBrush(QColor(0, 0, 0, static_cast<int>(std::lround(peak * t * t))));
+        p.drawRoundedRect(r.adjusted(-k, -k + kDrop, k, k + kDrop), k, k);
+    }
+    p.restore();
+}
 constexpr double kTop = 20.0;
 }  // namespace
 
@@ -33,6 +49,10 @@ PageView::PageView(Controller* c, TabEditor* editor, QWidget* parent) : QWidget(
     connect(c_, &Controller::selectionChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::highlightChanged, this, qOverload<>(&QWidget::update));
     connect(ed_, &TabEditor::caretChanged, this, qOverload<>(&QWidget::update));
+    connect(ed_, &TabEditor::positionsChanged, this, [this] {
+        hoverPosition_ = -1;
+        update();
+    });
     // The live notes of a take being recorded: the playhead's line, about ten times a second.
     connect(c_->recorder(), &Recorder::liveUpdated, this, [this, n = 0]() mutable {
         if (++n % 3 == 0) update(lastSysRect_.isNull() ? rect() : lastSysRect_);
@@ -165,6 +185,77 @@ QRectF PageView::noteRectWidget(size_t i) const {
     return QRectF(c.x() - w / 2, c.y() - h / 2, w, h);
 }
 
+int PageView::noteBoxOf(const std::string& id) const {
+    if (!layout_ || id.empty()) return -1;
+    for (size_t i = 0; i < layout_->noteBoxes().size(); ++i)
+        if (layout_->notes()[layout_->noteBoxes()[i].note].id == id) return static_cast<int>(i);
+    return -1;
+}
+
+std::vector<PageView::PositionBox> PageView::positionBoxes() const {
+    std::vector<PositionBox> out;
+    const int box = ed_->positionChoices().empty() ? -1 : noteBoxOf(ed_->positionsNote());
+    const TabNote* n = box < 0 ? nullptr : findNote(c_->project(), ed_->positionsNote());
+    if (!n) return out;
+    const auto& b = layout_->noteBoxes()[static_cast<size_t>(box)];
+    const double s = pxPerMm();
+    for (const TabEditor::PositionChoice& ch : ed_->positionChoices()) {
+        const QPointF c = toWidget(b.page, b.x, b.y + (ch.position.string - n->position.string) * layout_->lineSpacing());
+        const double w = ((ch.position.fret >= 10 ? 2.4 : 1.4) + 1.2) * s, h = 2.7 * s;
+        out.push_back({QRectF(c.x() - w / 2, c.y() - h / 2, w, h), ch.position, ch.cost, ch.easiest});
+    }
+    return out;
+}
+
+int PageView::positionAt(QPointF pos) const {
+    const auto boxes = positionBoxes();
+    for (size_t i = 0; i < boxes.size(); ++i)
+        if (boxes[i].rect.adjusted(-2, -1, 2, 1).contains(pos)) return static_cast<int>(i);
+    return -1;
+}
+
+void PageView::paintPositions(QPainter& p, const QColor& paper) {
+    const auto boxes = positionBoxes();
+    if (boxes.empty()) return;
+    const Palette& pal = colors();
+    const QRectF cur = noteRectWidget(static_cast<size_t>(noteBoxOf(ed_->positionsNote())));
+    double y0 = cur.center().y(), y1 = y0;
+    for (const PositionBox& b : boxes) {
+        y0 = std::min(y0, b.rect.center().y());
+        y1 = std::max(y1, b.rect.center().y());
+    }
+    QColor guide = pal.accent;
+    guide.setAlpha(90);
+    p.setPen(QPen(guide, 1.0, Qt::DashLine));
+    p.drawLine(QPointF(cur.center().x(), y0), QPointF(cur.center().x(), y1));
+    const double s = pxPerMm();
+    QFont num = tabFont(9.5);
+    num.setPixelSize(std::max(7, static_cast<int>(std::lround(2.3 * s))));
+    QFont small = uiFont(7);
+    small.setPixelSize(std::max(7, static_cast<int>(std::lround(1.7 * s))));
+    for (size_t i = 0; i < boxes.size(); ++i) {
+        const PositionBox& b = boxes[i];
+        const bool hover = static_cast<int>(i) == hoverPosition_;
+        p.setPen(Qt::NoPen);
+        p.setBrush(paper);  // hide the staff line under it
+        p.drawRoundedRect(b.rect, 3, 3);
+        QColor fill = pal.accent;
+        fill.setAlpha(hover ? 130 : 40);
+        p.setBrush(fill);
+        p.setPen(QPen(pal.accent, hover ? 1.5 : 1.0, b.easiest || hover ? Qt::SolidLine : Qt::DashLine));
+        p.drawRoundedRect(b.rect, 3, 3);
+        p.setFont(num);
+        p.setPen(hover ? (paper_ ? QColor(0, 0, 0) : pal.text) : (paper_ ? pal.accent.darker(125) : pal.accent));
+        p.drawText(b.rect, Qt::AlignCenter, QString::number(b.position.fret));
+        if (b.easiest) {  // named; how much harder the others are is in their tooltip
+            small.setBold(true);
+            p.setFont(small);
+            p.setPen(paper_ ? pal.accent.darker(125) : pal.accent);
+            p.drawText(QRectF(b.rect.right() + 0.8 * s, b.rect.top(), 14 * s, b.rect.height()), Qt::AlignLeft | Qt::AlignVCenter, tr("easiest"));
+        }
+    }
+}
+
 const TabNote* PageView::noteAt(QPointF pos) const {
     if (!layout_) return nullptr;
     for (size_t i = 0; i < layout_->noteBoxes().size(); ++i)
@@ -256,8 +347,8 @@ void PageView::paintEvent(QPaintEvent* ev) {
 
     for (int pg = 0; pg < layout_->pageCount(); ++pg) {
         const QRectF r = pageRect(pg);
-        if (!r.intersects(ev->rect())) continue;
-        p.fillRect(r.translated(3, 3), QColor(0, 0, 0, 70));  // drop shadow
+        if (!r.adjusted(-16, -16, 16, 20).intersects(ev->rect())) continue;
+        paintPageShadow(p, r, !paper_);
         p.save();
         p.translate(r.topLeft());
         p.setClipRect(QRectF(0, 0, r.width(), r.height()));
@@ -327,6 +418,7 @@ void PageView::paintEvent(QPaintEvent* ev) {
         p.drawPolygon(QPolygonF({{a.x() - 5, a.y() - 4}, {a.x() + 5, a.y() - 4}, {a.x(), a.y() + 3}}));
     }
     // While recording: the notes heard so far, red outlines on their strings.
+    paintPositions(p, st.paper);
     if (c_->recorder()->active()) {
         const double s = pxPerMm();
         p.setFont(uiFont(8, true));
@@ -366,6 +458,10 @@ void PageView::mousePressEvent(QMouseEvent* e) {
     if (e->button() != Qt::LeftButton) return;
     pressPos_ = e->position();
     const bool ctrl = e->modifiers() & Qt::ControlModifier, shift = e->modifiers() & Qt::ShiftModifier;
+    if (const int i = positionAt(pressPos_); i >= 0) {  // a shown position: the note moves there
+        ed_->choosePosition(positionBoxes()[static_cast<size_t>(i)].position);
+        return;
+    }
     if (playheadHit(pressPos_)) {
         drag_ = Drag::Playhead;
         return;
@@ -393,6 +489,22 @@ void PageView::mousePressEvent(QMouseEvent* e) {
 
 void PageView::mouseMoveEvent(QMouseEvent* e) {
     if (drag_ == Drag::None) {
+        if (const int i = positionAt(e->position()); i >= 0 || hoverPosition_ >= 0) {
+            if (i != hoverPosition_) {
+                hoverPosition_ = i;
+                update();
+            }
+            if (i >= 0) {
+                const PositionBox b = positionBoxes()[static_cast<size_t>(i)];
+                setCursor(Qt::PointingHandCursor);
+                setToolTip(tr("String %1, fret %2 - %3. Click to move the note here.")
+                               .arg(b.position.string)
+                               .arg(b.position.fret)
+                               .arg(b.easiest ? tr("the easiest for this passage")
+                                              : tr("a little harder for this passage (+%1)").arg(b.cost, 0, 'f', 1)));
+                return;
+            }
+        }
         const TabNote* n = noteAt(e->position());
         setCursor(n ? Qt::PointingHandCursor : playheadHit(e->position()) ? Qt::SizeHorCursor : Qt::IBeamCursor);
         if (n)

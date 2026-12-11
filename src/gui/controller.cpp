@@ -7,21 +7,26 @@
 #include <QPointer>
 #include <QSettings>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <set>
 
 #include "analysis/pipeline.h"
 #include "app/editing.h"
+#include "app/flags.h"
 #include "audio/audio_file.h"
 #include "audio/clip_mix.h"
 #include "core/paths.h"
 #include "dsp/resample.h"
 #include "dsp/timestretch.h"
 #include "export/midi_export.h"
+#include "export/video_export.h"
+#include "playback/effects.h"
 #include "playback/humanize.h"
 #include "playback/karplus.h"
 #include "playback/metronome.h"
 #include "playback/performance.h"
+#include "playback/tab_render.h"
 #include "project/project_file.h"
 #include "tab/pattern_fill.h"
 #include "tab/quantize.h"
@@ -138,11 +143,16 @@ Controller::Controller(QObject* parent) : QObject(parent), autosave_(AutosaveSto
     });
 
     soundDebounce_.setSingleShot(true);
-    soundDebounce_.setInterval(350);
-    connect(&soundDebounce_, &QTimer::timeout, this, &Controller::startTabRender);
+    // A sound change: the part from the playhead at once (throttled while a knob moves), the
+    // whole track once the changes stop.
+    soundDebounce_.setInterval(300);
+    connect(&soundDebounce_, &QTimer::timeout, this, [this] { renderTab(false); });
+    tabPreviewThrottle_.setSingleShot(true);
+    tabPreviewThrottle_.setInterval(50);
+    connect(&tabPreviewThrottle_, &QTimer::timeout, this, &Controller::startTabPreview);
     QSettings s;
     highlightHard_ = s.value("view/highlightHard", true).toBool();
-    voices_ = voiceCatalog(QFileInfo::exists(soundFontPath()));
+    voices_ = voiceCatalog(QFileInfo::exists(soundFontPath(kGeneralUserFont)), QFileInfo::exists(soundFontPath(kIchiyanagiFont)));
     {
         // Saved by name (the list depends on whether the SoundFont is installed).
         const QString name = s.value("playback/voiceName").toString();
@@ -150,24 +160,11 @@ Controller::Controller(QObject* parent) : QObject(parent), autosave_(AutosaveSto
         for (size_t i = 0; i < voices_.size(); ++i)
             if (QString::fromStdString(voices_[i].name) == name) sound_.profile = static_cast<int>(i);
     }
-    {
-        ToneSettings& t = sound_.tone;
-        t.tone = s.value("playback/tone", t.tone).toDouble();
-        t.attack = s.value("playback/attack", t.attack).toDouble();
-        t.body = s.value("playback/body", t.body).toDouble();
-        t.variation = s.value("playback/variation", t.variation).toDouble();
-        t.dynamics = s.value("playback/dynamics", t.dynamics).toDouble();
-        t.sustain = s.value("playback/sustain", t.sustain).toDouble();
-        t.detune = s.value("playback/detune", t.detune).toDouble();
-        t.strum = s.value("playback/strum", t.strum).toDouble();
-        t.timing = s.value("playback/timing", t.timing).toDouble();
-        t.release = s.value("playback/release", t.release).toDouble();
-        ReverbSettings& r = sound_.reverb;
-        r.mix = s.value("playback/reverbMix", r.mix).toDouble();
-        r.size = s.value("playback/reverbSize", r.size).toDouble();
-        r.damping = s.value("playback/reverbDamping", r.damping).toDouble();
-        r.preDelayMs = s.value("playback/reverbPreDelay", r.preDelayMs).toDouble();
-        r.width = s.value("playback/reverbWidth", r.width).toDouble();
+    for (const SoundField& f : soundFields()) {
+        // Older versions saved the switches as booleans (the registry keeps them as "true").
+        const QVariant v = s.value(QStringLiteral("playback/") + f.key, f.get(sound_));
+        const QString text = v.toString();
+        f.set(sound_, text == "true" ? 1.0 : text == "false" ? 0.0 : v.toDouble());
     }
     resetSession(Project{}, std::nullopt);
     recorder_ = std::make_unique<Recorder>(this);
@@ -176,6 +173,7 @@ Controller::Controller(QObject* parent) : QObject(parent), autosave_(AutosaveSto
 Controller::~Controller() {
     recorder_.reset();  // stops a recording and its live-note thread
     analysisCancel_ = true;
+    videoCancel_ = true;  // a video being made stops (its file is removed)
     if (stretchCancel_) stretchCancel_->store(true);
     output_.setTransport(nullptr);
     output_.close();
@@ -1537,6 +1535,27 @@ void Controller::stop() {
     emit positionChanged(positionS_);
 }
 
+void Controller::addFlag(std::optional<double> timeS) {
+    const double t = std::clamp(timeS.value_or(positionS_), 0.0, std::max(0.0, durationS()));
+    int number = 0;
+    if (edit(tr("Add flag"), [&](Project& p) { number = fl::addFlag(p, t); }) && number > 0)
+        emit status(tr("Flag %1 - Shift+%1 plays from here").arg(number), 3000);
+}
+
+bool Controller::playFromFlag(int number) {
+    if (recorder_ && recorder_->active()) return false;
+    const std::optional<double> t = flagTime(project_, number);
+    if (!t || durationS() <= 0) {
+        emit status(tr("There is no flag %1 (Alt+T puts one at the playhead)").arg(number), 2500);
+        return false;
+    }
+    if (auditionStage_ != 0) cancelAudition();
+    seek(std::min(*t, durationS()));
+    if (!isPlaying()) play();
+    emit status(tr("Playing from flag %1").arg(number), 1500);
+    return true;
+}
+
 void Controller::seek(double songS) {
     transport_->seek(static_cast<long>(songToTransport(std::max(0.0, songS))));
     positionS_ = transportToSong(transport_->position());
@@ -1637,6 +1656,7 @@ void Controller::checkOutputDevice() {
         const double at = positionS_;
         outRate_ = rate;
         transport_ = std::make_unique<Transport>(outRate_, 2);
+        tabOut_.reset();  // the new transport has no tab yet (and maybe another rate)
         outSources_.clear();
         originalOut_.reset();
         applyTrackStates();
@@ -1766,8 +1786,23 @@ QStringList Controller::voiceNames() const {
     return out;
 }
 
-QString Controller::soundFontPath() {
-    return QDir(QCoreApplication::applicationDirPath()).filePath("soundfonts/GeneralUser-GS.sf2");
+QString Controller::soundFontPath(const std::string& file) {
+    return QDir(QCoreApplication::applicationDirPath()).filePath("soundfonts/" + QString::fromStdString(file));
+}
+
+std::shared_ptr<const SoundFont> Controller::fontFor(const VoiceEntry& entry, bool load) {
+    if (!entry.sampled()) return nullptr;
+    std::lock_guard lock(soundFontMutex_);
+    if (auto it = soundFonts_.find(entry.font); it != soundFonts_.end()) return it->second;
+    if (!load || soundFontsFailed_.count(entry.font)) return nullptr;
+    try {
+        auto font = loadSoundFont(fspath(soundFontPath(entry.font)));
+        soundFonts_[entry.font] = font;
+        return font;
+    } catch (const std::exception&) {
+        soundFontsFailed_.insert(entry.font);
+        return nullptr;
+    }
 }
 
 void Controller::setVoice(int voiceIndex) {
@@ -1783,21 +1818,8 @@ void Controller::setSound(const SoundSettings& in) {
     sound_ = s;
     QSettings q;
     q.setValue("playback/voiceName", QString::fromStdString(voices_[static_cast<size_t>(s.profile)].name));
-    q.setValue("playback/tone", s.tone.tone);
-    q.setValue("playback/attack", s.tone.attack);
-    q.setValue("playback/body", s.tone.body);
-    q.setValue("playback/variation", s.tone.variation);
-    q.setValue("playback/dynamics", s.tone.dynamics);
-    q.setValue("playback/sustain", s.tone.sustain);
-    q.setValue("playback/detune", s.tone.detune);
-    q.setValue("playback/strum", s.tone.strum);
-    q.setValue("playback/timing", s.tone.timing);
-    q.setValue("playback/release", s.tone.release);
-    q.setValue("playback/reverbMix", s.reverb.mix);
-    q.setValue("playback/reverbSize", s.reverb.size);
-    q.setValue("playback/reverbDamping", s.reverb.damping);
-    q.setValue("playback/reverbPreDelay", s.reverb.preDelayMs);
-    q.setValue("playback/reverbWidth", s.reverb.width);
+    for (const SoundField& f : soundFields()) q.setValue(QStringLiteral("playback/") + f.key, f.get(s));
+    if (!tabPreviewThrottle_.isActive()) tabPreviewThrottle_.start();
     soundDebounce_.start();
     emit playbackSettingsChanged();
 }
@@ -1839,65 +1861,165 @@ void Controller::startStretch() {
 
 void Controller::scheduleTabRender() { renderDebounce_.start(); }
 
-void Controller::startTabRender() {
+Controller::TabJob Controller::tabJob() {
+    TabJob job;
+    job.inst = project_.instrument;
+    job.tempo = playbackTempo();
+    job.sound = sound_;
+    job.entry = voices_[static_cast<size_t>(std::clamp(sound_.profile, 0, static_cast<int>(voices_.size()) - 1))];
+    job.rate = outRate_;
+    job.serial = ++settingsSerial_;
+    // Muted notes are not played. Humanizing is cheap (about a millisecond for 400 notes).
+    job.perf = humanize(tabToPerformance(soundingNotes(project_), job.inst, job.tempo), job.sound.tone);
+    if (dry_.mono && dry_.rate == job.rate && dry_.profile == job.sound.profile && dry_.tone == job.sound.tone &&
+        dry_.perf == job.perf)
+        job.dry = dry_.mono;
+    return job;
+}
+
+void Controller::publishTab(std::shared_ptr<const TrackBuffer> tab, uint64_t serial, bool full) {
+    ++tabUpdates_;
+    tabOut_ = tab;
+    publishedSerial_ = serial;
+    publishedFull_ = full;
+    if (!tab) transport_->removeTrack(track::kTab);
+    else transport_->setTrack(track::kTab, std::move(tab));
+}
+
+namespace {
+
+constexpr double kTabWindowS = 6.0;  // what a quick render covers from the playhead
+
+// The voice for a render, or the built-in synth when its SoundFont is missing.
+std::unique_ptr<GuitarVoice> voiceFor(const VoiceEntry& entry, std::shared_ptr<const SoundFont> font, int rate,
+                                      const ToneSettings& tone, bool* fellBack = nullptr) {
+    std::unique_ptr<GuitarVoice> v = makeVoice(entry, font, rate, tone);
+    if (!v) {
+        if (fellBack) *fellBack = true;
+        v = makeVoice(VoiceEntry{"", 0}, nullptr, rate, tone);
+    }
+    return v;
+}
+
+// The tab track with [fromS, fromS + kTabWindowS) rendered anew and laid into `base`.
+std::shared_ptr<TrackBuffer> tabWindow(const std::shared_ptr<const TrackBuffer>& base, const std::vector<PerformanceNote>& perf,
+                                       const GuitarVoice& voice, int strings, const std::vector<float>* dry,
+                                       const SoundSettings& sound, double bpm, double fromS) {
+    const int rate = voice.sampleRate();
+    const std::vector<float> part = renderTabWindow(perf, voice, strings, dry, sound, bpm, {fromS, fromS + kTabWindowS});
+    auto out = std::make_shared<TrackBuffer>();
+    out->channels = 2;
+    out->samples = spliceStereo(base->samples, part, static_cast<size_t>(std::lround(fromS * rate)),
+                                static_cast<size_t>(0.015 * rate));
+    return out;
+}
+
+}  // namespace
+
+void Controller::startTabRender() { renderTab(true); }
+
+void Controller::renderTab(bool window) {
     renderDebounce_.stop();
-    const uint64_t gen = ++tabGeneration_;
-    const TempoMap tempo = playbackTempo();
-    const Instrument inst = project_.instrument;
-    const std::vector<TabNote> notes = soundingNotes(project_);  // muted notes are not played
-    const int rate = outRate_;
-    const SoundSettings sound = sound_;
-    const double total = durationS() / speed_ + 1.0;
     soundDebounce_.stop();
+    const uint64_t gen = ++tabGeneration_;
+    TabJob job = tabJob();
+    if (tabCancel_) tabCancel_->store(true);  // an older render stops at its next step
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    tabCancel_ = cancel;
+    const double total = durationS() / speed_ + 1.0;
+    // The quick part first, from the playhead, when there is a track to lay it into.
+    std::shared_ptr<const TrackBuffer> base = window && tabOut_ && tabOut_->channels == 2 ? tabOut_ : nullptr;
+    const double fromS = static_cast<double>(transport_->position()) / std::max(1, job.rate);
     setBusy("tab", true, tr("Rendering tab audio…"));
-    const VoiceEntry entry = voices_[static_cast<size_t>(std::clamp(sound.profile, 0, static_cast<int>(voices_.size()) - 1))];
-    workers_.run([this, gen, tempo, inst, notes, rate, sound, total, entry] {
+    workers_.run([this, gen, job = std::move(job), total, base, fromS, cancel] {
+        const std::shared_ptr<const SoundFont> font = fontFor(job.entry);  // loads it on first use
         auto tab = std::make_shared<TrackBuffer>();
         tab->channels = 2;
         bool fellBack = false;
-        if (!notes.empty()) {
-            std::shared_ptr<const SoundFont> font;
-            if (entry.sampled()) {
-                std::lock_guard lock(soundFontMutex_);
-                if (!soundFont_ && !soundFontFailed_) {
-                    try {
-                        soundFont_ = loadSoundFont(fspath(soundFontPath()));
-                    } catch (const std::exception&) {
-                        soundFontFailed_ = true;
-                    }
-                }
-                font = soundFont_;
+        const double bpm = job.tempo.averageBpm();
+        if (!job.perf.empty()) {
+            const std::unique_ptr<GuitarVoice> v = voiceFor(job.entry, font, job.rate, job.sound.tone, &fellBack);
+            const int strings = job.inst.stringCount();
+            if (base) {
+                auto quick = tabWindow(base, job.perf, *v, strings, job.dry.get(), job.sound, bpm, fromS);
+                if (cancel->load()) return;
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, quick, base, serial = job.serial] {
+                        if (base == tabOut_ && serial > publishedSerial_) publishTab(quick, serial, false);
+                    },
+                    Qt::QueuedConnection);
             }
-            std::unique_ptr<GuitarVoice> v = makeVoice(entry, font, rate, sound.tone);
-            if (!v) {
-                fellBack = true;
-                v = makeVoice(VoiceEntry{"", 0}, nullptr, rate, sound.tone);
+            std::shared_ptr<const std::vector<float>> mono = job.dry;
+            if (!mono) {
+                mono = std::make_shared<const std::vector<float>>(renderPerformance(job.perf, *v, strings, 0.0));
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, mono, perf = job.perf, profile = job.sound.profile, tone = job.sound.tone, rate = job.rate] {
+                        dry_ = DryTab{perf, profile, tone, rate, mono};
+                    },
+                    Qt::QueuedConnection);
             }
-            const std::vector<float> mono =
-                renderPerformance(humanize(tabToPerformance(notes, inst, tempo), sound.tone), *v, inst.stringCount(), 0.0);
-            tab->samples = applyReverb(mono, rate, sound.reverb);
+            if (cancel->load()) return;
+            tab->samples = processTabSound(*mono, job.rate, job.sound, bpm);
+            if (cancel->load()) return;
         }
         if (fellBack)
             QMetaObject::invokeMethod(
                 this,
-                [this] {
-                    emit status(tr("The sampled guitars need soundfonts/GeneralUser-GS.sf2 "
-                                   "(tools/fetch_soundfont.sh); playing the built-in synth instead"),
+                [this, file = QString::fromStdString(job.entry.font)] {
+                    emit status(tr("This guitar needs soundfonts/%1 (tools/fetch_soundfont*.sh); playing the "
+                                   "built-in synth instead")
+                                    .arg(file),
                                 8000);
                 },
                 Qt::QueuedConnection);
         auto click = std::make_shared<TrackBuffer>();
         click->channels = 1;
-        click->samples = renderMetronome(tempo, total, rate);
+        click->samples = renderMetronome(job.tempo, total, job.rate);
         QMetaObject::invokeMethod(
             this,
-            [this, gen, tab, click] {
+            [this, gen, tab, click, serial = job.serial] {
                 if (gen != tabGeneration_) return;
                 setBusy("tab", false);
-                if (tab->samples.empty()) transport_->removeTrack(track::kTab);
-                else transport_->setTrack(track::kTab, tab);
+                publishTab(tab->samples.empty() ? nullptr : tab, serial, true);
                 transport_->setTrack(track::kMetronome, click);
                 applyTrackStates();
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void Controller::startTabPreview() {
+    if (!tabOut_ || tabOut_->channels != 2) return;  // the full render makes the first track
+    if (tabPreviewRunning_) {
+        tabPreviewPending_ = true;  // again with the newest settings when this one is done
+        return;
+    }
+    tabPreviewRunning_ = true;
+    TabJob job = tabJob();
+    const std::shared_ptr<const TrackBuffer> base = tabOut_;
+    const double fromS = static_cast<double>(transport_->position()) / std::max(1, job.rate);
+    workers_.run([this, job = std::move(job), base, fromS] {
+        const std::shared_ptr<const SoundFont> font = fontFor(job.entry);
+        std::shared_ptr<TrackBuffer> quick;
+        if (!job.perf.empty()) {
+            const std::unique_ptr<GuitarVoice> v = voiceFor(job.entry, font, job.rate, job.sound.tone);
+            quick = tabWindow(base, job.perf, *v, job.inst.stringCount(), job.dry.get(), job.sound,
+                              job.tempo.averageBpm(), fromS);
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, quick, base, serial = job.serial] {
+                tabPreviewRunning_ = false;
+                if (quick && serial > publishedSerial_) {
+                    if (base == tabOut_) publishTab(quick, serial, false);
+                    else tabPreviewPending_ = true;  // a full render came in between: lay it in again
+                }
+                if (tabPreviewPending_) {
+                    tabPreviewPending_ = false;
+                    startTabPreview();
+                }
             },
             Qt::QueuedConnection);
     });
@@ -1918,6 +2040,95 @@ bool Controller::exportPdf(const QString& path, const PdfOptions& options, QStri
         if (error) *error = QString::fromStdString(e.what());
         return false;
     }
+}
+
+void Controller::exportVideo(const VideoRequest& request, QObject* context, std::function<void(double)> progress,
+                             std::function<void(bool, QString)> done) {
+    QPointer<QObject> guard(context);
+    if (videoRunning_) {
+        if (done) done(false, tr("A video is already being made"));
+        return;
+    }
+    videoRunning_ = true;
+    videoCancel_ = false;
+    // Everything the worker needs, taken now (the project may change meanwhile).
+    const Project project = project_;
+    const bool wantRec = request.sound != VideoSound::Tab && originalOut_;
+    const bool wantTab = request.sound != VideoSound::Recording;
+    const std::shared_ptr<const TrackBuffer> rec = wantRec ? originalOut_ : nullptr;
+    const float recGain = trackGain(track::kOriginal), tabGain = trackGain(track::kTab);
+    const int rate = outRate_;
+    const SoundSettings sound = sound_;
+    const VoiceEntry entry = voices_[static_cast<size_t>(std::clamp(sound.profile, 0, static_cast<int>(voices_.size()) - 1))];
+    VideoOptions o;
+    o.width = request.width;
+    o.height = request.height;
+    o.fps = 30;
+    if (request.range) {
+        o.fromS = request.range->first;
+        o.toS = request.range->second;
+    } else {
+        o.toS = durationS();
+    }
+    o.subtitle = (request.sound == VideoSound::Recording ? tr("the recording")
+                  : request.sound == VideoSound::Tab     ? tr("played by FretLogic")
+                                                         : tr("recording and tab"))
+                     .toStdString();
+    const std::filesystem::path file = fspath(request.path);
+    setBusy("video", true, tr("Making the video…"));
+    workers_.run([this, guard, project, rec, wantTab, recGain, tabGain, rate, sound, entry, o, file, progress, done] {
+        bool ok = true;
+        QString message;
+        try {
+            // The sound: the recording and/or the tab at normal speed, at the Mix volumes.
+            VideoAudio audio;
+            audio.rate = rate;
+            if (rec) {
+                audio.stereo.resize(rec->frames() * 2);
+                for (size_t i = 0; i < rec->frames(); ++i)
+                    for (int ch = 0; ch < 2; ++ch)
+                        audio.stereo[2 * i + static_cast<size_t>(ch)] =
+                            recGain * rec->samples[i * static_cast<size_t>(rec->channels) + static_cast<size_t>(std::min(ch, rec->channels - 1))];
+            }
+            const std::vector<TabNote> notes = soundingNotes(project);
+            if (wantTab && !notes.empty()) {
+                std::unique_ptr<GuitarVoice> v = makeVoice(entry, fontFor(entry), rate, sound.tone);
+                if (!v) v = makeVoice(VoiceEntry{"", 0}, nullptr, rate, sound.tone);
+                const Instrument& inst = project.instrument;
+                const std::vector<float> mono = renderPerformance(
+                    humanize(tabToPerformance(notes, inst, project.tempoMap), sound.tone), *v, inst.stringCount(), 0.0);
+                const std::vector<float> tab = processTabSound(mono, rate, sound, project.tempoMap.averageBpm());
+                if (audio.stereo.size() < tab.size()) audio.stereo.resize(tab.size(), 0.f);
+                for (size_t i = 0; i < tab.size(); ++i) audio.stereo[i] += tabGain * tab[i];
+            }
+            if (rate != 44100 && rate != 48000) {
+                audio.stereo = resampleInterleaved(audio.stereo, 2, rate, 48000);
+                audio.rate = 48000;
+            }
+            auto lastPost = std::chrono::steady_clock::now();
+            fl::exportVideo(project, audio, file, o, [&](double f) {
+                const auto now = std::chrono::steady_clock::now();
+                if (progress && (now - lastPost > std::chrono::milliseconds(100) || f >= 1.0)) {
+                    lastPost = now;
+                    QMetaObject::invokeMethod(
+                        this, [guard, progress, f] { if (guard) progress(f); }, Qt::QueuedConnection);
+                }
+                return !videoCancel_.load();
+            });
+        } catch (const std::exception& e) {
+            ok = false;
+            message = videoCancel_ ? tr("Cancelled") : QString::fromStdString(e.what());
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, guard, done, ok, message, file] {
+                videoRunning_ = false;
+                setBusy("video", false);
+                if (ok) emit status(tr("Exported video: %1").arg(QString::fromStdWString(file.filename().wstring())), 6000);
+                if (guard && done) done(ok, message);
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 bool Controller::exportMidi(const QString& path, QString* error) {
@@ -2023,11 +2234,7 @@ namespace fl::ui {
 void Controller::previewNote(int pitch, FretPosition position) {
     if (!output_.isOpen() || voices_.empty()) return;
     const VoiceEntry entry = voices_[static_cast<size_t>(std::clamp(sound_.profile, 0, static_cast<int>(voices_.size()) - 1))];
-    std::shared_ptr<const SoundFont> font;
-    {
-        std::lock_guard lock(soundFontMutex_);  // loaded by the first tab render; the synth until then
-        font = soundFont_;
-    }
+    const std::shared_ptr<const SoundFont> font = fontFor(entry, false);  // loaded by the first tab render; the synth until then
     // Rendered on a worker (a drag across pitches asks for many in a row); only the newest
     // one is played.
     const unsigned gen = ++previewGen_;
@@ -2070,19 +2277,7 @@ void Controller::renderSoundPreview(const SoundSettings& sound, double heldS, QO
     const int strings = project_.instrument.stringCount();
     QPointer<QObject> guard(context);
     workers_.run([this, entry, sound, heldS, rate, strings, guard, done = std::move(done)] {
-        std::shared_ptr<const SoundFont> font;
-        if (entry.sampled()) {
-            std::lock_guard lock(soundFontMutex_);
-            if (!soundFont_ && !soundFontFailed_) {
-                try {
-                    soundFont_ = loadSoundFont(fspath(soundFontPath()));
-                } catch (const std::exception&) {
-                    soundFontFailed_ = true;
-                }
-            }
-            font = soundFont_;
-        }
-        std::unique_ptr<GuitarVoice> v = makeVoice(entry, font, rate, sound.tone);
+        std::unique_ptr<GuitarVoice> v = makeVoice(entry, fontFor(entry), rate, sound.tone);
         if (!v) v = makeVoice(VoiceEntry{"", 0}, nullptr, rate, sound.tone);
         PerformanceNote n;
         n.string = std::min(3, strings);
@@ -2104,7 +2299,7 @@ void Controller::auditionPreview(const std::vector<float>& mono, int rate) {
     if (!output_.isOpen() || mono.empty() || rate != outRate_) return;
     auto buf = std::make_shared<TrackBuffer>();
     buf->channels = 2;
-    buf->samples = applyReverb(mono, rate, sound_.reverb);
+    buf->samples = processTabSound(mono, rate, sound_, playbackTempo().averageBpm());
     transport_->playPreview(buf, trackGain(track::kTab));
 }
 

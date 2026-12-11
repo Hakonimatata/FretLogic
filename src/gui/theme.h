@@ -60,6 +60,7 @@ const Palette& themePalette(const QString& name);
 void setTheme(QApplication& app, const QString& name);
 
 void applyTheme(QApplication& app);  // loads the saved theme; also installs the wheel guard
+void styleTitleBar(QWidget* w);  // the window's title bar in the theme's colours (Windows 11)
 // Qt's popup effects (menus fold out, tooltips fade) on or off with View > Animations.
 void applyMotionEffects();
 // Combo boxes, spin boxes and sliders ignore the mouse wheel unless focused.

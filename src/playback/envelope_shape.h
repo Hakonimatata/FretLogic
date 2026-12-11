@@ -36,3 +36,19 @@ double decayRateDbPerS(const std::vector<double>& x, double sampleRate, size_t f
 void applySustain(std::vector<double>& x, double sampleRate, double sustain, size_t releaseAt);
 
 }  // namespace fl
+
+namespace fl {
+
+struct ToneSettings;
+
+// The amplitude envelope (ToneSettings::env*), as Serum draws it: a rise over A, a hold of H,
+// a fall over D to the level S, kept until the note ends (noteDurS) and from then on (the
+// string's damping does the release). curve bends a segment: 0 straight, > 0 most of the
+// change early, < 0 most of it late.
+double envelopeBend(double u, double curve);  // 0 ... 1 -> 0 ... 1
+double ampEnvelopeGain(double t, double noteDurS, const ToneSettings& tone);
+// Multiplies a note (samples from its onset) by ampEnvelopeGain; nothing to do when the
+// envelope is at its defaults (ToneSettings::envelopeActive).
+void applyAmpEnvelope(std::vector<float>& x, double sampleRate, double noteDurS, const ToneSettings& tone);
+
+}  // namespace fl

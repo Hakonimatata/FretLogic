@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -26,6 +27,7 @@
 #include "guitar/fingering.h"
 #include "guitar/playability.h"
 #include "export/pdf_export.h"
+#include "playback/performance.h"
 #include "playback/sound.h"
 #include "playback/transport.h"
 #include "playback/voices.h"
@@ -214,6 +216,9 @@ public:
     void stop();
     void seek(double songS);
     double positionS() const { return positionS_; }
+    // How often the tab track was replaced (a quick part or the whole); smoke tests time sound changes.
+    int tabUpdates() const { return tabUpdates_; }
+    bool tabRendering() const { return busy_.count("tab") > 0; }
     bool isPlaying() const;
     void setMode(PlaybackMode m);
     PlaybackMode mode() const { return mode_; }
@@ -243,6 +248,11 @@ public:
     void resetMix();  // no mutes, no solos (Alt+0)
     // Level meter: the loudest sample the track put into the output since the last call (0 ... ~1).
     float takeTrackPeak(const std::string& track);
+    // Numbered flags in the ruler (app/flags.h). addFlag puts one at timeS (the playhead when
+    // omitted) and says its number in the status bar; playFromFlag jumps to flag `number`
+    // (1 = bar 1) and plays from there (Shift+number), as if playback had started there.
+    void addFlag(std::optional<double> timeS = std::nullopt);
+    bool playFromFlag(int number);
     void setSpeed(double speed);
     double speed() const { return speed_; }
     void setVoice(int voiceIndex);
@@ -250,7 +260,8 @@ public:
     // The guitars for SoundSettings::profile: sampled ones first when the SoundFont is
     // installed (tools/fetch_soundfont.sh), then the built-in synth.
     QStringList voiceNames() const;
-    static QString soundFontPath();
+    // soundfonts/<file> next to the program (GeneralUser GS when no file is given).
+    static QString soundFontPath(const std::string& file = kGeneralUserFont);
     // Guitar, tone and reverb for tab playback (saved as an application preference).
     // Re-renders the tab track shortly after the last change.
     void setSound(const SoundSettings& s);
@@ -271,6 +282,21 @@ public:
     // ---- export
     bool exportPdf(const QString& path, const PdfOptions& options, QString* error);
     bool exportMidi(const QString& path, QString* error);
+    // A video of the tab playing (export/video_export.h), made in the background. The sound
+    // is the recording, the tab as FretLogic plays it, or both (at the Mix volumes, normal
+    // speed). progress(0 ... 1) and done(ok, message) run on the GUI thread unless `context`
+    // is gone. One at a time.
+    enum class VideoSound { Recording, Tab, Both };
+    struct VideoRequest {
+        QString path;
+        VideoSound sound = VideoSound::Tab;
+        int width = 1920, height = 1080;
+        std::optional<std::pair<double, double>> range;  // song seconds; none = the whole song
+    };
+    void exportVideo(const VideoRequest& request, QObject* context, std::function<void(double)> progress,
+                     std::function<void(bool, QString)> done);
+    void cancelVideoExport() { videoCancel_ = true; }
+    bool videoExportRunning() const { return videoRunning_; }
 
     // ---- autosave / recovery / recent files
     std::vector<RecoveryEntry> pendingRecoveries() const { return autosave_.pendingRecoveries(); }
@@ -307,7 +333,13 @@ private:
     void syncAudioWithProject();    // after undo/redo: load or drop audio to match the project
     void loadAudioAsync(const std::filesystem::path& path, std::vector<uint8_t> bytes, bool newImport, QString label);
     void scheduleTabRender();
+    // Renders the whole tab track: first a few seconds from the playhead, laid into the current
+    // track so the change is heard at once, then the rest. A sound change that only touches the
+    // effects or the reverb reuses the dry guitar (`dry_`).
     void startTabRender();
+    void renderTab(bool window);  // window = false: no quick part first (a preview did it)
+    // Only the part from the playhead (while knobs move); one at a time, the newest settings win.
+    void startTabPreview();
     void startStretch();
     void applyTrackStates();
     void pollPosition();
@@ -373,9 +405,12 @@ private:
     SoundSettings sound_;
     QTimer soundDebounce_;
     std::vector<VoiceEntry> voices_;
-    std::shared_ptr<const SoundFont> soundFont_;  // loaded on the first sampled render
+    // The SoundFont of a sampled voice, loaded on its first use (nullptr when missing or
+    // broken, then the synth plays). With load = false only one already loaded.
+    std::shared_ptr<const SoundFont> fontFor(const VoiceEntry& entry, bool load = true);
+    std::map<std::string, std::shared_ptr<const SoundFont>> soundFonts_;  // by file name
+    std::set<std::string> soundFontsFailed_;
     std::mutex soundFontMutex_;
-    bool soundFontFailed_ = false;
     struct TrackPrefs {
         float gain = 1.f;
         bool muted = false;
@@ -393,6 +428,36 @@ private:
 
     QTimer renderDebounce_;
     uint64_t tabGeneration_ = 0;
+    // The tab render inputs taken on the GUI thread: the song's performance notes and the voice.
+    struct TabJob {
+        std::vector<PerformanceNote> perf;
+        Instrument inst;
+        TempoMap tempo;
+        SoundSettings sound;
+        VoiceEntry entry;
+        int rate = 0;
+        uint64_t serial = 0;  // settingsSerial_ when it was taken
+        std::shared_ptr<const std::vector<float>> dry;  // the dry guitar, when still valid
+    };
+    TabJob tabJob();
+    // The dry guitar of the last full render and what it was rendered from.
+    struct DryTab {
+        std::vector<PerformanceNote> perf;
+        int profile = -1;
+        ToneSettings tone;
+        int rate = 0;
+        std::shared_ptr<const std::vector<float>> mono;
+    };
+    DryTab dry_;
+    std::shared_ptr<const TrackBuffer> tabOut_;   // the tab track the transport has now
+    uint64_t settingsSerial_ = 0;                 // +1 on every change of the notes or the sound
+    uint64_t publishedSerial_ = 0;                // the settings of tabOut_
+    bool publishedFull_ = false;                  // tabOut_ is a whole render (not a window)
+    bool tabPreviewRunning_ = false, tabPreviewPending_ = false;
+    QTimer tabPreviewThrottle_;
+    std::shared_ptr<std::atomic<bool>> tabCancel_;
+    void publishTab(std::shared_ptr<const TrackBuffer> tab, uint64_t serial, bool full);
+    int tabUpdates_ = 0;
     std::atomic<unsigned> previewGen_{0};  // the newest piano-roll note preview (rendered on a worker)
     std::shared_ptr<std::atomic<bool>> stretchCancel_;
     uint64_t stretchGeneration_ = 0;
@@ -414,6 +479,9 @@ private:
     bool auditionLoop_ = false;
     bool autosaveDirty_ = false;
     std::map<QString, QString> busy_;
+
+    std::atomic<bool> videoCancel_{false};
+    std::atomic<bool> videoRunning_{false};
 
     Workers workers_;  // last member: joined first on destruction
 };

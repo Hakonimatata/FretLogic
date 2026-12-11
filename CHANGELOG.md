@@ -10,9 +10,62 @@ New entries go under **Unreleased**. `build.cmd release X.Y.Z` turns that headin
 
 ## Unreleased
 
-### One row of buttons
-- The main toolbar is gone. Its buttons joined the transport bar: the panel buttons at its ends, *Follow Playhead* as a small button after Return to Start, Undo, Redo and one *Export ▾* button (PDF, MIDI). New, Open and Save are in the File menu (Ctrl+N, O, S); Import and Analyze were there twice and are now only in the transport bar, where Analyze follows the selection.
-- In a narrow window the transport bar gets compact (Analyze and Export show only their icon, the clock time hides) instead of making the window wider.
+### Faster sound changes
+- A change of the sound or an effect is heard within about a tenth of a second (an effect) to a quarter of a second (the guitar's tone) instead of one to two seconds: a few seconds from the playhead are rendered first and laid into the playing track, and the rest of the song follows in the background.
+- While a knob is turned you hear it change as you go (about ten updates a second), not only after you let go.
+- Changing only the effects or the reverb no longer renders the guitar again, and the phaser, chorus and reverb work on both sides at once, so the whole song is ready sooner too.
+- Note edits are heard sooner the same way.
+
+### Page view
+- In the dark the page no longer sits in a black frame: it lies on an even dark desk with a soft shadow, so it stands out. White paper has the soft shadow too.
+- Fixed: the page no longer scrolls down when you switch to another view and come back.
+
+### Project bar
+- The transcription settings (chords or single notes, the note model, techniques, tempo, *Advanced*) moved from their own button to an arrow right beside **Analyze**, where you use them. They open under the Analyze button.
+
+### Window
+- The title bar at the top of the window takes the theme's colours (Windows 11), in dark and light mode.
+
+### Presets
+- A real save button (a disk) beside the *SOUND* box and in the Effects header instead of "⋯ to save": it is lit while what you hear is not saved. A bin beside it deletes the selected preset of your own.
+
+### Flags
+- **Flags** in the ruler, as in a DAW: flag 1 is bar 1 (drag it to move the downbeat, as the old bar-1 tag did). **Alt+T** (Playback › Add Flag at Playhead, or the ruler's right-click menu) sets a new flag at the playhead, numbered 2, 3, … **Shift+1…9** plays from that flag, from any view (also on keyboards where Shift+digit types a symbol).
+- Drag a flag to move it (snapped to the grid, Alt: free), click it to jump there, right-click it to play from it, rename it or delete it. Flags show in the timeline and the piano roll, are saved in the project and can be undone.
+
+### Video export
+- **File › Export Video…** (also under *Export ▾*) writes an MP4: the tab scrolls along with the music and lights up the notes as they sound, under a title bar with the song, tuning, capo, tempo, bar and time.
+- Choose the sound: the recording, the tab or both (as mixed now), 1080p or 720p, the whole song or the loop range. A progress window can cancel.
+- It uses Windows' own H.264 and AAC encoders, so nothing extra is installed (Windows N editions need the Media Feature Pack).
+
+### Sound
+- **Envelope as in Serum**: the Guitar sound picture now has an amplitude envelope over the real note: points for attack, hold, decay with the sustain level and release, round handles that bend the attack and decay curves, and a row of A H D S R values you can drag. Double-click a point or value for its default; click the picture to hear the note. With no hold, Ctrl+drag on the attack point pulls the hold out.
+- The Attack and Sustain knobs are now called **Pick** and **Ring**, which is what they do; Release moved into the envelope (R).
+- **Delay modes**: Mono, Ping-pong (as before), Stereo offset (the right side comes later by a part of the time, the Offset knob) and Tape (wobble and soft saturation). A **Tone** knob darkens the repeats.
+- **Your own presets**: the save button beside the *SOUND* box at the top of the panel saves the whole sound (guitar, tone, feel, effects and reverb) under a name; the one in the Effects header saves just the effect chain, which then shows among the built-in effect presets. The bin beside each deletes the selected preset of your own.
+- The Mix strips for the recording, the tab and the metronome no longer have mute and solo buttons: *Original*, *Tab* and *Both* in the transport bar already pick what you hear (Alt+1/2/3 still focuses a track). Recording lanes keep their mute.
+
+### Editor
+- The expand button (F7) hides the whole recording row when there is no recording, so FretLogic works as a plain tab editor. The row comes back when audio is imported or a lane is armed.
+- Piano roll: **Shift+click** on empty space starts a note at its shortest length (one grid step) and drag stretches it, as in FL Studio.
+- Piano roll: a thin empty strip under the lowest key shows where the roll ends.
+- Piano roll: the rows below the tuning are a flat, quieter shade with one thin line where the tuning ends (and dimmer keys), instead of diagonal hatching.
+
+### Sound panel from the right edge
+- The sound panel (Mix, Guitar sound, Effects, Reverb) is no longer a column beside the editor. Move the mouse against the window's right edge and it slides in over everything, while the rest of the window shades a little. Nothing behind it moves. Move the mouse out of the panel and it slides away again.
+- A short bar in the middle of the right edge shows where the panel is. The edge reacts across its last few pixels, so it also works when you push the mouse hard against the screen edge in a maximized window. After Esc, it does not pop open again until the mouse has left the edge.
+- The panel button (now at the right end of the project bar), View › Sound Panel and **F9** open it too. Opened that way, it stays until the mouse has been in it and left, until you click the shaded window, or until you press Esc.
+- The panel is two columns (Mix and Guitar sound, Effects and Reverb), so it fits the window without scrolling. The tone preset sits in the Guitar sound header, *Reset Sound* sits on the FEEL line, and the Mix hint is a tooltip.
+- The Tempo button in the project bar has a metronome icon.
+
+### Project bar and one side panel
+- The main toolbar is gone. A slim **project bar** sits above the transport: the side-panel button, then the project settings as small icon buttons (song, Transcription, Tuning with capo, Tempo, Fingering, Confidence), then Import, Split and Analyze (it follows the selection), and Undo, Redo and one *Export ▾* button (PDF, MIDI) at the right end. New, Open and Save are in the File menu (Ctrl+N, O, S).
+- Each settings button opens its full settings as a small popup under the button. Nothing was removed: the Transcription popup still has its *Advanced* part, Tuning its suggestions. The button shows the current value (for example "Drop D · capo 2") and is lit while its popup is open.
+- The left panel's settings moved to the project bar, so the sound controls moved from the right side to the left: there is now **one side panel** (View › Side Panel). Your old right-panel width is used for it.
+- The side panel's groups look like plug-ins (screws, a brushed face), each in its own neutral shade so you tell them apart at a glance.
+- The selected note moved out of the side panel onto **one line under the editor** (the note bar): pitch, string, fret, length, velocity, confidence, how it plays, lock and the bar position. It has the same height with and without a note, so nothing moves.
+- **Positions** (the button in the note bar, or A): the other strings the selected note can be played on appear right in the tab (Timeline and Page), the easiest one named. Hover one for how it plays, click it to move the note there (locked, one Ctrl+Z puts it back). It stays on while you click other notes; Esc or A hides it.
+- In a narrow window the bars get compact (the settings, Analyze and Export show only their icon, the clock time hides) instead of making the window wider.
 - One zoom: the editor toolbar's zoom and fit work in every view (the time axis in Timeline and Piano Roll, the page in Page), as do Ctrl++, Ctrl+- and Ctrl+0.
 - The editor toolbar shows the note tools (techniques, note values, legato, lock, delete) only when notes are selected; otherwise a short hint stands in their place. They are the last items in the bar, so nothing else moves.
 
@@ -29,9 +82,12 @@ New entries go under **Unreleased**. `build.cmd release X.Y.Z` turns that headin
 - A/B mode no longer shows an "Original" text that shifts the bar: the Original or Tab button lights up instead.
 
 ### Editing
+- Piano roll, as in FL Studio: a click adds a note with the last length you used, and dragging right after the click moves that note instead of stretching it. **Shift+drag** on empty space draws a note and sets its length. A note you move or resize is drawn where it goes while you drag, not as an outline. A right-click on empty space clears the selection.
 - A slide (or hammer-on/pull-off) can always be removed: also when the note before it no longer fits or has gone, from the note it starts on, and by clicking the slide line or slur itself (it selects the note; press / or H).
 - **Quick legato** (Ctrl+L, as in FL Studio): each selected note lasts until the next note starts (nothing selected: a hint, no change). Also a toolbar button. Loop on/off moved to Ctrl+Shift+L.
 - The loop range (right-drag in the timeline) is tinted over the clips, and its edges can be dragged (Alt: no snapping).
+- Dragging a clip no longer pops up a whole new lane. A thin row with a "+" slides in under the lanes; drag the clip into it and it grows smoothly into a new lane, then drop.
+- Fixed: the piano roll no longer jumps when you add the first note to an empty project.
 
 ### Page view
 - A *Layout* menu in the page view's toolbar: *Show What Repeats* tints the first pass with "×N" and later passes with "= bars" (alike) or "≈ bars" (nearly alike); *Write Repeats Once* condenses the page with repeat signs, and the playhead goes over the repeated bars again on each pass.
@@ -41,6 +97,14 @@ New entries go under **Unreleased**. `build.cmd release X.Y.Z` turns that headin
 ### PDF export
 - *Write repeated bars once, with repeat signs*: repeated passages print once between repeat signs with "3x", with first and second endings when the last bar differs. Optionally nearly alike bars (1 or 2 notes different) fold too, marked ≈. The dialog shows how many bars will print.
 - The PDF dialog also has bars per row and note values on/off. These choices are shared with the page view's *Layout* menu, so the page shows what will print.
+
+### Guitar sound and effects
+- **Effects**: a new plug-in between the guitar and the reverb with five clean pedals: Vibrato, Tremolo, Phaser, Chorus and Delay. Each has a power switch and its own knobs; the chips across the top show which pedal you are editing and light up when it is on. The chorus and delay make the guitar stereo (wide chorus, echoes alternating left and right).
+- The delay can follow the song's tempo: 1/4, 1/8 dotted, 1/8, 1/4 triplet or 1/16, or a free time in ms.
+- Effect presets: Clean, Shimmer chorus, Vintage vibrato, Surf tremolo, Slow phaser, Ambient echoes and Dream.
+- New guitars: **Classical nylon (Ichiyanagi)**, a real classical guitar recorded with one microphone (natural and bright), installed with `tools/fetch_soundfont_ichiyanagi.sh` (CC BY-NC 4.0), and a **12-string acoustic** from GeneralUser GS. Every guitar plays at the same loudness.
+- The sampled steel-string and 12-string guitars no longer sound muffled. Their SoundFont keeps the filter low and opens it with velocity through a filter envelope, which FretLogic did not read; the treble was about 35 dB too low. Now the pluck is bright and the tone mellows as the note rings, as the bank intends, and the 12-string's octave strings can be heard. Both are levelled again.
+- The lowest notes of the Ichiyanagi guitar (E2 to G#2) are no longer filtered at 1 kHz. A knock layer's filter was applied to the whole note.
 
 ## 1.0.0 - 2026-12-06
 

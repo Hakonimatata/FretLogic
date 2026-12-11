@@ -6,6 +6,8 @@
 #include <QElapsedTimer>
 #include <QObject>
 #include <functional>
+#include <string>
+#include <vector>
 
 #include "app/editing.h"
 #include "core/notes.h"
@@ -50,7 +52,23 @@ public:
     void toggleMute();  // M: muted notes are grey, not played and not exported
     void setDuration(Tick ticks);
     void legato();  // quick legato (Ctrl+L): only the selected notes
-    void escape();  // clear the selection, then the loop range
+    void escape();  // hide the positions, then clear the selection, then the loop range
+
+    // Positions (A, or the button in the note bar): the other strings the selected note can be
+    // played on are shown in the tab (Timeline and Page), and a click on one moves the note
+    // there. It stays on while you click other notes, until A or Esc.
+    struct PositionChoice {
+        FretPosition position;
+        double cost = 0.0;     // extra playing difficulty for the passage, against the easiest
+        bool easiest = false;  // the fingering optimiser's choice
+    };
+    bool showPositions() const { return showPositions_; }
+    void setShowPositions(bool on);
+    // The other positions of the selected note (its current one left out). Empty unless the
+    // positions are shown and exactly one note is selected.
+    const std::vector<PositionChoice>& positionChoices() const { return choices_; }
+    const std::string& positionsNote() const { return choicesNote_; }
+    void choosePosition(const FretPosition& pos);
 
     // Returns true when the key was handled.
     bool handleKey(QKeyEvent* e);
@@ -64,13 +82,18 @@ signals:
     void caretChanged();
     void ensureVisible(Tick t);
     void hint(const QString& text);
+    void positionsChanged();  // shown, hidden, or other choices (another note, an edit)
 
 private:
+    void updateChoices();
     Controller* c_;
     Tick caretTick_ = 0;
     int caretString_ = 1;
     QString digitBuffer_;
     QElapsedTimer digitTimer_;
+    bool showPositions_ = false;
+    std::vector<PositionChoice> choices_;
+    std::string choicesNote_;
 };
 
 }  // namespace fl::ui

@@ -18,6 +18,7 @@ namespace fl::ui {
 
 class Controller;
 class PageView;
+class Inspector;
 class PianoRollView;
 class TabEditor;
 class TabView;
@@ -31,6 +32,7 @@ public:
     TabView* timelineView() const { return tab_; }
     PageView* pageView() const { return page_; }
     PianoRollView* pianoRoll() const { return roll_; }
+    Inspector* noteBar() const { return noteBar_; }
     bool pageMode() const;
     void setPageMode(bool page);
     enum View { TimelineView = 0, PageMode = 1, PianoRoll = 2 };
@@ -59,12 +61,14 @@ protected:
     void resizeEvent(QResizeEvent*) override;
 
 private:
+    void setPagePaper(bool paper);  // the page area's backdrop follows the paper (theme.cpp)
     void updateActions();
     Controller* c_;
     TabEditor* editor_;
     TabView* tab_;
     PageView* page_;
     PianoRollView* roll_;
+    Inspector* noteBar_ = nullptr;
     QComboBox* snap_;
     QAction* rollAct_;
     QAction* snapAct_;

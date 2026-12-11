@@ -98,6 +98,13 @@ void drawGlyph(QPainter& p, const QString& name, double s, const QColor& fg) {
             p.setBrush(Qt::NoBrush);
             p.drawPolyline(QPolygonF({{11.5, 16}, {11.5, 10}, {16, 9}, {16, 15}}));
         }
+    } else if (name == "video") {
+        // A film camera: the body and the lens cone, a play triangle on the body.
+        p.drawRoundedRect(QRectF(3.5, 7, 12.5, 10), 2, 2);
+        p.drawPolygon(QPolygonF({{16, 10.5}, {20.5, 8}, {20.5, 16}, {16, 13.5}}));
+        p.setBrush(fg);
+        p.setPen(Qt::NoPen);
+        p.drawPolygon(QPolygonF({{8, 9.6}, {12.5, 12}, {8, 14.4}}));
     } else if (name == "zoom-in" || name == "zoom-out") {
         p.drawEllipse(QPointF(10.5, 10.5), 6, 6);
         p.drawLine(QPointF(15, 15), QPointF(20, 20));
@@ -279,6 +286,59 @@ void drawGlyph(QPainter& p, const QString& name, double s, const QColor& fg) {
         p.drawPolygon(QPolygonF({{12, 4}, {20, 8.5}, {12, 13}, {4, 8.5}}));
         p.drawPolyline(QPolygonF({{4, 12.5}, {12, 17}, {20, 12.5}}));
         p.drawPolyline(QPolygonF({{4, 16.5}, {12, 21}, {20, 16.5}}));
+    } else if (name == "song") {
+        // The project: a sheet with a note on it.
+        p.drawPolyline(QPolygonF({{14, 3.5}, {6, 3.5}, {6, 20.5}, {18, 20.5}, {18, 7.5}, {14, 3.5}, {14, 7.5}, {18, 7.5}}));
+        p.drawLine(QPointF(13, 10), QPointF(13, 16.5));
+        p.drawLine(QPointF(13, 10), QPointF(15.5, 11));
+        p.setBrush(fg);
+        p.drawEllipse(QPointF(11.3, 16.6), 1.8, 1.4);
+        p.setBrush(Qt::NoBrush);
+    } else if (name == "transcribe") {
+        // Sound becomes notes: a wave on the left, two note heads on the right.
+        p.drawPolyline(QPolygonF({{3, 12}, {5, 7}, {7, 17}, {9, 9}, {11, 14}, {12, 12}}));
+        p.drawLine(QPointF(17, 5), QPointF(17, 15));
+        p.drawLine(QPointF(21, 4), QPointF(21, 13));
+        p.drawLine(QPointF(17, 5), QPointF(21, 4));
+        p.setBrush(fg);
+        p.drawEllipse(QPointF(15.4, 15.6), 1.9, 1.5);
+        p.drawEllipse(QPointF(19.4, 13.6), 1.9, 1.5);
+        p.setBrush(Qt::NoBrush);
+    } else if (name == "tuning") {
+        // A tuning fork.
+        p.drawPolyline(QPolygonF({{8.5, 3.5}, {8.5, 11}, {12, 14.5}, {15.5, 11}, {15.5, 3.5}}));
+        p.drawLine(QPointF(12, 14.5), QPointF(12, 20.5));
+    } else if (name == "tempo") {
+        // A metronome: the pyramid case on its foot, the pendulum swung out with its weight.
+        p.drawPolygon(QPolygonF({{9.5, 3.5}, {14.5, 3.5}, {18.5, 18.5}, {5.5, 18.5}}));
+        p.drawLine(QPointF(4, 20.5), QPointF(20, 20.5));
+        p.drawLine(QPointF(12, 15), QPointF(18.5, 5.5));
+        p.setBrush(fg);
+        p.drawEllipse(QPointF(12, 15), 1.3, 1.3);
+        p.save();
+        p.translate(16.2, 8.9);
+        p.rotate(-56);
+        p.drawRect(QRectF(-1.6, -1.1, 3.2, 2.2));
+        p.restore();
+        p.setBrush(Qt::NoBrush);
+    } else if (name == "fingering") {
+        // A chord box: four strings, three frets and two finger dots.
+        p.drawRect(QRectF(5.5, 4.5, 13, 15));
+        p.drawLine(QPointF(9.8, 4.5), QPointF(9.8, 19.5));
+        p.drawLine(QPointF(14.2, 4.5), QPointF(14.2, 19.5));
+        p.drawLine(QPointF(5.5, 9.5), QPointF(18.5, 9.5));
+        p.drawLine(QPointF(5.5, 14.5), QPointF(18.5, 14.5));
+        p.setBrush(fg);
+        p.drawEllipse(QPointF(9.8, 7), 1.9, 1.9);
+        p.drawEllipse(QPointF(14.2, 12), 1.9, 1.9);
+        p.setBrush(Qt::NoBrush);
+    } else if (name == "confidence") {
+        // A gauge: an arc and its needle.
+        p.drawArc(QRectF(4, 6, 16, 16), 0, 180 * 16);
+        p.drawLine(QPointF(12, 14), QPointF(16.5, 8.5));
+        p.setBrush(fg);
+        p.drawEllipse(QPointF(12, 14), 1.6, 1.6);
+        p.setBrush(Qt::NoBrush);
     } else if (name == "mute") {
         p.drawPolygon(QPolygonF({{4, 9.5}, {8, 9.5}, {12.5, 5.5}, {12.5, 18.5}, {8, 14.5}, {4, 14.5}}));
         p.drawLine(QPointF(15.5, 9.5), QPointF(20.5, 14.5));

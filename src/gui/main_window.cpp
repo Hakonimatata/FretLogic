@@ -11,6 +11,7 @@
 #include <QDialogButtonBox>
 #include <QToolButton>
 #include <QDragEnterEvent>
+#include <QKeyEvent>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -20,6 +21,7 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
@@ -36,23 +38,25 @@
 #include <cmath>
 
 #include "app/editing.h"
+#include "app/flags.h"
 #include "core/pitch.h"
 #include "export/tab_layout.h"
-#include "gui/column_splitter.h"
 #include "gui/controller.h"
 #include "gui/icons.h"
 #include "gui/motion.h"
-#include "gui/inspector.h"
 #include "gui/midi_import_dialog.h"
 #include "gui/panels.h"
 #include "gui/page_view.h"
 #include "gui/recorder.h"
+#include "gui/sound_overlay.h"
 #include "gui/sound_panel.h"
 #include "gui/tab_editor.h"
 #include "gui/tab_pane.h"
 #include "gui/theme.h"
 #include "gui/timeline.h"
 #include "gui/transport_bar.h"
+#include "gui/project_bar.h"
+#include "gui/sound_views.h"
 #include "gui/waveform_view.h"
 #include "project/project_file.h"
 #include "tab/rhythm.h"
@@ -73,6 +77,10 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
     auto* v = new QVBoxLayout(central);
     v->setContentsMargins(0, 0, 0, 0);
     v->setSpacing(0);
+    // The top row: the song's settings (popups), the timeline's audio tools, undo and export.
+    projectBar_ = new ProjectBar(c_);
+    connect(projectBar_, &ProjectBar::importRequested, this, [this] { importAudio(false); });
+    v->addWidget(projectBar_);
     auto* split = new QSplitter(Qt::Vertical);
     split_ = split;
     // A 5 px handle that is easy to grab, drawn as a thin line that lights up on hover.
@@ -88,7 +96,6 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
     av->setContentsMargins(0, 0, 0, 0);
     av->setSpacing(0);
     auto* transport = transport_ = new TransportBar(c_);
-    connect(transport, &TransportBar::importRequested, this, [this] { importAudio(false); });
     av->addWidget(transport);
     av->addWidget(waveform_, 1);
     split->addWidget(audioPane);
@@ -97,16 +104,34 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
     split->setStretchFactor(1, 3);
     split->setSizes({210, 300});
     // Expand: the editor takes the waveform's height (the waveform keeps a strip); dragging
-    // the handle down again ends it.
+    // the handle down again ends it. With no recording (a song written in the editor) the
+    // lanes go completely and only the transport bar stays (showLanes brings them back).
     connect(pane_, &TabPane::expandToggled, this, [this](bool on) {
         const QList<int> sizes = split_->sizes();
         const int total = sizes.value(0) + sizes.value(1);
         if (on) {
             splitBeforeExpand_ = sizes;
-            const int strip = audioPane_->minimumSizeHint().height();
-            motion::animateSizes(split_, {strip, std::max(0, total - strip)});
-        } else if (!splitDraggedOpen_ && splitBeforeExpand_.size() == 2) {
-            motion::animateSizes(split_, splitBeforeExpand_);
+            const bool hide = !c_->hasAudio() && !c_->recorder()->active() && !(c_->recorder()->armedLane() >= 0);
+            const int strip = hide ? transport_->sizeHint().height() : audioPane_->minimumSizeHint().height();
+            if (hide) {
+                // The lanes fold away as the splitter animates (their minimum height is lifted
+                // meanwhile), and are hidden once they are out of sight.
+                lanesHidden_ = true;
+                waveform_->setMinimumHeight(1);
+                motion::animateSizes(split_, {strip + 1, std::max(0, total - strip - 1)});
+                QTimer::singleShot(motion::duration(220) + 30, this, [this, strip] {
+                    if (!lanesHidden_ || !pane_->expanded()) return;
+                    waveform_->hide();
+                    waveform_->setMinimumHeight(0);
+                    const QList<int> s = split_->sizes();
+                    split_->setSizes({strip, s.value(0) + s.value(1) - strip});
+                });
+            } else {
+                motion::animateSizes(split_, {strip, std::max(0, total - strip)});
+            }
+        } else {
+            showLanes();
+            if (!splitDraggedOpen_ && splitBeforeExpand_.size() == 2) motion::animateSizes(split_, splitBeforeExpand_);
         }
         splitDraggedOpen_ = false;
         expandRollAct_->setChecked(on && pane_->view() == TabPane::PianoRoll);
@@ -117,6 +142,13 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
             pane_->setExpanded(false);
         }
     });
+    // Hidden lanes come back (as the expanded strip) once there is something to show in them.
+    auto lanesNeeded = [this] {
+        if (lanesHidden_ && (c_->hasAudio() || c_->recorder()->active() || c_->recorder()->armedLane() >= 0)) showLanes();
+    };
+    connect(c_, &Controller::audioChanged, this, lanesNeeded);
+    connect(c_->recorder(), &Recorder::stateChanged, this, lanesNeeded);
+    connect(c_->recorder(), &Recorder::armChanged, this, lanesNeeded);
     // Non-blocking suggestion after an analysis: "the notes fit capo 2 much better".
     auto* suggest = new QFrame;
     suggest->setObjectName("suggestBar");
@@ -242,13 +274,25 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
     restoreState(s.value("window/state").toByteArray());
     split_->restoreState(s.value("window/editorSplit").toByteArray());
     if (!s.contains("window/geometry")) resize(1480, 900);
-    QTimer::singleShot(0, columns_, [this] { columns_->restoreSettings(); });  // once the window has its size
     timeline_->setDuration(c_->durationS());
     updateTitle();
     updateActions();
     rebuildRecentMenu();
     statusBar()->showMessage(tr("Welcome to FretLogic — import a recording (Ctrl+I) to begin."), 8000);
     pane_->focusEditor();
+    qApp->installEventFilter(this);  // Shift+digit for the flags (eventFilter)
+}
+
+void MainWindow::showLanes() {
+    if (!lanesHidden_) return;
+    lanesHidden_ = false;
+    waveform_->setMinimumHeight(0);
+    waveform_->show();
+    if (pane_->expanded()) {  // still expanded: the usual strip of lanes
+        const QList<int> s = split_->sizes();
+        const int strip = audioPane_->minimumSizeHint().height();
+        motion::animateSizes(split_, {strip, std::max(0, s.value(0) + s.value(1) - strip)});
+    }
 }
 
 // ------------------------------------------------------------------ actions
@@ -298,6 +342,8 @@ void MainWindow::buildActions() {
                              "On: the audio is copied into the .fretlogic file (portable, larger)."));
     exportPdfAct_ = act(tr("Export &PDF…"), "pdf", QKeySequence(Qt::CTRL | Qt::Key_P), [this] { exportPdf(); });
     exportMidiAct_ = act(tr("Export &MIDI…"), "midi", QKeySequence(), [this] { exportMidi(); });
+    exportVideoAct_ = act(tr("Export &Video…"), "video", QKeySequence(), [this] { exportVideo(); });
+    exportVideoAct_->setToolTip(tr("A video of the tab playing with the recording or the tab's own sound (MP4)"));
 
     undoAct_ = act(tr("&Undo"), "undo", QKeySequence::Undo, [this] { c_->undo(); });
     redoAct_ = act(tr("&Redo"), "redo", QKeySequence(Qt::CTRL | Qt::Key_Y), [this] { c_->redo(); });
@@ -383,6 +429,7 @@ void MainWindow::buildMenus() {
     file->addSeparator();
     file->addAction(exportPdfAct_);
     file->addAction(exportMidiAct_);
+    file->addAction(exportVideoAct_);
     file->addSeparator();
     file->addAction(tr("E&xit"), QKeySequence::Quit, this, &QWidget::close);
 
@@ -488,6 +535,30 @@ void MainWindow::buildMenus() {
         if (returnAct->isChecked() != c_->returnToStart()) returnAct->setChecked(c_->returnToStart());
     });
     play->addSeparator();
+    // Flags (app/flags.h): Alt+T puts one at the playhead (FL Studio's time marker key),
+    // Shift+1 ... 9 plays from flag 1 ... 9 (flag 1 is bar 1).
+    QAction* addFlag = play->addAction(tr("Add &Flag at Playhead"), this, [this] { c_->addFlag(); });
+    addFlag->setShortcut(QKeySequence(Qt::ALT | Qt::Key_T));
+    addFlag->setShortcutContext(Qt::WindowShortcut);
+    addFlag->setToolTip(tr("A numbered flag in the ruler; Shift+its number plays from there"));
+    addAction(addFlag);
+    QMenu* flagMenu = play->addMenu(tr("Play from F&lag"));
+    for (int n = 1; n <= 9; ++n) {
+        QAction* a = flagMenu->addAction(n == 1 ? tr("Flag 1 (Bar 1)") : tr("Flag %1").arg(n), this,
+                                         [this, n] { c_->playFromFlag(n); });
+        a->setShortcut(QKeySequence(Qt::SHIFT | (Qt::Key_0 + n)));
+        a->setShortcutContext(Qt::WindowShortcut);
+        addAction(a);
+    }
+    connect(flagMenu, &QMenu::aboutToShow, this, [this, flagMenu] {
+        const auto acts = flagMenu->actions();
+        for (int n = 1; n <= 9 && n <= acts.size(); ++n) {
+            const Flag* f = findFlag(c_->project(), n);
+            acts[n - 1]->setEnabled(n == 1 || f);
+            if (f) acts[n - 1]->setText(f->name.empty() ? tr("Flag %1").arg(n) : tr("Flag %1: %2").arg(n).arg(QString::fromStdString(f->name)));
+        }
+    });
+    play->addSeparator();
     for (QAction* a : modeActs_) play->addAction(a);
     // Mix hotkeys: Alt+1/2/3 focus a track (hear only it; again = all), Alt+Shift+1/2/3 mute it,
     // Alt+0 everything back. The same tracks as the Mix strips in the right panel.
@@ -550,10 +621,11 @@ void MainWindow::buildToolbar() {
     exportButton_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     exportButton_->setAutoRaise(true);
     exportButton_->setPopupMode(QToolButton::InstantPopup);
-    exportButton_->setToolTip(tr("Export the tab as PDF (Ctrl+P) or as a MIDI file"));
+    exportButton_->setToolTip(tr("Export the tab as PDF (Ctrl+P), as a MIDI file or as a video"));
     auto* exportMenu = new QMenu(exportButton_);
     exportMenu->addAction(exportPdfAct_);
     exportMenu->addAction(exportMidiAct_);
+    exportMenu->addAction(exportVideoAct_);
     exportButton_->setMenu(exportMenu);
     auto iconButton = [](QAction* a) {
         auto* b = new QToolButton;
@@ -563,69 +635,32 @@ void MainWindow::buildToolbar() {
         b->setToolButtonStyle(Qt::ToolButtonIconOnly);
         return b;
     };
-    transport_->addWindowButtons(leftPanelAct_, rightPanelAct_, {followAct_},
-                                 {iconButton(undoAct_), iconButton(redoAct_), exportButton_});
+    projectBar_->addWindowButtons(panelAct_, {iconButton(undoAct_), iconButton(redoAct_), exportButton_});
+    transport_->addPlaybackButtons({followAct_});
 }
 
 void MainWindow::buildDocks() {
-    // Fixed side columns instead of dock widgets: drag a handle for the width, click its
-    // arrow (or View > Left/Right Panel, or the toolbar buttons) to slide a panel away.
-    auto scroll = [](QWidget* w) {
-        auto* sa = new QScrollArea;
-        sa->setObjectName("dockScroll");
-        w->setObjectName("dockContent");
-        sa->setWidget(w);
-        sa->setWidgetResizable(true);
-        sa->setFrameShape(QFrame::NoFrame);
-        // Never sideways: ColumnSplitter keeps the column as wide as the content needs.
-        sa->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        return sa;
-    };
-    // Left: the recipe, top to bottom (project, recording, transcription, tuning, tempo & fingering).
-    auto* projectPanel = new ProjectPanel(c_);
-    // Right: the selected note, then the mix and sound to listen while you edit.
-    auto* right = new QWidget;
-    auto* rv = new QVBoxLayout(right);
-    rv->setContentsMargins(10, 10, 10, 10);
-    rv->setSpacing(10);
-    auto* noteCard = new QFrame;
-    noteCard->setObjectName("card");
-    auto* nv = new QVBoxLayout(noteCard);
-    nv->setContentsMargins(12, 10, 12, 12);
-    nv->setSpacing(8);
-    auto* noteTitle = new QLabel(tr("Note").toUpper());
-    noteTitle->setObjectName("section");
-    nv->addWidget(noteTitle);
-    auto* inspector = new Inspector(c_);
-    if (inspector->layout()) inspector->layout()->setContentsMargins(0, 0, 0, 0);
-    nv->addWidget(inspector);
-    rv->addWidget(noteCard);
-    rv->addWidget(new SoundPanel(c_));
-    rv->addStretch(1);
+    // The sound modules (Mix, Guitar sound, Effects, Reverb) are an overlay that slides in
+    // from the right edge (SoundOverlay): the mouse against the window's right edge, the
+    // panel button or View > Sound Panel. Nothing behind it moves. The song's settings are
+    // popups in the project bar; the selected note is on one line under the tab editor.
+    auto* side = new QWidget;
+    auto* sv = new QVBoxLayout(side);
+    sv->setContentsMargins(8, 8, 8, 8);
+    sv->setSpacing(8);
+    sv->addWidget(new SoundPanel(c_));
+    sv->addStretch(1);
+    sound_ = new SoundOverlay(side, this);
 
-    QWidget* centre = takeCentralWidget();
-    columns_ = new ColumnSplitter(scroll(projectPanel), centre, scroll(right));
-    setCentralWidget(columns_);
-
-    auto panelAct = [this](const QString& text, const char* iconName, ColumnSplitter::Side side) {
-        auto* a = new QAction(text, this);
-        ui::setIcon(a, iconName);
-        a->setCheckable(true);
-        a->setChecked(true);
-        a->setToolTip(side == ColumnSplitter::Left ? tr("Show or hide the left panel (project, transcription, tempo)")
-                                                   : tr("Show or hide the right panel (note, mix, sound)"));
-        connect(a, &QAction::triggered, this, [this, side](bool on) { columns_->setCollapsed(side, !on); });
-        return a;
-    };
-    leftPanelAct_ = panelAct(tr("&Left Panel"), "panel-left", ColumnSplitter::Left);
-    rightPanelAct_ = panelAct(tr("&Right Panel"), "panel-right", ColumnSplitter::Right);
-    connect(columns_, &ColumnSplitter::collapsedChanged, this, [this](int side, bool collapsed) {
-        (side == ColumnSplitter::Left ? leftPanelAct_ : rightPanelAct_)->setChecked(!collapsed);
-    });
-    if (QMenu* view = menuBar()->findChild<QMenu*>("viewMenu")) {
-        view->addAction(leftPanelAct_);
-        view->addAction(rightPanelAct_);
-    }
+    panelAct_ = new QAction(tr("&Sound Panel"), this);
+    ui::setIcon(panelAct_, "panel-right");
+    panelAct_->setCheckable(true);
+    panelAct_->setShortcut(QKeySequence(Qt::Key_F9));
+    panelAct_->setToolTip(tr("Sound panel: mix, guitar sound, effects and reverb (F9, or move the mouse to the "
+                             "window's right edge)"));
+    connect(panelAct_, &QAction::triggered, this, [this](bool on) { sound_->setOpen(on); });
+    connect(sound_, &SoundOverlay::openChanged, panelAct_, &QAction::setChecked);
+    if (QMenu* view = menuBar()->findChild<QMenu*>("viewMenu")) view->addAction(panelAct_);
 }
 
 // ------------------------------------------------------------------ state
@@ -657,6 +692,7 @@ void MainWindow::updateActions() {
     const bool hasNotes = !c_->project().notes.empty();
     exportPdfAct_->setEnabled(hasNotes);
     exportMidiAct_->setEnabled(hasNotes);
+    exportVideoAct_->setEnabled(hasNotes);
     if (exportButton_) exportButton_->setEnabled(hasNotes);
     loopAct_->setChecked(c_->loopEnabled());
     metronomeAct_->setChecked(c_->metronome());
@@ -955,6 +991,86 @@ void MainWindow::exportMidi() {
     if (!c_->exportMidi(path, &err)) QMessageBox::critical(this, tr("Export failed"), err);
 }
 
+void MainWindow::exportVideo() {
+    if (c_->videoExportRunning()) {
+        statusBar()->showMessage(tr("A video is already being made"), 3000);
+        return;
+    }
+    QSettings s;
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Export Video"));
+    auto* form = new QFormLayout(&dlg);
+    // The sound: the recording (when there is one), the tab as FretLogic plays it, or both.
+    auto* soundBox = new QWidget;
+    auto* sv = new QVBoxLayout(soundBox);
+    sv->setContentsMargins(0, 0, 0, 0);
+    auto* rec = new QRadioButton(tr("The recording (the original sound)"));
+    auto* tab = new QRadioButton(tr("The tab, played by FretLogic (the guitar sound and effects you chose)"));
+    auto* both = new QRadioButton(tr("Both, as you hear them (the Mix volumes)"));
+    for (QRadioButton* b : {rec, tab, both}) sv->addWidget(b);
+    const bool audio = c_->hasAudio();
+    rec->setEnabled(audio);
+    both->setEnabled(audio);
+    const int saved = s.value("export/videoSound", audio ? 0 : 1).toInt();
+    (saved == 0 && audio ? rec : saved == 2 && audio ? both : tab)->setChecked(true);
+    if (!audio) rec->setToolTip(tr("This song has no recording"));
+    form->addRow(tr("Sound:"), soundBox);
+    auto* size = new QComboBox;
+    size->addItem(tr("1080p (1920 × 1080)"), 1080);
+    size->addItem(tr("720p (1280 × 720)"), 720);
+    size->setCurrentIndex(s.value("export/videoHeight", 1080).toInt() == 720 ? 1 : 0);
+    form->addRow(tr("Size:"), size);
+    auto* range = new QComboBox;
+    range->addItem(tr("The whole song"));
+    range->addItem(tr("The loop range"));
+    range->setEnabled(c_->loopRange().has_value());
+    if (c_->loopRange() && c_->loopEnabled()) range->setCurrentIndex(1);
+    form->addRow(tr("Part:"), range);
+    auto* note = new QLabel(tr("The tab scrolls with the music, the notes light up as they sound. Saved as MP4\n"
+                               "(H.264 video, AAC sound), made by Windows' own encoder."));
+    note->setObjectName("muted");
+    form->addRow(note);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText(tr("Export…"));
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    form->addRow(buttons);
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    Controller::VideoRequest req;
+    req.sound = rec->isChecked() ? Controller::VideoSound::Recording
+                : both->isChecked() ? Controller::VideoSound::Both
+                                    : Controller::VideoSound::Tab;
+    req.height = size->currentData().toInt();
+    req.width = req.height == 720 ? 1280 : 1920;
+    if (range->currentIndex() == 1 && c_->loopRange()) req.range = c_->loopRange();
+    s.setValue("export/videoSound", rec->isChecked() ? 0 : both->isChecked() ? 2 : 1);
+    s.setValue("export/videoHeight", req.height);
+    const QString base = c_->filePath() ? QString::fromStdWString(c_->filePath()->stem().wstring())
+                                        : QString::fromStdString(c_->project().title);
+    req.path = QFileDialog::getSaveFileName(this, tr("Export Video"), QDir(lastDir()).filePath(base + ".mp4"),
+                                            tr("MP4 video (*.mp4)"));
+    if (req.path.isEmpty()) return;
+    rememberDir(req.path);
+
+    auto* progress = new QProgressDialog(tr("Making the video…"), tr("Cancel"), 0, 1000, this);
+    progress->setWindowTitle(tr("Export Video"));
+    progress->setWindowModality(Qt::WindowModal);
+    progress->setMinimumDuration(0);
+    progress->setAutoClose(false);
+    progress->setAutoReset(false);
+    progress->setValue(0);
+    connect(progress, &QProgressDialog::canceled, c_, &Controller::cancelVideoExport);
+    const QString path = req.path;
+    c_->exportVideo(
+        req, progress, [progress](double f) { progress->setValue(static_cast<int>(f * 1000)); },
+        [this, progress, path](bool ok, const QString& message) {
+            progress->deleteLater();
+            if (!ok && message != tr("Cancelled")) QMessageBox::critical(this, tr("Export failed"), message);
+            else if (ok) statusBar()->showMessage(tr("Exported video: %1").arg(QFileInfo(path).fileName()), 6000);
+        });
+}
+
 void MainWindow::offerRecovery() {
     const auto entries = c_->pendingRecoveries();
     if (entries.empty()) return;
@@ -1023,8 +1139,8 @@ void MainWindow::shortcuts() {
            "<tr><td><b>Double-click</b></td><td>Add a note</td></tr>"
            "<tr><td colspan=2><br><b>Piano roll</b></td></tr>"
            "<tr><td><b>Click / drag</b></td><td>Add a note (it gets the last length used) / move it</td></tr>"
-           "<tr><td><b>Shift+drag</b></td><td>Copy the note</td></tr>"
-           "<tr><td><b>Right-click / right-drag</b></td><td>Delete the notes clicked or swiped over</td></tr>"
+           "<tr><td><b>Shift+drag</b></td><td>On empty space: draw a note and set its length; on a note: copy it</td></tr>"
+           "<tr><td><b>Right-click / right-drag</b></td><td>Delete the notes clicked or swiped over; on empty space: clear the selection</td></tr>"
            "<tr><td><b>Shift+right-click / drag</b></td><td>Mute or unmute (grey: not played or exported); M in every view</td></tr>"
            "<tr><td><b>Drag a note's edge</b></td><td>Length (every selected note gets the same change)</td></tr>"
            "<tr><td><b>Drag in the Vel lane</b></td><td>Draw velocities (the selection only, if any)</td></tr>"
@@ -1036,10 +1152,13 @@ void MainWindow::shortcuts() {
            "<tr><td><b>Shift+wheel</b></td><td>Scroll the pitches</td></tr>"
            "<tr><td><b>Alt+wheel on the keys</b></td><td>Taller / shorter keys (Ctrl+Alt+wheel anywhere)</td></tr>"
            "<tr><td><b>F7</b></td><td>Expanded piano roll (over the waveform); again to restore</td></tr>"
+           "<tr><td><b>F9</b></td><td>Sound panel (or the mouse against the window's right edge); Esc closes it</td></tr>"
            "<tr><td colspan=2><br><b>Waveform and views</b></td></tr>"
            "<tr><td><b>Right-drag</b></td><td>Mark the loop range</td></tr>"
            "<tr><td><b>Middle-drag</b></td><td>Pan</td></tr>"
            "<tr><td><b>Drag the 1 tag</b></td><td>Move bar 1 (the downbeat) in the ruler</td></tr>"
+           "<tr><td><b>Alt+T</b></td><td>Put a numbered flag at the playhead (drag it; right-click: rename, delete)</td></tr>"
+           "<tr><td><b>Shift+1 … 9</b></td><td>Play from flag 1 … 9 (flag 1 is bar 1)</td></tr>"
            "<tr><td><b>S / M / Del</b></td><td>Split / mute / delete the clip</td></tr>"
            "<tr><td><b>Ctrl+wheel</b></td><td>Zoom</td></tr>"
            "</table></td></tr></table>"));
@@ -1073,7 +1192,6 @@ void MainWindow::closeEvent(QCloseEvent* e) {
     QSettings s;
     s.setValue("window/geometry", saveGeometry());
     s.setValue("window/state", saveState());
-    columns_->saveSettings();
     if (pane_->expanded() && splitBeforeExpand_.size() == 2) split_->setSizes(splitBeforeExpand_);  // reopen unexpanded
     s.setValue("window/editorSplit", split_->saveState());
     e->accept();
@@ -1099,6 +1217,28 @@ void MainWindow::dropEvent(QDropEvent* e) {
         c_->importAudioLane(path, false);  // a new lane when the project has audio already
     }
     e->acceptProposedAction();
+}
+
+}  // namespace fl::ui
+
+namespace fl::ui {
+
+bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (event->type() == QEvent::KeyPress && isActiveWindow()) {
+        auto* k = static_cast<QKeyEvent*>(event);
+        const quint32 vk = k->nativeVirtualKey();
+        const bool digit = vk >= '1' && vk <= '9';  // Windows virtual keys of the digit row
+        if (digit && (k->modifiers() & ~Qt::KeypadModifier) == Qt::ShiftModifier && !k->isAutoRepeat()) {
+            QWidget* f = QApplication::focusWidget();
+            const bool typing = f && (f->inherits("QLineEdit") || f->inherits("QTextEdit") || f->inherits("QPlainTextEdit") ||
+                                      f->inherits("QAbstractSpinBox") || (f->inherits("QComboBox") && static_cast<QComboBox*>(f)->isEditable()));
+            if (!typing && f && f->window() == this) {
+                c_->playFromFlag(static_cast<int>(vk - '0'));
+                return true;
+            }
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
 }
 
 }  // namespace fl::ui

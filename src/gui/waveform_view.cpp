@@ -12,17 +12,24 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QWheelEvent>
+#include <QVariantAnimation>
 #include <algorithm>
 #include <cmath>
 
 #include "app/clips.h"
+#include "app/flags.h"
 #include "gui/controller.h"
 #include "gui/icons.h"
+#include "gui/motion.h"
 #include "gui/recorder.h"
 #include "gui/theme.h"
 #include "gui/timeline.h"
 
 namespace fl::ui {
+
+namespace {
+constexpr double kThinRow = 12.0;  // the "+" bar shown under the lanes while a clip is dragged
+}  // namespace
 
 namespace {
 constexpr int kRulerH = 22;
@@ -34,6 +41,42 @@ QString timeLabel(double s) {
     return QString("%1:%2").arg(m).arg(sec, 4, 'f', 1, QChar('0'));
 }
 }  // namespace
+
+QRectF flagTag(const Flag& f, double x, double top) {
+    const QFontMetricsF fm(uiFont(7.5, true));
+    const QString text = flagLabel(f);
+    return QRectF(x, top, std::max(13.0, fm.horizontalAdvance(text) + 7.0), 11);
+}
+
+QString flagLabel(const Flag& f) {
+    QString text = QString::number(f.number);
+    if (!f.name.empty()) text += QStringLiteral(" ") + QString::fromStdString(f.name);
+    return text;
+}
+
+void paintFlags(QPainter& p, const TimelineModel& tl, const Controller& c, const QRect& ruler,
+                std::optional<std::pair<int, double>> dragged) {
+    const Palette& pal = colors();
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setClipRect(ruler);
+    p.setFont(uiFont(7.5, true));
+    for (Flag f : allFlags(c.project())) {
+        if (dragged && dragged->first == f.number) f.timeS = dragged->second;
+        const double x = tl.xForTime(f.timeS);
+        if (x < ruler.left() - 120 || x > ruler.right()) continue;
+        // A tag with the number (and the name) over the bar numbers, on a line down the ruler.
+        p.setPen(QPen(pal.info, 1.5));
+        p.drawLine(QPointF(x, ruler.top() + 1), QPointF(x, ruler.bottom()));
+        const QRectF tag = flagTag(f, x, ruler.top() + 1);
+        p.setPen(Qt::NoPen);
+        p.setBrush(pal.info);
+        p.drawRoundedRect(tag, 2, 2);
+        p.setPen(pal.dark ? QColor(20, 20, 20) : QColor(255, 255, 255));
+        p.drawText(tag, Qt::AlignCenter, flagLabel(f));
+    }
+    p.restore();
+}
 
 void paintBeatGrid(QPainter& p, const TimelineModel& tl, const Controller& c, const QRect& area, bool labels) {
     const Palette& pal = colors();
@@ -75,8 +118,12 @@ WaveformView::WaveformView(Controller* controller, TimelineModel* timeline, QWid
     connect(c_, &Controller::projectChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::playbackSettingsChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::busyChanged, this, qOverload<>(&QWidget::update));
-    connect(c_->recorder(), &Recorder::armChanged, this, qOverload<>(&QWidget::update));
-    connect(c_->recorder(), &Recorder::stateChanged, this, qOverload<>(&QWidget::update));
+    connect(c_->recorder(), &Recorder::armChanged, this, &WaveformView::updateExtraRow);
+    connect(c_->recorder(), &Recorder::stateChanged, this, &WaveformView::updateExtraRow);
+    connect(c_, &Controller::audioChanged, this, &WaveformView::updateExtraRow);
+    connect(c_, &Controller::projectChanged, this, &WaveformView::updateExtraRow);
+    lastLaneCount_ = c_->laneCount();
+    extraT_ = extraTarget_ = recordsNewLane() ? 2.0 : 0.0;
     connect(c_->recorder(), &Recorder::liveUpdated, this, [this] {
         // Only the growing take (and where it was last time) is repainted, 30 times a second.
         const QRect now = liveTakeRect();
@@ -97,8 +144,52 @@ WaveformView::WaveformView(Controller* controller, TimelineModel* timeline, QWid
 
 void WaveformView::resizeEvent(QResizeEvent*) { tl_->setViewWidth(width()); }
 
-int WaveformView::lanesShown() const {
-    return c_->laneCount() + (clipDrag_ == ClipDrag::Move || recordsNewLane() ? 1 : 0);
+int WaveformView::lanesShown() const { return c_->laneCount() + (extraRowH() > 0.5 ? 1 : 0); }
+
+double WaveformView::extraRowH() const {
+    const double full = static_cast<double>(height() - kRulerH) / (std::max(1, c_->laneCount()) + 1);
+    const double thin = std::min(kThinRow, full);
+    return extraT_ <= 1.0 ? extraT_ * thin : thin + (extraT_ - 1.0) * (full - thin);
+}
+
+double WaveformView::rowHeight(int lane) const { return lane >= c_->laneCount() ? extraRowH() : laneHeight(); }
+
+void WaveformView::updateExtraRow() {
+    const int lanes = c_->laneCount();
+    const bool laneAdded = lanes > lastLaneCount_;
+    lastLaneCount_ = lanes;
+    const double target = recordsNewLane() ? 2.0 : clipDrag_ == ClipDrag::Move && clipMoved_ ? (overNewRow_ ? 2.0 : 1.0) : 0.0;
+    if (laneAdded && target == 0.0 && extraT_ > 1.5) {
+        // The full extra row has just become a real lane: same layout, so no animation.
+        if (extraAnim_) extraAnim_->stop();
+        extraT_ = extraTarget_ = 0.0;
+        update();
+        return;
+    }
+    if (target == extraTarget_) {
+        update();
+        return;
+    }
+    extraTarget_ = target;
+    const int ms = motion::duration(target > extraT_ ? 190 : 150);
+    if (ms <= 0) {
+        extraT_ = target;
+        update();
+        return;
+    }
+    if (!extraAnim_) {
+        extraAnim_ = new QVariantAnimation(this);
+        extraAnim_->setEasingCurve(QEasingCurve::OutCubic);
+        connect(extraAnim_, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) {
+            extraT_ = v.toDouble();
+            update();
+        });
+    }
+    extraAnim_->stop();
+    extraAnim_->setDuration(ms);
+    extraAnim_->setStartValue(extraT_);
+    extraAnim_->setEndValue(target);
+    extraAnim_->start();
 }
 
 bool WaveformView::recordsNewLane() const {
@@ -108,24 +199,26 @@ bool WaveformView::recordsNewLane() const {
 }
 
 QPointF WaveformView::armCenter(int lane) const {
-    const double top = laneTop(lane), h = laneHeight();
+    const double top = laneTop(lane), h = rowHeight(lane);
     const double left = tl_->leftMargin();
     return h >= 34 ? QPointF(left / 2.0, top + h - 9.0) : QPointF(left - 8.0, top + h / 2.0);
 }
 
 double WaveformView::laneHeight() const {
-    return std::max(24.0, static_cast<double>(height() - kRulerH) / lanesShown());
+    return std::max(24.0, (height() - kRulerH - extraRowH()) / std::max(1, c_->laneCount()));
 }
 
 double WaveformView::laneTop(int lane) const { return kRulerH + lane * laneHeight(); }
 
 int WaveformView::laneAt(double y) const {
-    return std::clamp(static_cast<int>(std::floor((y - kRulerH) / laneHeight())), 0, lanesShown() - 1);
+    const int lanes = c_->laneCount();
+    if (extraRowH() > 0.5 && y >= laneTop(lanes)) return lanes;
+    return std::clamp(static_cast<int>(std::floor((y - kRulerH) / laneHeight())), 0, std::max(0, lanes - 1));
 }
 
 QRectF WaveformView::clipRect(const AudioClip& c) const {
     const double x0 = tl_->xForTime(c.startS), x1 = tl_->xForTime(c.endS());
-    return QRectF(x0, laneTop(c.lane) + 1, std::max(2.0, x1 - x0), laneHeight() - 2);
+    return QRectF(x0, laneTop(c.lane) + 1, std::max(2.0, x1 - x0), std::max(2.0, rowHeight(c.lane) - 2));
 }
 
 WaveformView::Hit WaveformView::hitTest(QPointF pos) const {
@@ -155,7 +248,7 @@ void WaveformView::paintClip(QPainter& p, const AudioClip& c, const QRect& dirty
     const QRectF r = clipRect(c);
     if (r.right() < tl_->leftMargin() || r.left() > width()) return;
     const bool selected = c.id == c_->selectedClip();
-    const double headerH = laneHeight() >= 40 ? 14 : 10;
+    const double headerH = r.height() >= 38 ? 14 : 10;
     const LaneSettings lane = c_->laneSettings(c.lane);
     const bool muted = c.muted || lane.muted;
     // Body
@@ -220,7 +313,7 @@ QRect WaveformView::liveTakeRect() const {
     const double x1 = tl_->xForTime(r->takeStartS() + r->takeLengthS());
     const double top = laneTop(r->liveLane());
     // The header is wide enough to read ("Count-in…") before the take has any length.
-    return QRectF(x0, top + 1, std::max(x1 - x0, 76.0), laneHeight() - 2).toAlignedRect().adjusted(-2, -1, 2, 1);
+    return QRectF(x0, top + 1, std::max(x1 - x0, 76.0), rowHeight(r->liveLane()) - 2).toAlignedRect().adjusted(-2, -1, 2, 1);
 }
 
 void WaveformView::paintLiveTake(QPainter& p, const QRect& dirty) {
@@ -230,8 +323,8 @@ void WaveformView::paintLiveTake(QPainter& p, const QRect& dirty) {
     const double x0 = tl_->xForTime(r->takeStartS());
     const double len = r->takeLengthS();
     const double x1 = tl_->xForTime(r->takeStartS() + len);
-    const double top = laneTop(r->liveLane()) + 1, h = laneHeight() - 2;
-    const double headerH = laneHeight() >= 40 ? 14 : 10;
+    const double top = laneTop(r->liveLane()) + 1, h = rowHeight(r->liveLane()) - 2;
+    const double headerH = h >= 38 ? 14 : 10;
     const bool counting = r->state() == Recorder::State::CountIn || len <= 0.0;
     const QRectF body(x0, top, std::max(2.0, x1 - x0), h);
     p.save();
@@ -296,7 +389,20 @@ void WaveformView::paintEvent(QPaintEvent* ev) {
 
     // Lane backgrounds
     for (int l = 0; l < lanes; ++l) {
-        const QRectF lr(left, laneTop(l), width() - left, laneHeight());
+        const QRectF lr(left, laneTop(l), width() - left, rowHeight(l));
+        if (l >= c_->laneCount()) {  // the extra row: a faint drop zone with a dashed top edge
+            QColor zone = overNewRow_ && clipDrag_ == ClipDrag::Move ? pal.accent : pal.textFaint;
+            zone.setAlpha(overNewRow_ && clipDrag_ == ClipDrag::Move ? 30 : 18);
+            p.fillRect(lr, zone);
+            p.setPen(QPen(pal.border, 1, Qt::DashLine));
+            p.drawLine(QPointF(left, lr.top() + 0.5), QPointF(width(), lr.top() + 0.5));
+            if (lr.height() < 30) {  // the thin bar: a "+" in its middle
+                p.setPen(pal.textMuted);
+                p.setFont(uiFont(8, true));
+                p.drawText(lr, Qt::AlignCenter, QStringLiteral("+"));
+            }
+            continue;
+        }
         if (l % 2 == 1) {
             QColor alt = pal.panel;
             alt.setAlpha(60);
@@ -381,7 +487,8 @@ void WaveformView::paintEvent(QPaintEvent* ev) {
     p.setFont(uiFont(7.5, true));
     const int selLane = c_->selectedLane();
     for (int l = 0; l < lanes; ++l) {
-        const QRectF lr(0, laneTop(l), left, laneHeight());
+        const QRectF lr(0, laneTop(l), left, rowHeight(l));
+        if (lr.height() < 20) continue;  // the thin "+" bar has no gutter of its own
         // Record arm: a ring in each lane's gutter, filled red where the next take goes.
         {
             const Recorder* rec = c_->recorder();
@@ -432,27 +539,18 @@ void WaveformView::paintEvent(QPaintEvent* ev) {
     p.setPen(pal.border);
     p.drawLine(left - 1, kRulerH, left - 1, height());
 
-    // Bar-1 flag in the ruler (drag it to move the downbeat); a dashed line while dragged.
-    const double bx = bar1Drag_ ? tl_->xForTime(*bar1Drag_) : bar1X();
-    if (bx >= left && bx <= width()) {
-        p.save();
-        p.setRenderHint(QPainter::Antialiasing);
-        if (bar1Drag_) {
+    // The flags in the ruler: 1 is bar 1 (drag it to move the downbeat), the others are the
+    // user's (app/flags.h); a dashed line down the lanes while one is dragged.
+    if (flagDrag_) {
+        const double fx = tl_->xForTime(flagDrag_->second);
+        if (fx >= left) {
+            p.save();
             p.setPen(QPen(pal.info, 1.2, Qt::DashLine));
-            p.drawLine(QPointF(bx, 0), QPointF(bx, height()));
+            p.drawLine(QPointF(fx, 0), QPointF(fx, height()));
+            p.restore();
         }
-        // A tag with "1" over the bar number, on a line down the ruler.
-        p.setPen(QPen(pal.info, 1.5));
-        p.drawLine(QPointF(bx, 1), QPointF(bx, kRulerH - 1));
-        const QRectF tag(bx, 1, 13, 11);
-        p.setPen(Qt::NoPen);
-        p.setBrush(pal.info);
-        p.drawRoundedRect(tag, 2, 2);
-        p.setPen(pal.dark ? QColor(20, 20, 20) : QColor(255, 255, 255));
-        p.setFont(uiFont(7.5, true));
-        p.drawText(tag, Qt::AlignCenter, QStringLiteral("1"));
-        p.restore();
     }
+    if (c_->durationS() > 0) paintFlags(p, *tl_, *c_, QRect(left, 0, width() - left, kRulerH - 1), flagDrag_);
 
     // Playhead
     const double px = tl_->xForTime(c_->positionS());
@@ -488,10 +586,14 @@ bool WaveformView::nearPlayhead(double x) const {
     return std::abs(x - tl_->xForTime(c_->positionS())) <= 6;
 }
 
-double WaveformView::bar1X() const { return tl_->xForTime(c_->project().tempoMap.ticksToSeconds(0.0)); }
-
-bool WaveformView::nearBar1(QPointF pos) const {
-    return pos.y() < 13 && pos.x() >= bar1X() - 3 && pos.x() <= bar1X() + 14 && c_->durationS() > 0;
+int WaveformView::flagAt(QPointF pos) const {
+    if (pos.y() >= 13 || c_->durationS() <= 0 || pos.x() < tl_->leftMargin()) return 0;
+    const std::vector<Flag> flags = allFlags(c_->project());
+    for (auto it = flags.rbegin(); it != flags.rend(); ++it) {  // the later tags lie on top
+        const double x = tl_->xForTime(it->timeS);
+        if (flagTag(*it, x, 1).adjusted(-3, -1, 1, 1).contains(pos)) return it->number;
+    }
+    return 0;
 }
 
 void WaveformView::mousePressEvent(QMouseEvent* e) {
@@ -519,8 +621,9 @@ void WaveformView::mousePressEvent(QMouseEvent* e) {
         setCursor(Qt::ClosedHandCursor);
         return;
     }
-    if (e->button() == Qt::LeftButton && nearBar1(e->position())) {
-        bar1Drag_ = c_->project().tempoMap.ticksToSeconds(0.0);
+    if (const int flag = e->button() == Qt::LeftButton ? flagAt(e->position()) : 0) {
+        flagDrag_ = std::make_pair(flag, flagTime(c_->project(), flag).value_or(0.0));
+        flagGrabX_ = e->position().x();
         setCursor(Qt::SizeHorCursor);
         update();
         return;
@@ -569,8 +672,10 @@ void WaveformView::mouseMoveEvent(QMouseEvent* e) {
         tl_->setScroll(panScrollS_ - (e->position().x() - panX_) / tl_->pixelsPerSecond());
         return;
     }
-    if (bar1Drag_) {
-        bar1Drag_ = std::clamp(tl_->timeForX(e->position().x()), 0.0, std::max(0.0, c_->durationS()));
+    if (flagDrag_) {
+        // Flags snap to the grid like the loop range (Alt: free); bar 1 is placed freely.
+        const double t = std::clamp(tl_->timeForX(e->position().x()), 0.0, std::max(0.0, c_->durationS()));
+        flagDrag_->second = flagDrag_->first == 1 ? t : snap(t, !(e->modifiers() & Qt::AltModifier));
         update();
         return;
     }
@@ -604,6 +709,11 @@ void WaveformView::mouseMoveEvent(QMouseEvent* e) {
         // Clips never overlap on a lane: they stop flush against the neighbour (app/clips.h).
         if (clipDrag_ == ClipDrag::Move) {
             c.lane = std::clamp(laneAt(e->position().y()), 0, c_->laneCount());
+            const bool over = c.lane >= c_->laneCount();
+            if (over != overNewRow_ || extraTarget_ < 1.0) {
+                overNewRow_ = over;
+                updateExtraRow();  // the thin bar shows once the clip moves; it grows while held over it
+            }
             c.startS = freeClipStart(c_->project(), c.id, c.lane,
                                      snap(dragOrigin_.startS + (t - dragGrabT_), snapOn), c.lengthS);
         } else if (clipDrag_ == ClipDrag::TrimLeft) {
@@ -637,9 +747,12 @@ void WaveformView::mouseMoveEvent(QMouseEvent* e) {
                             : tr("Click: select the lane (Analyze then listens to it). Right-click: lane menu"));
             return;
         }
-        if (nearBar1(e->position())) {
+        if (const int flag = flagAt(e->position())) {
             setCursor(Qt::SizeHorCursor);
-            setToolTip(tr("Bar 1 - drag to move the downbeat (the bar lines follow)"));
+            setToolTip(flag == 1 ? tr("Flag 1: bar 1 - drag to move the downbeat (the bar lines follow).\n"
+                                      "Shift+1 plays from here.")
+                                 : tr("Flag %1 - drag to move it (Alt: no snapping), click to go there.\n"
+                                      "Shift+%1 plays from here. Right-click: rename or delete.").arg(flag));
         } else if (nearPlayhead(e->position().x()) && e->position().x() >= tl_->leftMargin()) {
             setCursor(Qt::SizeHorCursor);
         } else if (e->position().y() < kRulerH) {
@@ -691,14 +804,17 @@ void WaveformView::mouseReleaseEvent(QMouseEvent* e) {
         setCursor(Qt::ArrowCursor);
         return;
     }
-    if (e->button() == Qt::LeftButton && bar1Drag_) {
-        const double t = *bar1Drag_, dur = c_->durationS();
-        bar1Drag_.reset();
+    if (e->button() == Qt::LeftButton && flagDrag_) {
+        const auto [flag, t] = *flagDrag_;
+        const double dur = c_->durationS();
+        flagDrag_.reset();
         setCursor(Qt::ArrowCursor);
-        if (std::abs(tl_->xForTime(t) - bar1X()) >= 3.0)
-            c_->edit(tr("Move bar 1"), [&](Project& p) { setDownbeat(p, t, dur); });
-        else  // a click on the flag: seek there, as anywhere in the ruler
-            c_->seek(std::clamp(tl_->timeForX(e->position().x()), 0.0, dur));
+        if (std::abs(e->position().x() - flagGrabX_) >= 3.0) {
+            if (flag == 1) c_->edit(tr("Move bar 1"), [&](Project& p) { setDownbeat(p, t, dur); });
+            else c_->edit(tr("Move flag %1").arg(flag), [&, flag = flag, t = t](Project& p) { moveFlag(p, flag, t); });
+        } else {  // a click on the flag: go there
+            c_->seek(std::clamp(flagTime(c_->project(), flag).value_or(t), 0.0, dur));
+        }
         update();
         return;
     }
@@ -716,6 +832,7 @@ void WaveformView::mouseReleaseEvent(QMouseEvent* e) {
     if (e->button() == Qt::LeftButton && clipDrag_ != ClipDrag::None) {
         const ClipDrag d = clipDrag_;
         clipDrag_ = ClipDrag::None;
+        overNewRow_ = false;
         setCursor(Qt::ArrowCursor);
         if (clipMoved_ && !(dragPreview_ == dragOrigin_)) {
             if (d == ClipDrag::Move) c_->moveClip(dragOrigin_.id, dragPreview_.startS, dragPreview_.lane);
@@ -723,6 +840,7 @@ void WaveformView::mouseReleaseEvent(QMouseEvent* e) {
         } else if (!clipMoved_) {
             c_->seek(std::clamp(dragGrabT_, 0.0, c_->durationS()));
         }
+        updateExtraRow();  // the bar goes (a new lane takes the full row's place as it is)
         update();
         return;
     }
@@ -749,6 +867,27 @@ void WaveformView::contextMenuEvent(QContextMenuEvent* e) {
         return;
     }
     QMenu m(this);
+    if (const int flag = flagAt(e->pos())) {
+        m.addSection(flag == 1 ? tr("Flag 1 (bar 1)") : tr("Flag %1").arg(flag));
+        m.addAction(tr("&Play from Here\tShift+%1").arg(flag), this, [this, flag] { c_->playFromFlag(flag); });
+        if (flag > 1) {
+            m.addAction(tr("&Rename Flag…"), this, [this, flag] {
+                const Flag* f = findFlag(c_->project(), flag);
+                bool ok = false;
+                const QString name = QInputDialog::getText(this, tr("Rename Flag %1").arg(flag), tr("Name:"),
+                                                           QLineEdit::Normal, f ? QString::fromStdString(f->name) : QString(),
+                                                           &ok);
+                if (ok)
+                    c_->edit(tr("Rename flag %1").arg(flag),
+                             [&](Project& p) { renameFlag(p, flag, name.trimmed().toStdString()); });
+            });
+            m.addAction(tr("&Delete Flag"), this, [this, flag] {
+                c_->edit(tr("Delete flag %1").arg(flag), [&](Project& p) { removeFlag(p, flag); });
+            });
+        }
+        m.exec(e->globalPos());
+        return;
+    }
     if (e->pos().x() < tl_->leftMargin()) {
         if (e->pos().y() < kRulerH) return;
         const int lane = laneAt(e->pos().y());
@@ -826,6 +965,9 @@ void WaveformView::contextMenuEvent(QContextMenuEvent* e) {
     m.addAction(tr("Play from here"), this, [this, t] {
         c_->seek(t);
         c_->play();
+    });
+    m.addAction(tr("Add Flag Here\tAlt+T"), this, [this, t] {
+        c_->addFlag(snap(t, true));
     });
     m.addAction(tr("Set downbeat (bar 1) here"), this, [this, t] {
         c_->edit(tr("Set downbeat"), [&](Project& p) { setDownbeat(p, t, c_->durationS()); });

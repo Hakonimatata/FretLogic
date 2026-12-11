@@ -2,6 +2,7 @@
 
 #include <QWidget>
 class QMenu;
+class QVariantAnimation;
 #include <optional>
 
 #include "core/project.h"
@@ -16,7 +17,8 @@ class TimelineModel;
 // Ruler (bars/beats) above the audio lanes. Each lane holds audio clips (the recording,
 // recorded takes), drawn with a header strip and their waveform, like a DAW playlist:
 //   ruler: click to seek, drag to scrub; drag the playhead anywhere to scrub; drag the
-//     bar-1 flag to move the downbeat (bar 1)
+//     bar-1 flag to move the downbeat (bar 1), the other numbered flags to move them
+//     (right-click one: play from it, rename, delete; app/flags.h)
 //   clip header: drag to move the clip (also to another lane, or below the last lane
 //     for a new one; snaps to the grid, Alt = free). Clips never overlap on a lane: a
 //     clip stops flush against its neighbour, or jumps past it once dragged far enough
@@ -33,6 +35,8 @@ public:
     QSize sizeHint() const override { return {800, 150}; }
     QSize minimumSizeHint() const override { return {200, 90}; }
     QPointF armCenter(int lane) const;  // the record-arm ring in the lane gutter
+    double extraRowHeight() const { return extraRowH(); }  // the "+" row under the lanes (smoke tests)
+    double laneRowHeight() const { return laneHeight(); }
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -57,7 +61,18 @@ private:
     bool nearPlayhead(double x) const;
     int nearLoopEdge(double x) const;  // -1 / 1: within reach of the loop range's start / end
     int loopEdge_ = 0;                  // dragging that edge
-    int lanesShown() const;  // lanes + one empty lane while moving a clip or recording to a new lane
+    int lanesShown() const;  // lanes + the extra row (see extraRowH) while it shows
+    // The extra row under the lanes: a thin "+" bar while a clip is dragged, which grows into a
+    // full lane (smoothly) when the clip is held over it; a full lane while a take goes to a
+    // new lane. The other lanes keep their height until the bar grows.
+    double extraRowH() const;
+    double rowHeight(int lane) const;  // a lane's height; the extra row's for lane == laneCount
+    void updateExtraRow();             // aims the extra row at what the drag or the record arm needs
+    double extraT_ = 0.0;              // 0 none ... 1 thin bar ... 2 full lane (animated)
+    double extraTarget_ = 0.0;
+    int lastLaneCount_ = 0;
+    bool overNewRow_ = false;          // the dragged clip is over the extra row
+    QVariantAnimation* extraAnim_ = nullptr;
     bool recordsNewLane() const;
     void paintLiveTake(QPainter& p, const QRect& dirty);  // the take growing while recording
     QRect liveTakeRect() const;
@@ -83,13 +98,20 @@ private:
     bool suppressMenu_ = false;  // a right-drag marked a range: skip the menu on release
     bool panning_ = false;       // middle button: drag to pan
     double panScrollS_ = 0, panX_ = 0;
-    std::optional<double> bar1Drag_;  // dragging the bar-1 marker in the ruler: its new time
-    double bar1X() const;
-    bool nearBar1(QPointF pos) const;
+    // Dragging a flag in the ruler: its number and new time (flag 1 is bar 1: the downbeat).
+    std::optional<std::pair<int, double>> flagDrag_;
+    double flagGrabX_ = 0.0;
+    int flagAt(QPointF pos) const;  // the flag whose tag is under pos; 0 = none
 };
 
 // Shared painting helper: beat/bar grid lines and bar numbers for a time-proportional view.
 void paintBeatGrid(QPainter& p, const TimelineModel& tl, const Controller& c, const QRect& area,
                    bool labels);
+// The numbered flags (app/flags.h) as tags at the top of `ruler`, with a line down it;
+// `dragged` draws that flag at its new time.
+void paintFlags(QPainter& p, const TimelineModel& tl, const Controller& c, const QRect& ruler,
+                std::optional<std::pair<int, double>> dragged = std::nullopt);
+QString flagLabel(const Flag& f);                      // "2" or "2 Chorus"
+QRectF flagTag(const Flag& f, double x, double top);  // the tag of a flag at x
 
 }  // namespace fl::ui

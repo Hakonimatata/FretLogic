@@ -37,6 +37,13 @@ GeneralUser GS v2.0.3 SoundFont (optional download, see resources/soundfonts/REA
   (soundfonts/LICENSE-GeneralUser-GS.txt). Installed by tools/fetch_soundfont.sh; the sampled
   guitars in Sound > Instrument play its General MIDI guitar presets.
 
+Classical Guitar SoundFont "Ichiyanagi" v1.03 (optional download, see resources/soundfonts/README.md)
+  Recorded and sampled by Kazuma Yamamoto (guitar: Kazuo/Kunihiko Ichiyanagi, 2004); SoundFont editing
+  and additional instruments by Ziya Mete Demircan (HEDSound).
+  Licence: Creative Commons Attribution-NonCommercial 4.0 International (soundfonts/LICENSE-Ichiyanagi.txt);
+  music made with it (exported audio or video) is free to use. Installed by
+  tools/fetch_soundfont_ichiyanagi.sh; the "Classical nylon (Ichiyanagi)" voices play it.
+
 miniz 3.0.2
   Copyright 2013-2014 RAD Game Tools and Valve Software; Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC.
   Licence: MIT (licenses/LICENSE-miniz.txt).

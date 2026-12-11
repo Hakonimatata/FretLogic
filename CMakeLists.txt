@@ -93,6 +93,8 @@ add_library(fl_engine STATIC
     src/playback/soundfont.cpp
     src/playback/voices.cpp
     src/playback/sound.cpp
+    src/playback/effects.cpp
+    src/playback/tab_render.cpp
     src/playback/transport.cpp
     src/playback/metronome.cpp
     src/audio_io/audio_output.cpp
@@ -100,7 +102,8 @@ add_library(fl_engine STATIC
     src/app/edit_history.cpp
     src/app/editing.cpp
     src/app/midi_import.cpp
-    src/app/clips.cpp)
+    src/app/clips.cpp
+    src/app/flags.cpp)
 target_include_directories(fl_engine PUBLIC src)
 target_link_libraries(fl_engine PUBLIC fl_thirdparty onnxruntime)
 
@@ -108,11 +111,18 @@ target_link_libraries(fl_engine PUBLIC fl_thirdparty onnxruntime)
 add_library(fl_io STATIC
     src/project/project_file.cpp
     src/project/autosave.cpp
+    src/project/sound_presets.cpp
     src/export/tab_layout.cpp
     src/export/pdf_export.cpp
     src/export/midi_export.cpp
+    src/export/mp4_writer.cpp
+    src/export/video_export.cpp
     src/bench/benchmark.cpp)
 target_link_libraries(fl_io PUBLIC fl_engine Qt6::Core Qt6::Gui)
+if(WIN32)
+    # Video export (export/mp4_writer.cpp): Windows' own H.264/AAC encoders.
+    target_link_libraries(fl_io PRIVATE mfplat mfreadwrite mfuuid ole32)
+endif()
 
 # ---------------------------------------------------------------- benchmark CLI (development tool, not shipped)
 add_executable(fl_bench tools/bench.cpp)
@@ -133,10 +143,11 @@ qt_add_executable(FretLogic WIN32
     src/gui/tab_pane.cpp
     src/gui/piano_roll.cpp
     src/gui/panels.cpp
+    src/gui/project_bar.cpp
     src/gui/inspector.cpp
     src/gui/transport_bar.cpp
     src/gui/sound_panel.cpp
-    src/gui/column_splitter.cpp
+    src/gui/sound_overlay.cpp
     src/gui/motion.cpp
     src/gui/knob.cpp
     src/gui/sound_views.cpp
@@ -148,7 +159,7 @@ qt_add_executable(FretLogic WIN32
 target_link_libraries(FretLogic PRIVATE fl_io Qt6::Widgets)
 target_compile_definitions(FretLogic PRIVATE FL_VERSION="${PROJECT_VERSION}")
 if(WIN32)
-    target_link_libraries(FretLogic PRIVATE shell32 ole32)
+    target_link_libraries(FretLogic PRIVATE shell32 ole32 dwmapi)
 endif()
 
 # Regenerates resources/fretlogic.ico from the vector logo (run manually: cmake --build build --target icon).
@@ -181,6 +192,10 @@ add_custom_command(TARGET FretLogic POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:FretLogic>/soundfonts"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/resources/soundfonts/LICENSE-GeneralUser-GS.txt" "$<TARGET_FILE_DIR:FretLogic>/soundfonts/"
     COMMAND ${CMAKE_COMMAND} -DSRC="${CMAKE_SOURCE_DIR}/resources/soundfonts/GeneralUser-GS.sf2"
+            -DDST="$<TARGET_FILE_DIR:FretLogic>/soundfonts" -P "${CMAKE_SOURCE_DIR}/cmake/copy_if_exists.cmake"
+    # Optional (22 MB, not in git, CC BY-NC 4.0): tools/fetch_soundfont_ichiyanagi.sh.
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/resources/soundfonts/LICENSE-Ichiyanagi.txt" "$<TARGET_FILE_DIR:FretLogic>/soundfonts/"
+    COMMAND ${CMAKE_COMMAND} -DSRC="${CMAKE_SOURCE_DIR}/resources/soundfonts/Classical-Guitar_Ichiyanagi-v1_03.sf2"
             -DDST="$<TARGET_FILE_DIR:FretLogic>/soundfonts" -P "${CMAKE_SOURCE_DIR}/cmake/copy_if_exists.cmake")
 
 # Make the build folder runnable on its own (double-click / any terminal): copy the Qt DLLs,
@@ -244,7 +259,11 @@ if(FRETLOGIC_BUILD_TESTS)
     tests/test_round12.cpp
     tests/test_clip_tempo.cpp
     tests/test_midi_import.cpp
-    tests/test_round13.cpp)
+    tests/test_round13.cpp
+    tests/test_effects.cpp
+    tests/test_sf2_modulators.cpp
+    tests/test_round18.cpp
+    tests/test_round19.cpp)
     target_link_libraries(fl_tests PRIVATE fl_io catch2_main)
     target_include_directories(fl_tests PRIVATE tests)
     target_compile_definitions(fl_tests PRIVATE FL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

@@ -17,9 +17,16 @@
 #include <QStatusBar>
 #include <QScrollArea>
 #include <QElapsedTimer>
+#include <QEnterEvent>
+#include <QScreen>
+#include <QScrollBar>
+#include <QStackedWidget>
 #include <QEventLoop>
 #include <QVariantAnimation>
-#include "gui/column_splitter.h"
+#include "gui/sound_overlay.h"
+#include <QKeyEvent>
+#include <QRegularExpression>
+#include "app/flags.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -27,8 +34,10 @@
 #endif
 
 #include "app/editing.h"
+#include "core/pitch.h"
 #include "gui/controller.h"
 #include "gui/icons.h"
+#include "gui/inspector.h"
 #include "gui/main_window.h"
 #include "gui/midi_import_dialog.h"
 #include "gui/piano_roll.h"
@@ -38,6 +47,9 @@
 
 #include "gui/tab_pane.h"
 #include "gui/page_view.h"
+#include "gui/project_bar.h"
+#include <QPushButton>
+#include <QSplitter>
 #include "gui/tab_view.h"
 #include "gui/theme.h"
 #include "gui/timeline.h"
@@ -196,16 +208,29 @@ void runMidiSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString& m
     (void)png;
 }
 
-// Developer check of the right panel's sound controls (--smoke-sound-dialog --smoke-log):
-// mouse drags on knobs and on the envelope's Release zone, a double-click reset, the reverb
+// Developer check of the side panel's sound controls (--smoke-sound-dialog --smoke-log):
+// mouse drags on knobs and on the envelope's points, curve and values, double-click resets, the reverb
 // power switch. The user's sound settings are put back at the end.
-QStringList runSoundSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w) {
+QStringList runSoundSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString& png) {
     using fl::ui::Knob;
     QStringList report;
     const fl::SoundSettings original = c.sound();
+    // The sound panel is an overlay: open it, with the (simulated) mouse inside, so it stays.
+    if (auto* overlay = w.findChild<fl::ui::SoundOverlay*>()) {
+        overlay->setCursorSource([overlay] { return overlay->sheet()->mapToGlobal(QPoint(20, 20)); });
+        overlay->setOpen(true);
+        QEventLoop settle;
+        QTimer::singleShot(450, &settle, &QEventLoop::quit);
+        settle.exec();
+    }
     auto send = [](QWidget* target, QEvent::Type type, QPointF pos, Qt::MouseButton button, Qt::MouseButtons buttons) {
         QMouseEvent ev(type, pos, target->mapToGlobal(pos), button, buttons, Qt::NoModifier);
         QApplication::sendEvent(target, &ev);
+    };
+    auto wait = [](int ms) {
+        QEventLoop loop;
+        QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+        loop.exec();
     };
     auto drag = [&](QWidget* target, QPointF a, QPointF delta) {
         send(target, QEvent::MouseButtonPress, a, Qt::LeftButton, Qt::LeftButton);
@@ -220,19 +245,51 @@ QStringList runSoundSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w) {
     QStringList names;
     for (Knob* k : w.findChildren<Knob*>()) names << k->accessibleName() + "=" + k->valueText();
     report << "knobs: " + names.join(", ");
-    if (Knob* k = knob("Sustain")) {
+    if (Knob* k = knob("Ring")) {
         const double before = c.sound().tone.sustain;
         drag(k, QPointF(k->width() / 2.0, 20), QPointF(0, -40));
-        report << QString("drag Sustain up 40 px: x%1 -> x%2").arg(before, 0, 'f', 2).arg(c.sound().tone.sustain, 0, 'f', 2);
+        report << QString("drag Ring up 40 px: x%1 -> x%2").arg(before, 0, 'f', 2).arg(c.sound().tone.sustain, 0, 'f', 2);
         QMouseEvent dbl(QEvent::MouseButtonDblClick, QPointF(k->width() / 2.0, 20), k->mapToGlobal(QPointF(k->width() / 2.0, 20)),
                         Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(k, &dbl);
-        report << QString("double-click Sustain: x%1").arg(c.sound().tone.sustain, 0, 'f', 2);
+        report << QString("double-click Ring: x%1").arg(c.sound().tone.sustain, 0, 'f', 2);
     }
-    if (auto* env = w.findChild<fl::ui::EnvelopeView*>()) {
-        const double before = c.sound().tone.release;
-        drag(env, QPointF(env->width() * 0.85, env->height() / 2.0), QPointF(0, -30));
-        report << QString("drag Release zone up 30 px: x%1 -> x%2").arg(before, 0, 'f', 2).arg(c.sound().tone.release, 0, 'f', 2);
+    // The envelope (Serum-style): drag the decay point down (S), the attack point right (A),
+    // bend the decay, drag the A value box, then double-click the points back to the defaults.
+    if (auto* env = w.findChild<fl::ui::AmpEnvelopeView*>()) {
+        using EV = fl::ui::AmpEnvelopeView;
+        for (int i = 0; i < 40 && !env->hasNote(); ++i) wait(50);
+        const fl::ToneSettings t0 = c.sound().tone;
+        drag(env, env->pointPos(EV::D), QPointF(0, 30));
+        const fl::ToneSettings t1 = c.sound().tone;
+        report << QString("envelope: drag D point down 30 px: S %1 -> %2 %, D %3 -> %4 ms")
+                      .arg(t0.envSustain * 100, 0, 'f', 0).arg(t1.envSustain * 100, 0, 'f', 0)
+                      .arg(t0.envDecayMs, 0, 'f', 0).arg(t1.envDecayMs, 0, 'f', 0);
+        drag(env, env->pointPos(EV::A), QPointF(25, 0));
+        report << QString("envelope: drag A point right 25 px: A %1 -> %2 ms").arg(t1.envAttackMs, 0, 'f', 0).arg(c.sound().tone.envAttackMs, 0, 'f', 0);
+        drag(env, env->pointPos(EV::DecayCurve), QPointF(0, -20));
+        report << QString("envelope: bend the decay up 20 px: curve %1").arg(c.sound().tone.envDecayCurve, 0, 'f', 2);
+        const double a0 = c.sound().tone.envAttackMs;
+        drag(env, env->valueRect(EV::A).center(), QPointF(0, -20));
+        report << QString("envelope: drag the A value up 20 px: %1 -> %2 ms").arg(a0, 0, 'f', 0).arg(c.sound().tone.envAttackMs, 0, 'f', 0);
+        const double r0 = c.sound().tone.release;
+        drag(env, env->pointPos(EV::R), QPointF(-20, 0));
+        report << QString("envelope: drag R point left 20 px: release x%1 -> x%2").arg(r0, 0, 'f', 2).arg(c.sound().tone.release, 0, 'f', 2);
+        for (int i = 0; i < 60; ++i) wait(50);  // the note under the curve is rendered again
+        env->repaint();
+        env->grab().save(QString(png).insert(png.lastIndexOf('.'), "_envelope"));
+        auto dbl = [&](QPointF at) {
+            QMouseEvent e(QEvent::MouseButtonDblClick, at, env->mapToGlobal(at), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(env, &e);
+        };
+        dbl(env->pointPos(EV::DecayCurve));
+        dbl(env->pointPos(EV::D));
+        dbl(env->pointPos(EV::A));
+        dbl(env->pointPos(EV::R));
+        const fl::ToneSettings t2 = c.sound().tone;
+        report << QString("envelope: double-clicks -> A %1 ms, D %2 ms, S %3 %, curve %4, release x%5, active=%6")
+                      .arg(t2.envAttackMs, 0, 'f', 0).arg(t2.envDecayMs, 0, 'f', 0).arg(t2.envSustain * 100, 0, 'f', 0)
+                      .arg(t2.envDecayCurve, 0, 'f', 2).arg(t2.release, 0, 'f', 2).arg(t2.envelopeActive());
         report << QString("envelope note rendered: %1 samples").arg(env->note().size());
     }
     auto* rv = w.findChild<fl::ui::ReverbView*>();
@@ -245,27 +302,70 @@ QStringList runSoundSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w) {
                       .arg(before, 0, 'f', 2)
                       .arg(rv->decayS(), 0, 'f', 2);
     }
-    if (auto* power = w.findChild<fl::ui::PowerButton*>()) {
+    if (auto* power = w.findChild<fl::ui::PowerButton*>("reverbPower")) {
         power->click();
         report << QString("power off: amount %1, decay %2 s").arg(c.sound().reverb.mix, 0, 'f', 2).arg(rv ? rv->decayS() : -1, 0, 'f', 2);
         power->click();
         report << QString("power on: amount %1").arg(c.sound().reverb.mix, 0, 'f', 2);
     }
-    // Panel slide: frames delivered and the longest gap while the right panel slides out and in.
-    if (auto* cols = w.findChild<fl::ui::ColumnSplitter*>()) {
+    // Effects: show the Chorus pedal and switch it on with real clicks, then a preset, then off.
+    {
+        QToolButton* chorusChip = nullptr;
+        for (QToolButton* b : w.findChildren<QToolButton*>("fxChip"))
+            if (b->text() == QObject::tr("Chorus")) chorusChip = b;
+        if (chorusChip) {
+            auto clickAt = [](QWidget* t) {
+                const QPointF p(t->width() / 2.0, t->height() / 2.0);
+                QMouseEvent press(QEvent::MouseButtonPress, p, t->mapToGlobal(p), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QMouseEvent release(QEvent::MouseButtonRelease, p, t->mapToGlobal(p), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(t, &press);
+                QApplication::sendEvent(t, &release);
+                QApplication::processEvents();
+            };
+            const bool before = c.sound().effects.chorus;
+            clickAt(chorusChip);
+            fl::ui::PowerButton* fxPower = nullptr;
+            for (fl::ui::PowerButton* p : w.findChildren<fl::ui::PowerButton*>())
+                if (p->objectName() != "reverbPower" && p->isVisible()) fxPower = p;
+            if (fxPower) clickAt(fxPower);
+            report << QString("effects: Chorus chip shown=%1, power clicked -> chorus %2 -> %3, chip lit=%4")
+                          .arg(chorusChip->isChecked())
+                          .arg(before)
+                          .arg(c.sound().effects.chorus)
+                          .arg(chorusChip->property("fxOn").toBool());
+            if (auto* fxModule = chorusChip->parentWidget()) {
+                fxModule->repaint();
+                QString name = QString(png).insert(png.lastIndexOf('.'), "_effects");
+                fxModule->grab().save(name);
+            }
+            fl::SoundSettings s = c.sound();
+            s.effects = fl::effectPresets()[6].settings;  // Dream: vibrato, chorus and delay
+            c.setSound(s);
+            report << QString("preset %1: vibrato %2, chorus %3, delay %4 (sync %5)")
+                          .arg(QString::fromStdString(fl::effectPresets()[6].name))
+                          .arg(c.sound().effects.vibrato)
+                          .arg(c.sound().effects.chorus)
+                          .arg(c.sound().effects.delay)
+                          .arg(c.sound().effects.delaySync);
+        } else {
+            report << "effects: no Chorus chip";
+        }
+    }
+    // Panel slide: frames delivered, the longest gap and the set-up time (the two pictures)
+    // while the sound sheet slides in and out.
+    if (auto* overlay = w.findChild<fl::ui::SoundOverlay*>()) {
         {  // let the window settle (restoring a maximised window, the audio loading)
             QEventLoop settle;
             QTimer::singleShot(1500, &settle, &QEventLoop::quit);
             settle.exec();
         }
-        report << QString("before slide: window %1, splitter %2, sizes %3 %4 %5").arg(w.width()).arg(cols->width()).arg(cols->sizes()[0]).arg(cols->sizes()[1]).arg(cols->sizes()[2]);
-        for (int step = 0; step < 4; ++step) {
-            const bool hide = step % 2 == 0;
-            const auto side = step < 2 ? fl::ui::ColumnSplitter::Right : fl::ui::ColumnSplitter::Left;
-            cols->setCollapsed(side, hide);
-            QCoreApplication::processEvents();  // the slide starts on the next turn of the event loop
-            auto* anim = cols->findChild<QVariantAnimation*>("columnSlide", Qt::FindDirectChildrenOnly);
-            if (!anim) continue;
+        for (bool open : {false, true}) {  // out and in again (the window shots show it open)
+            if (overlay->isOpen() == open) continue;
+            QElapsedTimer setup;
+            setup.start();
+            overlay->setOpen(open);
+            const double setupMs = setup.nsecsElapsed() / 1e6;
+            auto* anim = overlay->animation();
             int frames = 0;
             qint64 maxGap = 0, last = 0;
             QElapsedTimer clock;
@@ -273,22 +373,19 @@ QStringList runSoundSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w) {
             auto conn = QObject::connect(anim, &QVariantAnimation::valueChanged, [&] {
                 const qint64 now = clock.nsecsElapsed() / 1000;
                 if (frames++) maxGap = std::max(maxGap, now - last);
-                if (frames == 5 && hide && step == 0) {
-                    if (auto* wf = w.findChild<fl::ui::WaveformView*>()) report << QString("mid-slide: editor %1 px wide (splitter column %2)").arg(wf->width()).arg(cols->widget(1)->width());
-                }
                 last = now;
             });
             QEventLoop loop;
             QTimer::singleShot(anim->duration() + 120, &loop, &QEventLoop::quit);
             loop.exec();
             QObject::disconnect(conn);
-            report << QString("%6 panel slide %1: %2 frames in %3 ms, longest gap %4 ms (%5)")
-                          .arg(hide ? "out" : "in")
+            report << QString("sound panel slide %1: %2 frames in %3 ms, longest gap %4 ms, set-up %5 ms (%6)")
+                          .arg(open ? "in" : "out")
                           .arg(frames)
                           .arg(anim->duration())
                           .arg(maxGap / 1000.0, 0, 'f', 1)
-                          .arg(cols->slideTiming())
-                          .arg(step < 2 ? "right" : "left");
+                          .arg(setupMs, 0, 'f', 1)
+                          .arg(overlay->slideTiming());
         }
     }
     c.setSound(original);
@@ -386,6 +483,742 @@ void runPerfSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString& l
     if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(report.join("\n").toUtf8() + "\n");
 }
 
+// Developer check of round 15 (--smoke-view panels --smoke-screenshot out.png --smoke-log log.txt
+// project): the project bar's settings popups (real clicks; out_tuning.png, the Transcription
+// popup growing with Advanced), mute as a button, the note bar under the editor (its height
+// with and without a note) and its Positions button (drawn in the timeline and the page, a click
+// on one moves the note; Esc and A), the thin "+" row while a clip is dragged and its growing into a
+// lane when the clip is held over it (out_newlane.png), and a first note drawn in an empty
+// project's piano roll keeping the view still. Not saved.
+void runPanelsSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString& png, const QString& log) {
+    auto report = std::make_shared<QStringList>();
+    auto wait = [](int ms) {
+        QEventLoop loop;
+        QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+        loop.exec();
+    };
+    auto shot = [png](QWidget* widget, const QString& suffix) {
+        if (png.isEmpty()) return;
+        QString name = png;
+        name.insert(name.lastIndexOf('.'), suffix);
+        widget->grab().save(name);
+    };
+    auto mouse = [](QWidget* target, QEvent::Type type, QPointF pos, Qt::MouseButton button, Qt::MouseButtons buttons,
+                    Qt::KeyboardModifiers mods = Qt::NoModifier) {
+        QMouseEvent ev(type, pos, target->mapToGlobal(pos), button, buttons, mods);
+        QApplication::sendEvent(target, &ev);
+    };
+    auto click = [&](QWidget* target, QPointF pos) {
+        mouse(target, QEvent::MouseButtonPress, pos, Qt::LeftButton, Qt::LeftButton);
+        mouse(target, QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::NoButton);
+        QApplication::processEvents();
+    };
+    c.pause();
+    // ---- The sound panel: an overlay from the right edge. The mouse rests on the edge (a
+    // simulated cursor: the real one is not moved), the sheet slides in over the window, the
+    // editor behind stays where it is; leaving the sheet slides it out.
+    auto* overlay = w.findChild<fl::ui::SoundOverlay*>();
+    QPoint cursor;
+    if (overlay) {
+        overlay->setCursorSource([&cursor] { return cursor; });
+        QWidget* edge = overlay->edgeStrip();
+        QWidget* sheet = overlay->sheet();
+        const QRect editor0 = w.tabPane()->geometry();
+        const QPointF local(2, edge->height() / 2.0);
+        cursor = edge->mapToGlobal(local.toPoint());
+        QEnterEvent enter(local, local, QPointF(cursor));
+        QApplication::sendEvent(edge, &enter);
+        int frames = 0;
+        qint64 maxGap = 0, last = 0;
+        QElapsedTimer clock;
+        clock.start();
+        auto conn = QObject::connect(overlay->animation(), &QVariantAnimation::valueChanged, [&] {
+            const qint64 now = clock.nsecsElapsed() / 1000;
+            if (frames++) maxGap = std::max(maxGap, now - last);
+            last = now;
+        });
+        wait(800);
+        QObject::disconnect(conn);
+        auto* scroll = sheet->findChild<QScrollArea*>("dockScroll");
+        *report << QString("edge hover: open=%1, slide %2 frames, longest gap %3 ms; sheet %4x%5 at x %6 (window %7); "
+                           "content %8 px tall, scroll bar shown=%9; editor moved=%10")
+                       .arg(overlay->isOpen())
+                       .arg(frames)
+                       .arg(maxGap / 1000.0, 0, 'f', 1)
+                       .arg(sheet->width())
+                       .arg(sheet->height())
+                       .arg(sheet->x())
+                       .arg(w.width())
+                       .arg(scroll && scroll->widget() ? scroll->widget()->sizeHint().height() : -1)
+                       .arg(scroll && scroll->verticalScrollBar()->isVisible())
+                       .arg(w.tabPane()->geometry() != editor0);
+        shot(&w, "");
+        shot(sheet, "_modules");
+        cursor = sheet->mapToGlobal(QPoint(sheet->width() / 2, sheet->height() / 2));
+        wait(200);
+        cursor = w.mapToGlobal(QPoint(w.width() / 3, w.height() / 2));  // out of the sheet
+        wait(600);
+        *report << QString("mouse left the sheet: open=%1, shade shown=%2").arg(overlay->isOpen()).arg(overlay->shade()->isVisible());
+        overlay->setOpen(true);  // the panel button: stays while the mouse has not been in it
+        wait(90);
+        shot(&w, "_slide");  // mid-slide (this slide is not timed: the shot takes a while)
+        wait(600);
+        const bool stays = overlay->isOpen();
+        QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(w.tabPane(), &esc);
+        wait(400);
+        *report << QString("panel button: open with the mouse elsewhere=%1; Esc -> open=%2").arg(stays).arg(overlay->isOpen());
+        overlay->setOpen(true);
+        cursor = sheet->mapToGlobal(QPoint(sheet->width() / 2, sheet->height() / 2));
+        wait(400);
+    }
+    // ---- The project bar: one side panel, the settings as popups.
+    auto* bar = w.findChild<fl::ui::ProjectBar*>();
+    *report << QString("project bar=%1").arg(bar != nullptr);
+    if (bar) {
+        for (const QString& name : {QStringLiteral("song"), QStringLiteral("transcribe"), QStringLiteral("tuning"),
+                                    QStringLiteral("tempo"), QStringLiteral("fingering"), QStringLiteral("confidence")}) {
+            QToolButton* b = bar->settingsButton(name);
+            fl::ui::SettingsPopup* pop = b ? bar->popupOf(b) : nullptr;
+            if (!b || !pop) {
+                *report << QString("%1: button missing").arg(name);
+                continue;
+            }
+            click(b, QPointF(b->width() / 2.0, b->height() / 2.0));
+            wait(200);
+            *report << QString("%1 \"%2\": popup shown=%3 (%4x%5), button lit=%6")
+                           .arg(name, b->text())
+                           .arg(pop->isVisible())
+                           .arg(pop->width())
+                           .arg(pop->height())
+                           .arg(b->isChecked());
+            if (name == "tuning") shot(pop, "_tuning");
+            if (name == "transcribe") {
+                if (auto* an = bar->findChild<QToolButton*>("analyzeScope"))
+                    *report << QString("  opened by the arrow beside \"%1\": popup left %2, button left %3 (under it=%4)")
+                                   .arg(an->text())
+                                   .arg(pop->x())
+                                   .arg(an->mapToGlobal(QPoint(0, 0)).x())
+                                   .arg(std::abs(pop->x() - an->mapToGlobal(QPoint(0, 0)).x()) <= 2);
+                if (QWidget* top = b->window()) shot(top, "_analyzemenu");
+                QPushButton* advanced = nullptr;
+                for (QPushButton* p : pop->findChildren<QPushButton*>())
+                    if (p->text() == QObject::tr("Advanced settings")) advanced = p;
+                const int h0 = pop->height();
+                if (advanced) click(advanced, QPointF(advanced->width() / 2.0, advanced->height() / 2.0));
+                wait(400);
+                *report << QString("  Advanced settings: popup %1 -> %2 px tall").arg(h0).arg(pop->height());
+                shot(pop, "_transcription");
+                if (advanced) click(advanced, QPointF(advanced->width() / 2.0, advanced->height() / 2.0));
+                wait(300);
+            }
+            pop->hide();
+            QApplication::processEvents();
+            *report << QString("  closed: button lit=%1").arg(b->isChecked());
+        }
+    }
+    // ---- Mute is a button: a click mutes the recording, another unmutes it.
+    if (auto* mute = w.findChild<QToolButton*>("muteButton")) {
+        click(mute, QPointF(mute->width() / 2.0, mute->height() / 2.0));
+        const bool muted = mute->isChecked();
+        click(mute, QPointF(mute->width() / 2.0, mute->height() / 2.0));
+        *report << QString("mute button %1x%2: click -> on=%3, again -> on=%4").arg(mute->width()).arg(mute->height()).arg(muted).arg(mute->isChecked());
+    }
+    if (overlay) {
+        overlay->setOpen(false);
+        // The cursor flicked onto the window's last pixel column: no enter event reaches the
+        // edge strip, the edge check opens the sheet on its own. Then Esc with the cursor still
+        // there must not open it again until the cursor has left the edge.
+        cursor = w.mapToGlobal(QPoint(w.width() / 3, w.height() / 2));
+        wait(400);
+        QWidget* edge = overlay->edgeStrip();
+        if (!png.isEmpty()) {
+            QString name = png;
+            name.insert(name.lastIndexOf('.'), "_edgebar");
+            w.grab(QRect(edge->mapTo(&w, QPoint(edge->width() - 120, 0)), QSize(120, edge->height()))).save(name);
+        }
+        const QPoint last = edge->mapToGlobal(QPoint(edge->width() - 1, edge->height() / 2));
+        const QScreen* screen = w.screen();
+        const bool touches = screen && screen->geometry().right() - last.x() <= 2;
+        cursor = last;
+        wait(400);
+        const bool flicked = overlay->isOpen();
+        QKeyEvent escEdge(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(w.tabPane(), &escEdge);
+        wait(500);
+        const bool reopened = overlay->isOpen();
+        *report << QString("edge strip %1 px, bar shown; cursor on the last pixel (no enter event): open=%2 "
+                           "(app active=%3); Esc there -> open again=%4; one pixel past the window in zone=%5 "
+                           "(window touches the screen edge=%6)")
+                       .arg(edge->width())
+                       .arg(flicked)
+                       .arg(QGuiApplication::applicationState() == Qt::ApplicationActive)
+                       .arg(reopened)
+                       .arg(overlay->inEdgeZone(last + QPoint(1, 0)))
+                       .arg(touches);
+        cursor = w.mapToGlobal(QPoint(w.width() / 3, w.height() / 2));
+        overlay->setOpen(false);
+        wait(400);
+    }
+    // ---- The note bar under the editor: one fixed line, and the Positions button that shows the
+    // other strings a note can be played on right in the tab (click one to move the note).
+    if (auto* pane = w.tabPane(); pane && pane->noteBar() && !c.project().notes.empty()) {
+        fl::ui::Inspector* noteBar = pane->noteBar();
+        fl::ui::TabEditor* ed = pane->editor();
+        fl::ui::TabView* tv = pane->timelineView();
+        pane->setView(fl::ui::TabPane::TimelineView);
+        c.clearSelection();
+        wait(200);
+        const int barH0 = noteBar->height(), viewH0 = tv->height();
+        // A note with at least two other positions (first 80 notes).
+        std::string id;
+        for (size_t i = 0; i < std::min<size_t>(80, c.project().notes.size()) && id.empty(); ++i) {
+            const fl::TabNote& n = c.project().notes[i];
+            c.select({n.id}, n.id);
+            ed->setShowPositions(true);
+            if (ed->positionChoices().size() >= 2) id = n.id;
+            ed->setShowPositions(false);
+        }
+        c.clearSelection();
+        if (const fl::TabNote* n = id.empty() ? nullptr : fl::findNote(c.project(), id)) {
+            const fl::FretPosition before = n->position;
+            fl::ui::TimelineModel* tl = w.timelineModel();
+            tl->setScroll(std::max(0.0, c.project().tempoMap.ticksToSeconds(static_cast<double>(n->startTick)) - 2.0));
+            wait(150);
+            click(tv, tv->noteRect(*n).center());  // a real click selects it
+            wait(150);
+            *report << QString("note bar: %1 px with no note, %2 px with %3 selected (editor %4 -> %5 px, still=%6)")
+                           .arg(barH0)
+                           .arg(noteBar->height())
+                           .arg(QString::fromStdString(fl::noteName(n->pitch)))
+                           .arg(viewH0)
+                           .arg(tv->height())
+                           .arg(barH0 == noteBar->height() && viewH0 == tv->height());
+            shot(noteBar, "_notebar");
+            QToolButton* pb = noteBar->positionsButton();
+            click(pb, QPointF(pb->width() / 2.0, pb->height() / 2.0));
+            wait(150);
+            const auto boxes = tv->positionBoxes();
+            *report << QString("Positions button: on=%1, \"%2\", %3 positions drawn in the timeline (note on string %4 fret %5)")
+                           .arg(ed->showPositions())
+                           .arg(pb->text())
+                           .arg(boxes.size())
+                           .arg(before.string)
+                           .arg(before.fret);
+            shot(&w, "_positions");
+            if (!boxes.empty()) {
+                // Hover the first one, then click it: the note moves there.
+                const fl::ui::TabView::PositionBox target = boxes.front();
+                mouse(tv, QEvent::MouseMove, target.rect.center(), Qt::NoButton, Qt::NoButton);
+                tv->repaint();
+                shot(tv, "_positions_hover");
+                click(tv, target.rect.center());
+                wait(150);
+                const fl::TabNote* m = fl::findNote(c.project(), id);
+                *report << QString("clicked string %1 fret %2: the note is now on string %3 fret %4 (locked=%5), undo \"%6\", "
+                                   "still selected=%7, positions now %8 (the old place among them=%9)")
+                               .arg(target.choice.position.string)
+                               .arg(target.choice.position.fret)
+                               .arg(m ? m->position.string : -1)
+                               .arg(m ? m->position.fret : -1)
+                               .arg(m && m->locked)
+                               .arg(c.undoText())
+                               .arg(c.selection().count(id) > 0)
+                               .arg(ed->positionChoices().size())
+                               .arg(std::any_of(ed->positionChoices().begin(), ed->positionChoices().end(),
+                                                [&](const auto& ch) { return ch.position == before; }));
+                c.undo();
+            }
+            // The same in the page view.
+            pane->setView(fl::ui::TabPane::PageMode);
+            wait(500);
+            if (fl::ui::PageView* pv = pane->pageView()) {
+                const auto pboxes = pv->positionBoxes();
+                *report << QString("page view: %1 positions drawn").arg(pboxes.size());
+                if (!pboxes.empty()) {
+                    QRectF area = pboxes.front().rect;
+                    for (const auto& b : pboxes) area |= b.rect;
+                    pv->grab(area.adjusted(-140, -60, 140, 60).toAlignedRect()).save(QString(png).insert(png.lastIndexOf('.'), "_positions_page"));
+                }
+            }
+            pane->setView(fl::ui::TabPane::TimelineView);
+            wait(300);
+            tv->setFocus();
+            QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+            QApplication::sendEvent(tv, &esc);
+            *report << QString("Esc: positions on=%1, note still selected=%2").arg(ed->showPositions()).arg(c.selection().count(id) > 0);
+            QKeyEvent a(QEvent::KeyPress, Qt::Key_A, Qt::NoModifier, "a");
+            QApplication::sendEvent(tv, &a);
+            *report << QString("A: positions on=%1").arg(ed->showPositions());
+            ed->setShowPositions(false);
+            c.clearSelection();
+        } else {
+            *report << "no note with two other positions in the first 80";
+        }
+    }
+    // ---- Dragging a clip: a thin "+" row, which grows into a lane when the clip is held over it.
+    if (auto* wf = w.findChild<fl::ui::WaveformView*>(); wf && !c.clips().empty()) {
+        fl::ui::TimelineModel* tl = w.timelineModel();
+        tl->setScroll(0.0);
+        QApplication::processEvents();
+        const double laneH0 = wf->laneRowHeight();
+        const QPointF grab(tl->xForTime(std::min(4.0, c.clips().front().endS() / 2)), 22 + 5);
+        mouse(wf, QEvent::MouseButtonPress, grab, Qt::LeftButton, Qt::LeftButton, Qt::AltModifier);
+        for (int i = 1; i <= 4; ++i)
+            mouse(wf, QEvent::MouseMove, grab + QPointF(6.0 * i, 0), Qt::NoButton, Qt::LeftButton, Qt::AltModifier);
+        wait(300);
+        *report << QString("clip drag along its lane: lanes %1 -> %2 px tall, the + row %3 px")
+                       .arg(laneH0, 0, 'f', 1)
+                       .arg(wf->laneRowHeight(), 0, 'f', 1)
+                       .arg(wf->extraRowHeight(), 0, 'f', 1);
+        const QPointF bottom(grab.x() + 24, wf->height() - 4);
+        for (int i = 1; i <= 6; ++i)
+            mouse(wf, QEvent::MouseMove, grab + QPointF(24, 0) + (bottom - grab - QPointF(24, 0)) * (i / 6.0), Qt::NoButton,
+                  Qt::LeftButton, Qt::AltModifier);
+        wait(350);
+        *report << QString("held over the + row: it grew to %1 px (lanes now %2 px)")
+                       .arg(wf->extraRowHeight(), 0, 'f', 1)
+                       .arg(wf->laneRowHeight(), 0, 'f', 1);
+        shot(&w, "_newlane");
+        for (int i = 1; i <= 6; ++i)
+            mouse(wf, QEvent::MouseMove, bottom + (grab - bottom) * (i / 6.0), Qt::NoButton, Qt::LeftButton, Qt::AltModifier);
+        mouse(wf, QEvent::MouseButtonRelease, grab, Qt::LeftButton, Qt::NoButton, Qt::AltModifier);
+        wait(300);
+        *report << QString("back and dropped where it was: + row %1 px, lanes %2, undo \"%3\"")
+                       .arg(wf->extraRowHeight(), 0, 'f', 1)
+                       .arg(c.laneCount())
+                       .arg(c.undoText());
+    }
+    // ---- A first note in an empty project's piano roll: the view stays where it is.
+    c.newProject();
+    w.tabPane()->setView(fl::ui::TabPane::PianoRoll);
+    wait(400);
+    if (auto* roll = w.tabPane()->pianoRoll()) {
+        const int top0 = roll->topVisiblePitch();
+        click(roll, QPointF(roll->width() * 0.45, roll->height() * 0.35));
+        wait(200);
+        const int top1 = roll->topVisiblePitch();
+        click(roll, QPointF(roll->width() * 0.6, roll->height() * 0.5));
+        wait(200);
+        *report << QString("empty project, piano roll: notes %1, top row pitch %2 -> %3 after the first note (still=%4), %5 after "
+                           "the second")
+                       .arg(c.project().notes.size())
+                       .arg(top0)
+                       .arg(top1)
+                       .arg(top0 == top1)
+                       .arg(roll->topVisiblePitch());
+        // FL Studio drawing: a drag after the click moves the new note and keeps the last
+        // length; Shift+drag sets the length instead.
+        auto selected = [&c]() -> const fl::TabNote* {
+            return c.selection().size() == 1 ? fl::findNote(c.project(), *c.selection().begin()) : nullptr;
+        };
+        auto drawDrag = [&](QPointF a, QPointF b, Qt::KeyboardModifiers mods, const QString& midShot = {}) {
+            mouse(roll, QEvent::MouseButtonPress, a, Qt::LeftButton, Qt::LeftButton, mods);
+            for (int i = 1; i <= 8; ++i)
+                mouse(roll, QEvent::MouseMove, a + (b - a) * (i / 8.0), Qt::NoButton, Qt::LeftButton, mods);
+            if (!midShot.isEmpty()) {
+                roll->repaint();
+                shot(roll, midShot);  // the note under the mouse, before the release
+            }
+            mouse(roll, QEvent::MouseButtonRelease, b, Qt::LeftButton, Qt::NoButton, mods);
+            wait(150);
+        };
+        const fl::TabNote* before = selected();
+        const fl::Tick lastLen = before ? before->durationTicks : -1;
+        const QPointF a(roll->width() * 0.3, roll->height() * 0.62), b = a + QPointF(90, -40);
+        const int pitchAtPress = roll->pitchAt(a.y());
+        drawDrag(a, b, Qt::NoModifier, "_drawdrag");
+        if (const fl::TabNote* n = selected())
+            *report << QString("plain drag from empty space: notes %1, length %2 (last %3, kept=%4), pitch %5 -> %6 "
+                               "(moved=%7), start x %8 -> %9")
+                           .arg(c.project().notes.size())
+                           .arg(n->durationTicks)
+                           .arg(lastLen)
+                           .arg(n->durationTicks == lastLen)
+                           .arg(pitchAtPress)
+                           .arg(n->pitch)
+                           .arg(n->pitch != pitchAtPress)
+                           .arg(a.x())
+                           .arg(roll->xAtTick(n->startTick), 0, 'f', 0);
+        const QPointF s(roll->width() * 0.2, roll->height() * 0.72);
+        drawDrag(s, s + QPointF(160, 0), Qt::ShiftModifier);
+        if (const fl::TabNote* n = selected())
+            *report << QString("Shift+drag from empty space: notes %1, length %2 (longer than %3: %4), end x %5 (mouse %6)")
+                           .arg(c.project().notes.size())
+                           .arg(n->durationTicks)
+                           .arg(lastLen)
+                           .arg(n->durationTicks > lastLen)
+                           .arg(roll->xAtTick(n->endTick()), 0, 'f', 0)
+                           .arg(s.x() + 160, 0, 'f', 0);
+        // A right-click on empty space clears the selection and deletes nothing.
+        const size_t notesBefore = c.project().notes.size(), selBefore = c.selection().size();
+        const QPointF empty(roll->width() * 0.9, roll->height() * 0.2);
+        mouse(roll, QEvent::MouseButtonPress, empty, Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+        mouse(roll, QEvent::MouseButtonRelease, empty, Qt::RightButton, Qt::NoButton, Qt::NoModifier);
+        wait(100);
+        *report << QString("right-click on empty space: selected %1 -> %2, notes %3 -> %4")
+                       .arg(selBefore)
+                       .arg(c.selection().size())
+                       .arg(notesBefore)
+                       .arg(c.project().notes.size());
+    }
+    if (!log.isEmpty()) {
+        QFile f(log);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(report->join('\n').toUtf8() + '\n');
+    }
+    QApplication::exit(0);
+}
+
+// Developer check of round 19 (--smoke-view round19 --smoke-screenshot out.png --smoke-log log.txt
+// project): how soon a sound change is heard (the tab track's quick part from the playhead, then
+// the whole), the page keeping its scroll position when you leave it and come back (with and
+// without a selected note), the page on its desk in the dark and on white paper (out_page.png,
+// out_paper.png) and the preset save and delete buttons (out_presets.png). Your sound is put
+// back; nothing is saved.
+void runRound19Smoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString& png, const QString& log) {
+    QStringList report;
+    auto wait = [](int ms) {
+        QEventLoop loop;
+        QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+        loop.exec();
+    };
+    auto shot = [png](QWidget* widget, const QString& suffix) {
+        if (png.isEmpty()) return;
+        QString name = png;
+        name.insert(name.lastIndexOf('.'), suffix);
+        widget->grab().save(name);
+    };
+    // Waits until the tab track changes (or `ms` pass); returns the milliseconds it took, -1 if not.
+    auto untilTabUpdate = [&c](int from, int ms) {
+        QElapsedTimer t;
+        t.start();
+        while (c.tabUpdates() == from && t.elapsed() < ms) QApplication::processEvents(QEventLoop::AllEvents, 5);
+        return c.tabUpdates() == from ? -1 : static_cast<int>(t.elapsed());
+    };
+    auto untilIdle = [&c](int ms) {
+        QElapsedTimer t;
+        t.start();
+        while ((c.tabRendering() || t.elapsed() < 50) && t.elapsed() < ms) QApplication::processEvents(QEventLoop::AllEvents, 5);
+        return static_cast<int>(t.elapsed());
+    };
+    const fl::SoundSettings original = c.sound();
+    untilIdle(15000);
+
+    // ---- a sound change: heard from the playhead first, then the whole song
+    c.seek(30.0);
+    {
+        fl::SoundSettings s = original;
+        s.effects.chorus = !s.effects.chorus;
+        int n = c.tabUpdates();
+        QElapsedTimer t;
+        t.start();
+        c.setSound(s);
+        const int quick = untilTabUpdate(n, 5000);
+        n = c.tabUpdates();
+        const int whole = untilTabUpdate(n, 15000);
+        report << QString("effect change (chorus): heard from the playhead after %1 ms, the whole song after %2 ms")
+                      .arg(quick).arg(whole < 0 ? -1 : static_cast<int>(t.elapsed()));
+        untilIdle(15000);
+        s.tone.tone = original.tone.tone > 0.5 ? original.tone.tone - 0.4 : original.tone.tone + 0.4;
+        n = c.tabUpdates();
+        t.restart();
+        c.setSound(s);
+        const int quickTone = untilTabUpdate(n, 5000);
+        n = c.tabUpdates();
+        const int wholeTone = untilTabUpdate(n, 15000);
+        report << QString("tone change: heard from the playhead after %1 ms, the whole song after %2 ms")
+                      .arg(quickTone).arg(wholeTone < 0 ? -1 : static_cast<int>(t.elapsed()));
+        untilIdle(15000);
+        // A knob turned for a second: a change every 30 ms.
+        n = c.tabUpdates();
+        t.restart();
+        int firstHeard = -1;
+        for (int i = 0; i < 33; ++i) {
+            s.effects.chorusDepth = 0.2 + 0.02 * i;
+            c.setSound(s);
+            wait(30);
+            if (firstHeard < 0 && c.tabUpdates() != n) firstHeard = static_cast<int>(t.elapsed());
+        }
+        const int during = c.tabUpdates() - n;
+        wait(400);  // the whole song starts 300 ms after the last change
+        untilIdle(15000);
+        report << QString("a knob turned for 1 s (33 changes): first heard after %1 ms, %2 updates while turning, "
+                          "%3 in all")
+                      .arg(firstHeard).arg(during).arg(c.tabUpdates() - n);
+    }
+    c.setSound(original);
+    untilIdle(15000);
+
+    // ---- the page keeps its place
+    fl::ui::TabPane* pane = w.tabPane();
+    pane->setView(fl::ui::TabPane::PageMode);
+    wait(500);
+    QScrollArea* scroll = nullptr;
+    for (QWidget* p = pane->pageView()->parentWidget(); p && !scroll; p = p->parentWidget()) scroll = qobject_cast<QScrollArea*>(p);
+    if (scroll) {
+        QScrollBar* bar = scroll->verticalScrollBar();
+        c.seek(0.0);
+        bar->setValue(bar->maximum() / 3);
+        wait(100);
+        QStringList seen{QString::number(bar->value())};
+        for (int round = 0; round < 3; ++round) {
+            pane->setView(round == 1 ? fl::ui::TabPane::PianoRoll : fl::ui::TabPane::TimelineView);
+            wait(350);
+            pane->setView(fl::ui::TabPane::PageMode);
+            wait(350);
+            seen << QString::number(bar->value());
+        }
+        report << QString("page scroll when leaving and coming back 3 times: %1 (max %2)").arg(seen.join(" -> ")).arg(bar->maximum());
+        // With a note selected: click one on the page in view.
+        fl::ui::PageView* page = pane->pageView();
+        // Real clicks across the visible page until one lands on a note.
+        const int before = bar->value();
+        for (int y = scroll->viewport()->height() / 2; y < scroll->viewport()->height() - 20 && c.selection().empty(); y += 3)
+            for (int x = 60; x < scroll->viewport()->width() - 60 && c.selection().empty(); x += 5) {
+                const QPoint at = page->mapFrom(scroll->viewport(), QPoint(x, y));
+                QMouseEvent press(QEvent::MouseButtonPress, at, page->mapToGlobal(at), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QMouseEvent release(QEvent::MouseButtonRelease, at, page->mapToGlobal(at), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(page, &press);
+                QApplication::sendEvent(page, &release);
+            }
+        wait(200);
+        if (!c.selection().empty()) {
+            report << QString("clicking a note moved the page %1 -> %2").arg(before).arg(bar->value());
+            QStringList sel{QString::number(bar->value())};
+            for (int round = 0; round < 3; ++round) {
+                pane->setView(fl::ui::TabPane::TimelineView);
+                wait(350);
+                pane->setView(fl::ui::TabPane::PageMode);
+                wait(350);
+                sel << QString::number(bar->value());
+            }
+            report << QString("with a note selected (%1 selected): %2").arg(c.selection().size()).arg(sel.join(" -> "));
+            c.clearSelection();
+        } else {
+            report << "no note found on the page to select";
+        }
+        bar->setValue(0);
+        wait(150);
+        shot(scroll, "_page");
+        QAction* paper = nullptr;
+        for (QAction* a : pane->findChildren<QAction*>())
+            if (a->text() == QObject::tr("White paper")) paper = a;
+        const bool wasPaper = paper && paper->isChecked();
+        if (paper) paper->setChecked(true);
+        wait(150);
+        shot(scroll, "_paper");
+        if (paper) paper->setChecked(wasPaper);
+        wait(100);
+    } else {
+        report << "page scroll area not found";
+    }
+
+    // ---- the preset buttons
+    if (auto* overlay = w.findChild<fl::ui::SoundOverlay*>()) {
+        overlay->setOpen(true);
+        wait(450);
+        QStringList buttons;
+        for (QToolButton* b : overlay->sheet()->findChildren<QToolButton*>("presetButton"))
+            buttons << QString("%1(enabled=%2 unsaved=%3)")
+                           .arg(b->toolTip().section(' ', 0, 1))
+                           .arg(b->isEnabled())
+                           .arg(b->property("unsaved").toBool());
+        report << QString("preset buttons: %1").arg(buttons.join(", "));
+        shot(overlay->sheet(), "_presets");
+        overlay->setOpen(false);
+        wait(300);
+    }
+    c.setSound(original);
+    pane->setView(fl::ui::TabPane::TimelineView);
+
+    if (!log.isEmpty()) {
+        QFile f(log);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(report.join('\n').toUtf8() + '\n');
+    }
+    QApplication::exit(0);
+}
+
+// Developer check of round 18 (--smoke-view round18 --smoke-screenshot out.png --smoke-log log.txt
+// project): numbered flags (Alt+T at the playhead, a real mouse drag of a flag in the ruler,
+// Shift+2 through the window's shortcuts plays from flag 2; out_flags.png), a video of four
+// seconds with the tab's sound (out.mp4 beside the screenshot; check it with ffmpeg), the delay
+// modes in the Effects module (out_delay.png), and expanding the editor in a project without a
+// recording, which hides the lanes (out_expanded.png). The flags are undone; not saved.
+void runRound18Smoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString& png, const QString& log) {
+    QStringList report;
+    auto wait = [](int ms) {
+        QEventLoop loop;
+        QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+        loop.exec();
+    };
+    auto shot = [png](QWidget* widget, const QString& suffix) {
+        if (png.isEmpty()) return;
+        QString name = png;
+        name.insert(name.lastIndexOf('.'), suffix);
+        widget->grab().save(name);
+    };
+    auto trigger = [&w](const QKeySequence& key) {
+        for (QAction* a : w.findChildren<QAction*>())
+            if (a->shortcut() == key && a->isEnabled()) {
+                a->trigger();
+                return true;
+            }
+        return false;
+    };
+    // ---- flags
+    fl::ui::WaveformView* wave = w.waveformView();
+    fl::ui::TimelineModel* tl = w.timelineModel();
+    tl->setScroll(0);
+    wait(100);
+    c.seek(4.0);
+    const bool alt1 = trigger(QKeySequence(Qt::ALT | Qt::Key_T));
+    c.seek(9.0);
+    trigger(QKeySequence(Qt::ALT | Qt::Key_T));
+    wait(150);
+    report << QString("Alt+T twice (found=%1): flags %2").arg(alt1).arg(c.project().flags.size());
+    for (const fl::Flag& f : c.project().flags) report << QString("  flag %1 at %2 s").arg(f.number).arg(f.timeS, 0, 'f', 2);
+    // Drag flag 2's tag 60 px right with the mouse (snapped to the grid).
+    if (const fl::Flag* f2 = fl::findFlag(c.project(), 2)) {
+        const double before = f2->timeS;
+        const QPointF a(tl->xForTime(before) + 5, 6), b = a + QPointF(60, 0);
+        auto send = [wave](QEvent::Type type, QPointF pos, Qt::MouseButton button, Qt::MouseButtons buttons) {
+            QMouseEvent ev(type, pos, wave->mapToGlobal(pos), button, buttons, Qt::NoModifier);
+            QApplication::sendEvent(wave, &ev);
+        };
+        send(QEvent::MouseButtonPress, a, Qt::LeftButton, Qt::LeftButton);
+        for (int i = 1; i <= 6; ++i) send(QEvent::MouseMove, a + (b - a) * (i / 6.0), Qt::NoButton, Qt::LeftButton);
+        send(QEvent::MouseButtonRelease, b, Qt::LeftButton, Qt::NoButton);
+        report << QString("drag flag 2 by 60 px: %1 s -> %2 s").arg(before, 0, 'f', 2).arg(fl::findFlag(c.project(), 2)->timeS, 0, 'f', 2);
+    }
+    // Shift+2 as a real key press through Qt's shortcut handling.
+    c.seek(0.5);
+    w.activateWindow();
+    wait(100);
+    QKeyEvent sk(QEvent::ShortcutOverride, Qt::Key_2, Qt::ShiftModifier, QStringLiteral("2"));
+    QKeyEvent kp(QEvent::KeyPress, Qt::Key_2, Qt::ShiftModifier, QStringLiteral("2"));
+    QWidget* focus = QApplication::focusWidget() ? QApplication::focusWidget() : &w;
+    const bool overridden = QApplication::sendEvent(focus, &sk) && sk.isAccepted();
+    bool viaShortcut = false;
+    if (!overridden) viaShortcut = trigger(QKeySequence(Qt::SHIFT | Qt::Key_2));
+    if (!viaShortcut) QApplication::sendEvent(focus, &kp);
+    wait(250);
+    const double flag2 = fl::flagTime(c.project(), 2).value_or(-1);
+    report << QString("Shift+2 (focus %1, overridden=%2): playing=%3, position %4 s (flag 2 at %5 s)")
+                  .arg(focus->metaObject()->className())
+                  .arg(overridden)
+                  .arg(c.isPlaying())
+                  .arg(c.positionS(), 0, 'f', 2)
+                  .arg(flag2, 0, 'f', 2);
+    c.pause();
+    // Shift+3 on a Norwegian keyboard: Qt sees "#" (no shortcut matches); the window knows the
+    // digit key from the native key code.
+    c.seek(0.5);
+    wait(100);
+    {
+        QKeyEvent hash(QEvent::KeyPress, Qt::Key_NumberSign, Qt::ShiftModifier, 0x04, '3', 0, QStringLiteral("#"));
+        QApplication::sendEvent(QApplication::focusWidget() ? QApplication::focusWidget() : &w, &hash);
+        wait(250);
+        report << QString("Shift+3 as \"#\" (native key 3): playing=%1, position %2 s (flag 3 at %3 s)")
+                      .arg(c.isPlaying())
+                      .arg(c.positionS(), 0, 'f', 2)
+                      .arg(fl::flagTime(c.project(), 3).value_or(-1), 0, 'f', 2);
+        c.pause();
+    }
+    wave->repaint();
+    shot(wave, "_flags");
+    if (auto* roll = w.findChild<fl::ui::PianoRollView*>(); roll && roll->isVisible()) shot(roll, "_rollflags");
+
+    // ---- delay modes: the Effects module with the delay on, each mode in turn
+    {
+        const fl::SoundSettings original = c.sound();
+        fl::SoundSettings s = original;
+        s.effects.delay = true;
+        for (int mode = 0; mode < 4; ++mode) {
+            s.effects.delayMode = mode;
+            c.setSound(s);
+            wait(50);
+        }
+        s.effects.delayMode = 2;
+        c.setSound(s);
+        QToolButton* delayChip = nullptr;
+        for (QToolButton* b : w.findChildren<QToolButton*>("fxChip"))
+            if (b->text() == QObject::tr("Delay")) delayChip = b;
+        if (auto* overlay = w.findChild<fl::ui::SoundOverlay*>()) {
+            overlay->setCursorSource([overlay] { return overlay->sheet()->mapToGlobal(QPoint(20, 20)); });
+            overlay->setOpen(true);
+            wait(450);
+            if (delayChip) {
+                delayChip->click();
+                wait(100);
+                shot(delayChip->parentWidget(), "_delay");
+            }
+            shot(overlay->sheet(), "_panel");
+            report << QString("sound panel: content %1 px tall, sheet %2 x %3 px")
+                          .arg(overlay->sheet()->findChild<QWidget*>("dockContent") ? overlay->sheet()->findChild<QWidget*>("dockContent")->height() : -1)
+                          .arg(overlay->sheet()->width()).arg(overlay->sheet()->height());
+            overlay->setOpen(false);
+            wait(300);
+        }
+        c.setSound(original);
+    }
+
+    // ---- video: four seconds with the tab's sound
+    if (!png.isEmpty()) {
+        fl::ui::Controller::VideoRequest req;
+        req.path = QString(png).replace(QRegularExpression("\\.png$"), ".mp4");
+        req.sound = c.hasAudio() ? fl::ui::Controller::VideoSound::Both : fl::ui::Controller::VideoSound::Tab;
+        req.width = 1280;
+        req.height = 720;
+        req.range = std::make_pair(2.0, 6.0);
+        bool finished = false, ok = false;
+        QString message;
+        double lastProgress = 0;
+        QElapsedTimer timer;
+        timer.start();
+        c.exportVideo(req, &w, [&](double f) { lastProgress = f; }, [&](bool k, const QString& m) {
+            finished = true;
+            ok = k;
+            message = m;
+        });
+        for (int i = 0; i < 1200 && !finished; ++i) wait(100);
+        report << QString("video %1: ok=%2 %3, progress %4, %5 KB in %6 s")
+                      .arg(QFileInfo(req.path).fileName())
+                      .arg(ok)
+                      .arg(message)
+                      .arg(lastProgress, 0, 'f', 2)
+                      .arg(QFileInfo(req.path).size() / 1024)
+                      .arg(timer.elapsed() / 1000.0, 0, 'f', 1);
+    }
+    // Undo the flags.
+    while (!c.project().flags.empty() && c.canUndo()) c.undo();
+    report << QString("flags after undo: %1").arg(c.project().flags.size());
+
+    // ---- expand in a song with no recording: the lanes go, only the transport bar stays
+    c.newProject();
+    c.edit("smoke notes", [](fl::Project& p) {
+        for (int i = 0; i < 8; ++i) fl::addNote(p, i * fl::kPPQ, 1 + i % 3, i % 5, fl::kPPQ);
+    });
+    wait(300);
+    fl::ui::TabPane* pane = w.tabPane();
+    pane->setView(fl::ui::TabPane::PianoRoll);
+    const int paneH0 = w.audioPane()->height();
+    pane->setExpanded(true);
+    wait(600);
+    report << QString("expand with no recording: lanes visible=%1, audio pane %2 -> %3 px (transport bar %4 px)")
+                  .arg(wave->isVisible())
+                  .arg(paneH0)
+                  .arg(w.audioPane()->height())
+                  .arg(w.audioPane()->findChild<QFrame*>() ? w.audioPane()->sizeHint().height() : -1);
+    shot(&w, "_expanded");
+    pane->setExpanded(false);
+    wait(500);
+    report << QString("restore: lanes visible=%1, audio pane %2 px").arg(wave->isVisible()).arg(w.audioPane()->height());
+
+    QFile f(log);
+    if (!log.isEmpty() && f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(report.join("\n").toUtf8() + "\n");
+    QApplication::exit(0);
+}
+
 // Developer check of the piano roll's mouse selection (--smoke-view piano --smoke-log):
 // a Ctrl+drag rectangle with real mouse events (screenshot mid-drag), a Ctrl+click toggle,
 // Ctrl+Shift+drag adding, Ctrl+D duplicating and undo. Writes what happened to the log.
@@ -476,7 +1309,7 @@ void runPianoSelectionSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const 
             QMouseEvent hover(QEvent::MouseMove, QPointF(x, 6), wave->mapToGlobal(QPointF(x, 6)), Qt::NoButton,
                               Qt::NoButton, Qt::NoModifier);
             QApplication::sendEvent(wave, &hover);
-            if (wave->toolTip().startsWith("Bar 1")) {
+            if (wave->toolTip().startsWith("Flag 1")) {
                 x0 = x + 5;
                 break;
             }
@@ -549,14 +1382,20 @@ void runPianoSelectionSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const 
         report << QString("alt_wheel_keys: key height %1 -> %2 -> %3").arg(k0).arg(k1, 0, 'f', 1).arg(pr->keyHeight(), 0, 'f', 1);
         const int h0 = pr->height();
         w.tabPane()->setExpanded(true);
-        QApplication::processEvents();
+        for (QElapsedTimer t; !t.isValid() || t.elapsed() < 500;) {  // the expand is animated
+            if (!t.isValid()) t.start();
+            QApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
         const int h1 = pr->height();
         if (!png.isEmpty()) {
             QString shot = png;
             w.grab().save(shot.replace(".png", "_expanded.png"));
         }
         w.tabPane()->setExpanded(false);
-        QApplication::processEvents();
+        for (QElapsedTimer t; !t.isValid() || t.elapsed() < 500;) {
+            if (!t.isValid()) t.start();
+            QApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
         report << QString("expand: piano roll height %1 -> %2 -> %3").arg(h0).arg(h1).arg(pr->height());
     }
     // Round 8: a right-click deletes a note, Shift+right-click mutes it, and dragging the
@@ -958,8 +1797,8 @@ int main(int argc, char* argv[]) {
             QTimer::singleShot(2500, &window, [&window, &controller, png, log] { runRecordSmoke(controller, window, png, log); });
         });
     } else if (cli.isSet(smokeSound)) {
-        // The sound controls live in the right panel: a shot of the whole window and one of the
-        // right column (<png>_right.png). With --smoke-log, a knob drag and an envelope-zone drag
+        // The sound controls live in the side panel: a shot of the whole window and one of the
+        // side column (<png>_side.png). With --smoke-log, a knob drag and an envelope-zone drag
         // are sent as mouse events. With --smoke-theme NAME the theme is switched first (a shot
         // mid-fade as <png>_fade.png); the saved theme is put back afterwards.
         const QString png = cli.value(smokeSound), log = cli.value(smokeLog), theme = cli.value(smokeTheme);
@@ -981,13 +1820,11 @@ int main(int argc, char* argv[]) {
             }
             QTimer::singleShot(theme.isEmpty() ? 0 : 900, &window, [&window, &controller, png, log, base, theme, savedTheme] {
                 QStringList lines;
-                if (!log.isEmpty()) lines = runSoundSmoke(controller, window);
+                if (!log.isEmpty()) lines = runSoundSmoke(controller, window, png);
                 QTimer::singleShot(700, &window, [&window, png, log, base, lines, theme, savedTheme] {
                     window.grab().save(png);
-                    QScrollArea* right = nullptr;
-                    for (QScrollArea* a : window.findChildren<QScrollArea*>("dockScroll"))
-                        if (!right || a->mapTo(&window, QPoint()).x() > right->mapTo(&window, QPoint()).x()) right = a;
-                    if (right) right->widget()->grab().save(base + "_right.png");
+                    QScrollArea* side = window.findChild<QScrollArea*>("dockScroll");
+                    if (side) side->widget()->grab().save(base + "_side.png");
                     if (!log.isEmpty()) {
                         QFile f(log);
                         if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(lines.join('\n').toUtf8() + "\n");
@@ -1020,6 +1857,32 @@ int main(int argc, char* argv[]) {
                     QApplication::exit(0);
                 });
             });
+        });
+    } else if (cli.isSet(smokeView) && cli.value(smokeView) == "round19" && !cli.positionalArguments().isEmpty()) {
+        // Round 19: quick sound changes, the page keeping its place, the page shadow, preset buttons.
+        const QString path = QDir::fromNativeSeparators(cli.positionalArguments().first());
+        const QString png = cli.value(smokeShot), log = cli.value(smokeLog);
+        QTimer::singleShot(0, &window, [&window, &controller, path, png, log] {
+            window.openFromCommandLine(path);
+            QTimer::singleShot(2500, &window, [&window, &controller, png, log] { runRound19Smoke(controller, window, png, log); });
+        });
+    } else if (cli.isSet(smokeView) && cli.value(smokeView) == "round18" && !cli.positionalArguments().isEmpty()) {
+        // Round 18: flags, delay modes, a video, expanding without a recording (runRound18Smoke).
+        const QString path = QDir::fromNativeSeparators(cli.positionalArguments().first());
+        const QString png = cli.value(smokeShot), log = cli.value(smokeLog);
+        QTimer::singleShot(0, &window, [&window, &controller, path, png, log] {
+            window.openFromCommandLine(path);
+            QTimer::singleShot(2500, &window, [&window, &controller, png, log] { runRound18Smoke(controller, window, png, log); });
+        });
+
+    } else if (cli.isSet(smokeView) && cli.value(smokeView) == "panels" && !cli.positionalArguments().isEmpty()) {
+        // Round 15: the project bar's popups, mute, the Note height bar, the "+" row while a
+        // clip is dragged and a first piano-roll note (runPanelsSmoke).
+        const QString path = QDir::fromNativeSeparators(cli.positionalArguments().first());
+        const QString png = cli.value(smokeShot), log = cli.value(smokeLog);
+        QTimer::singleShot(0, &window, [&window, &controller, path, png, log] {
+            window.openFromCommandLine(path);
+            QTimer::singleShot(1800, &window, [&window, &controller, png, log] { runPanelsSmoke(controller, window, png, log); });
         });
     } else if (cli.isSet(smokeView) && cli.value(smokeView) == "toolbar" && !cli.positionalArguments().isEmpty()) {
         // One row of buttons and note tools that follow the selection (Description.md "Runde 14"
@@ -1063,11 +1926,11 @@ int main(int argc, char* argv[]) {
                 for (QLabel* l : window.tabPane()->findChildren<QLabel*>())
                     if (l->text().startsWith("Select notes for")) noteHint = l;
                 QToolButton* expand = button("Expand editor");
-                QWidget* transport = window.findChild<QWidget*>("transport");
+                QWidget* transport = window.findChild<QWidget*>("projectBar");
                 QToolButton* exportButton = window.findChild<QToolButton*>("exportButton");
                 const bool inTransport = exportButton && transport && transport->isAncestorOf(exportButton) &&
                                          button("&Undo") && transport->isAncestorOf(button("&Undo"));
-                report << QString("main toolbar gone=%1, export/undo in the transport bar=%2, export enabled=%3")
+                report << QString("main toolbar gone=%1, export/undo in the project bar=%2, export enabled=%3")
                               .arg(window.findChild<QWidget*>("mainToolbar") == nullptr)
                               .arg(inTransport)
                               .arg(exportButton && exportButton->isEnabled());
@@ -1136,9 +1999,9 @@ int main(int argc, char* argv[]) {
                     window.showNormal();
                     window.resize(1280, 800);
                     QTimer::singleShot(400, &window, [&window, report, shot, png, log]() mutable {
-                        QWidget* transport = window.findChild<QWidget*>("transport");
+                        QWidget* transport = window.findChild<QWidget*>("projectBar");
                         auto* exportButton = window.findChild<QToolButton*>("exportButton");
-                        report << QString("1280 px window (got %1 px): transport bar %2 px wide, needs at least %3 px (fits=%4), "
+                        report << QString("1280 px window (got %1 px): project bar %2 px wide, needs at least %3 px (fits=%4), "
                                           "compact (Export shows its icon only)=%5")
                                       .arg(window.width())
                                       .arg(transport->width())

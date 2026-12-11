@@ -1,6 +1,7 @@
 #pragma once
-// Left side panel: project, recording, transcription, tuning, tempo/grid, fingering and note
-// confidence, top to bottom - a short recipe from audio to a working tab.
+// The song's settings, as pages for the project bar's popups (gui/project_bar.h): project,
+// transcription, tuning & capo and note confidence (ProjectPanel), tempo & grid and fingering
+// (TempoPanel). The panels themselves are never shown; each page is a widget of its own.
 
 #include <QElapsedTimer>
 #include <QWidget>
@@ -21,11 +22,15 @@ class QTimer;
 namespace fl::ui {
 
 class Controller;
+class TempoPanel;
 
 class ProjectPanel : public QWidget {
     Q_OBJECT
 public:
     explicit ProjectPanel(Controller* c, QWidget* parent = nullptr);
+    enum Page { ProjectPage, TranscriptionPage, TuningPage, ConfidencePage };
+    QWidget* page(Page p) const { return pages_[p]; }
+    TempoPanel* tempoPanel() const { return tempoPanel_; }
 
 signals:
 
@@ -34,6 +39,8 @@ private:
     void applyConfidence();
     void detectInstrument();
     Controller* c_;
+    QWidget* pages_[4] = {};
+    TempoPanel* tempoPanel_ = nullptr;
     QLineEdit* title_;
     QLabel* file_;
     QComboBox* tuning_;
@@ -63,12 +70,16 @@ private:
 class TempoPanel : public QWidget {
     Q_OBJECT
 public:
-    // embedded: its cards sit inside another panel (no margins, no stretch below).
-    explicit TempoPanel(Controller* c, QWidget* parent = nullptr, bool embedded = false);
+    // Its Tempo and Fingering pages open as popups from the project bar; the panel stays hidden.
+    explicit TempoPanel(Controller* c, QWidget* parent = nullptr);
+    QWidget* tempoPage() const { return tempoPage_; }
+    QWidget* fingeringPage() const { return fingeringPage_; }
 
 private:
     void refresh();
     Controller* c_;
+    QWidget* tempoPage_ = nullptr;
+    QWidget* fingeringPage_ = nullptr;
     QDoubleSpinBox* bpm_;
     QComboBox* tempoMode_;
     QLabel* tempoInfo_;

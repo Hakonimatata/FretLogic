@@ -1,12 +1,15 @@
 #pragma once
 // Right-panel sections for listening while you work:
 // - Mix: a channel strip each for the recording, the tab and the metronome: a fader with a
-//   live level meter, the level in dB, mute and solo. Clicking a name (or Alt+1/2/3) focuses
-//   that track: only it is heard, until the same key again (Controller::focusTrack).
+//   live level meter and the level in dB (no mute or solo: the transport bar's source buttons
+//   do that). Clicking a name (or Alt+1/2/3) focuses that track: only it is heard, until the
+//   same key again (Controller::focusTrack).
 // - Guitar sound: the guitar that plays the tab, a picture of one note it plays with the
-//   current tone (EnvelopeView: drag the Attack, Sustain or Release zone, click to hear),
-//   and knobs for the tone (tone, attack, body, sustain, release) and the feel (variation,
-//   dynamics, detune, strum, timing).
+//   current sound under its amplitude envelope (AmpEnvelopeView: Serum-style points, curves and
+//   values; click to hear), and knobs for the tone (tone, pick, body, ring) and the feel
+//   (variation, dynamics, detune, strum, timing).
+// - Effects: pedals with their own switches (the delay has four stereo modes), presets and
+//   the user's saved effect chains. A row at the top picks or saves whole sound presets.
 // - Reverb: a small plug-in (ReverbModule) with a power switch, room presets, the decay
 //   display and knobs.
 // Changes are heard right away (the tab track is re-rendered shortly after the last change).
@@ -17,7 +20,9 @@
 #include <vector>
 
 #include "playback/sound.h"
+#include "project/sound_presets.h"
 
+class QBoxLayout;
 class QComboBox;
 class QFormLayout;
 class QGridLayout;
@@ -32,7 +37,7 @@ namespace fl::ui {
 
 class ChannelFader;
 class Controller;
-class EnvelopeView;
+class AmpEnvelopeView;
 class Knob;
 class PowerButton;
 class ReverbView;
@@ -54,8 +59,6 @@ private:
         ChannelFader* fader;
         QLabel* db;
         QPushButton* name;
-        QToolButton* mute;
-        QToolButton* solo;
     };
     void addTrack(QGridLayout* g, int row, const QString& label, const std::string& track, int role, const QString& key,
                   const QString& tip);
@@ -75,12 +78,35 @@ private:
     QComboBox* profile_;
     QComboBox* tonePreset_;
     QComboBox* reverbPreset_;
+    // Effects: a chip per pedal (lit when it is on; a click shows its controls), its power
+    // switch, the preset box, and the delay's note-value sync.
+    struct FxUnit {
+        QToolButton* chip;
+        PowerButton* power;
+        std::function<bool&(SoundSettings&)> on;
+    };
+    std::vector<FxUnit> fx_;
+    QComboBox* effectPreset_ = nullptr;
+    // The user's presets (project/sound_presets.h): whole sounds in the row at the top, effect
+    // chains after the built-in effect presets; cached, rebuilt when one is saved or deleted.
+    QComboBox* soundPreset_ = nullptr;
+    std::vector<UserPreset> userSounds_, userEffects_;
+    void rebuildUserPresets();
+    // Save and delete buttons for your own presets, after the preset box in `row`.
+    void addPresetButtons(QBoxLayout* row, PresetKind kind);
+    void updatePresetButtons();
+    QString selectedUserPreset(PresetKind kind) const;  // the user preset in the box, or empty
+    QToolButton *saveSound_ = nullptr, *deleteSound_ = nullptr, *saveFx_ = nullptr, *deleteFx_ = nullptr;
+    QComboBox* delaySync_ = nullptr;
+    QComboBox* delayMode_ = nullptr;
+    Knob* delayOffset_ = nullptr;
+    Knob* delayTime_ = nullptr;
+    void refreshEffects(const SoundSettings& s);
     PowerButton* power_;
-    EnvelopeView* envelope_;
+    AmpEnvelopeView* envelope_;
     ReverbView* reverbView_;
     Knob* attack_ = nullptr;
     Knob* sustain_ = nullptr;
-    Knob* release_ = nullptr;
     std::vector<Control> controls_;
     std::vector<QWidget*> reverbParts_;  // dimmed while the reverb is off
     QTimer* envelopeDebounce_;

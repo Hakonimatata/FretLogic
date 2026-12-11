@@ -237,3 +237,49 @@ tips
 - Få alle valgene i panelet til å være enkle kanpper i toolbar med ekstra instillinger feks. Ikke fjern noe funksjonalitet, bare fytt og lag en ryddig løsning på det. Gjør det fint i stil med resten og gi dem ikoner. Hold de gruppert og relativt kompakt. Få det til å se litt minimalistisk ut.
 
 - Nå som flytter alt som er i panalet til venstre til toolbar, så kan vi flytte det som før var på høyre siden bare rett over på venstre side. Det føles mer naturlig
+
+## Runde 16
+
+- Bedre og mer organisk gitarlyder. Finn/lag noe bedre 
+
+- Få inn chorus og ett par andre clean effekter. Feks lfo, vibrato osv. Man bør få lyst til å lage sanger her uten at gitaren er fysisk tilstede.
+
+## Runde 17
+
+- Endre visningen til at man drar musen til venstre så dukker audio panelet opp som et overlay. Det skal være fint animert inn, og alt det andre i bakgrunnen skal shades litt. Det skal ikke flytte på noe bak av noteark osv, men bare dukke opp over fra venstre. Vi kan egentlig flytte det til høyre i stedet. Likte det bedre. Når musepekeren går ut av panelet igjen så skal den animeres fint tilbake. Gjør også hele panelet litt mer kompak i høyden. Vil ikke scrolle.
+
+
+- Endre tempo ikonet til et metronom ikon.
+
+- Lyder: Acoustic steel og 12 string høres nesten helt like ut og har en mutet lyd som standard. Veldig lite høyfrekvent. Muffled lyd. Lchyanagi lydene har litt rar syntetisk attack. Finnes det ikke noen bedre lyder å bruke? Classical nylon sampled er best synes jeg 
+
+- Envelope til lyd. Kan vi få den til å kontrolleres mer som feks xfer serum? Jeg er vant med det og vil ha det litt inspirert av det.
+
+
+## Runde 18
+
+Bedre effekter:
+- Delay: Stereo offset, ping pong, vanlig osv.
+- 
+
+- Fjern mute og solo fra mix. Det blir redundant, vi har det i toolbaren som oppnår helt det samme.
+
+- Mulighet for video export av lyd og tabs som spilles av samtidig. Man velger selv om man vil ha originallyd eller innspillt.
+
+
+- Den knappen som expander editoren bør egentlig bare skjule hele linjen for opptak dersom det ikke er noe opptak der. Litt av grunnen til det er at man skal bruke programmet kun som en editor og lage sanger uten referanselyd.
+
+- Jeg vil flagge områder som det startflagger gjør. Da får jeg 1 på start, så kan jeg legge ned nye flagg som blir nummerert. Da kan jeg bruke en hurtigtast for å spille av fra et flagg. Lag denne hurtigtasten (med nummer fra keyboard på ett vis).
+
+- La meg lagre presets for lyd og effects chain. 
+
+
+## Runde 19
+
+- Finn ut om rendering av audio kan bli raskere og mer responsivt. Jeg endrer feks lyden og en effekt så tar det litt tid før endringen høres. Kan dette gjøres bedre?
+
+- Page visningen i darkmode får en litt rar svart ramme rundt seg. Fiks dette. Det hadde uansett vært kult med litt shade bak den, så den popper litt ut. Kan du fikse det?
+
+- "... to save" virker litt rart. Få en finere knapp for å lagre preset.
+
+- Page har en tendens til å flytte seg (bli scrollet nedover) når jeg går ut og inn av den. Fiks dette.

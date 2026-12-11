@@ -157,6 +157,15 @@ QJsonObject projectObject(const Project& p) {
             lanes.append(QJsonObject{{"name", qs(l.name)}, {"gain", l.gain}, {"muted", l.muted}, {"reference", l.reference}});
         o["lanes"] = lanes;
     }
+    if (!p.flags.empty()) {
+        QJsonArray flags;
+        for (const Flag& f : p.flags) {
+            QJsonObject fo{{"number", f.number}, {"timeS", f.timeS}};
+            if (!f.name.empty()) fo["name"] = qs(f.name);
+            flags.append(fo);
+        }
+        o["flags"] = flags;
+    }
     if (!p.clips.empty()) {
         QJsonArray clips;
         for (const AudioClip& c : p.clips)
@@ -281,6 +290,15 @@ Project projectFromObject(const QJsonObject& o) {
         s.muted = l.value("muted").toBool();
         s.reference = l.value("reference").toBool();
         if (p.lanes.size() < 64) p.lanes.push_back(s);
+    }
+    for (const auto& v : o.value("flags").toArray()) {
+        const QJsonObject fo = v.toObject();
+        Flag f;
+        f.number = fo.value("number").toInt();
+        f.timeS = std::max(0.0, fo.value("timeS").toDouble());
+        f.name = ss(fo.value("name"));
+        const bool taken = std::any_of(p.flags.begin(), p.flags.end(), [&](const Flag& g) { return g.number == f.number; });
+        if (f.number >= 2 && f.number <= 99 && !taken) p.flags.push_back(f);
     }
     p.clipsEdited = o.value("clipsEdited").toBool() || o.value("clips").toArray().size() > 0;
     for (const auto& v : o.value("clips").toArray()) {

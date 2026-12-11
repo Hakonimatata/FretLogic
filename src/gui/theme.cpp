@@ -15,6 +15,10 @@
 #include <QMouseEvent>
 #include <QWheelEvent>
 #include <QWidget>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#include <dwmapi.h>
+#endif
 #include <algorithm>
 #include <functional>
 #include <vector>
@@ -361,6 +365,7 @@ QDockWidget::title { background: @panel@; padding: 8px 12px; border-bottom: 1px 
 QDockWidget > QWidget { background: @panel@; }
 QScrollArea#dockScroll { background: @panel@; }
 QWidget#dockContent { background: @panel@; }
+QFrame#soundSheet { background: @panel@; border-left: 1px solid @strong@; }
 QFrame#card { background: @surface@; border: 1px solid @border@; border-radius: 8px; }
 QFrame#card QLabel, QFrame#card QCheckBox { background: transparent; }
 QMenuBar { background: @window@; color: @text@; border-bottom: 1px solid @border@; }
@@ -460,11 +465,25 @@ QSplitter::handle { background: @border@; }
 QFrame#transport { background: @panel@; border-bottom: 1px solid @border@; }
 QFrame#hline { background: @border@; max-height: 1px; border: none; }
 QScrollArea#pageScroll { background: @pageBackdrop@; }
+/* A dark page lies on the darkest shade, as PageView paints around it (no lighter frame). */
+QScrollArea#pageScroll[paper="false"] { background: @window@; }
 QFrame#suggestBar { background: @accent36@; border-bottom: 1px solid @accent115@; }
 QFrame#suggestBar QLabel { background: transparent; }
 QToolBar#editorBar { background: @panel@; border: none; border-top: 1px solid @border@; border-bottom: 1px solid @border@;
     padding: 2px 6px; spacing: 1px; }
 QToolBar#editorBar QToolButton { padding: 3px 4px; }
+/* The selected note on one line under the editor (Inspector) */
+QWidget#noteBar { background: @panel@; border-top: 1px solid @border@; }
+QWidget#noteBar QLabel { background: transparent; }
+QFrame#noteBarDivider { background: @border@; border: none; }
+QWidget#noteBar QToolButton { padding: 2px 6px; border-radius: 4px; }
+QToolButton#positionsButton:checked { background: @accent36@; border: 1px solid @accent115@; color: @accent@; }
+/* The effect pedals (SoundPanel): the shown one raised, the ones that are on in the accent */
+QToolButton#fxChip { padding: 3px 6px; border: 1px solid @border@; border-radius: 5px; color: @muted@; background: transparent; }
+QToolButton#fxChip:hover { color: @text@; border-color: @borderHover@; }
+QToolButton#fxChip:checked { background: @raised@; color: @text@; border-color: @strong@; }
+QToolButton#fxChip[fxOn="true"] { color: @accent@; font-weight: 700; }
+QToolButton#fxChip[fxOn="true"]:checked { border-color: @accent115@; }
 QToolButton#layoutButton::menu-indicator, QToolButton#exportButton::menu-indicator { image: none; width: 0px; }
 QSplitter#editorSplit::handle { background: @strong@; border-top: 2px solid @window@; border-bottom: 2px solid @window@; }
 QSplitter#editorSplit::handle:hover { background: @accent@; }
@@ -490,13 +509,27 @@ QComboBox#lcdCombo { background: @lcd@; color: @accent@; font-family: "Consolas"
 QComboBox#lcdCombo::drop-down { width: 16px; }
 QToolButton#stepper { color: @muted@; font-size: 12pt; font-weight: 700; padding: 0px 3px; border-radius: 4px; }
 QToolButton#stepper:hover { color: @accent@; background: @raised@; }
+QToolButton#stepper::menu-indicator { image: none; width: 0px; }
+/* Save and delete next to a preset box; save is lit while the sound is not one of your presets */
+QToolButton#presetButton { padding: 1px; border: 1px solid transparent; border-radius: 4px; background: transparent; }
+QToolButton#presetButton:hover { background: @raised@; border-color: @border@; }
+QToolButton#presetButton[unsaved="true"] { background: @accent36@; border-color: @accent115@; }
+QToolButton#presetButton[unsaved="true"]:hover { border-color: @accent@; }
 QPushButton#channelName { background: transparent; border: 1px solid transparent; border-radius: 4px; color: @text@;
     font-weight: 600; padding: 2px 6px; text-align: left; }
 QPushButton#channelName:hover { background: @raised@; }
 QPushButton#channelName:checked { background: @accent36@; border-color: @accent115@; color: @accent@; }
-QToolButton#muteButton, QToolButton#soloButton { font-weight: 700; font-size: 7.5pt; padding: 1px 0px; }
-QToolButton#muteButton:checked { background: @record@; border-color: @record@; color: #ffffff; }
-QToolButton#soloButton:checked { background: @info@; border-color: @info@; color: #ffffff; }
+/* Mute and solo: small hardware buttons, raised; lit (record red, accent) when on */
+QToolButton#muteButton, QToolButton#soloButton { font-weight: 800; font-size: 7.5pt; padding: 0px; color: @muted@;
+    border: 1px solid @strong@; border-bottom-color: @window@; border-radius: 4px;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @hover@, stop:1 @raised@); }
+QToolButton#muteButton:hover, QToolButton#soloButton:hover { color: @text@; border-color: @borderHover@; }
+QToolButton#muteButton:pressed, QToolButton#soloButton:pressed { background: @raised@; padding-top: 1px; }
+QToolButton#muteButton:checked { color: #ffffff; border-color: @record@;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @recordLight@, stop:1 @record@); }
+QToolButton#soloButton:checked { color: #ffffff; border-color: @accent@;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @accentLight@, stop:1 @accent@); }
+
 QLabel#dbReadout { color: @muted@; font-family: "Consolas"; font-size: 8pt; }
 QLabel#mixHint { color: @faint@; font-size: 7pt; }
 )";
@@ -529,6 +562,8 @@ QLabel#mixHint { color: @faint@; font-size: 7pt; }
         {"@pageBackdrop@", c.backdrop.name()},
         {"@info36@", rgba(c.info, 36)},
         {"@info@", c.info.name()},
+        {"@accentLight@", c.accent.lighter(118).name()},
+        {"@recordLight@", c.record.lighter(122).name()},
         {"@record36@", rgba(c.record, 46)},
         {"@lcd@", (c.dark ? c.window.darker(125) : c.surface).name()},
     };
@@ -537,6 +572,40 @@ QLabel#mixHint { color: @faint@; font-size: 7pt; }
     app.setStyleSheet(qss);
 }
 
+}  // namespace
+
+// The window's own title bar (Windows 11) in the theme's colours: the caption as the menu bar under
+// it, the text and the border to match. Older Windows ignores the colours.
+void styleTitleBar(QWidget* w) {
+#ifdef Q_OS_WIN
+    if (!w || !w->isWindow() || !w->testAttribute(Qt::WA_WState_Created)) return;
+    const Palette& c = colors();
+    const auto hwnd = reinterpret_cast<HWND>(w->winId());
+    auto ref = [](const QColor& q) { return static_cast<COLORREF>(RGB(q.red(), q.green(), q.blue())); };
+    const BOOL dark = c.dark ? TRUE : FALSE;
+    const COLORREF caption = ref(c.window), text = ref(c.text), border = ref(c.border);
+    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof dark);         // DWMWA_USE_IMMERSIVE_DARK_MODE
+    DwmSetWindowAttribute(hwnd, 35, &caption, sizeof caption);   // DWMWA_CAPTION_COLOR
+    DwmSetWindowAttribute(hwnd, 36, &text, sizeof text);         // DWMWA_TEXT_COLOR
+    DwmSetWindowAttribute(hwnd, 34, &border, sizeof border);     // DWMWA_BORDER_COLOR
+#else
+    (void)w;
+#endif
+}
+
+namespace {
+// Gives every new window (the main window, dialogs) the themed title bar when it is shown.
+class TitleBarStyler : public QObject {
+public:
+    using QObject::QObject;
+    bool eventFilter(QObject* o, QEvent* e) override {
+        if (e->type() == QEvent::Show)
+            if (auto* w = qobject_cast<QWidget*>(o); w && w->isWindow() &&
+                                                   (w->windowType() == Qt::Window || w->windowType() == Qt::Dialog))
+                styleTitleBar(w);
+        return false;
+    }
+};
 }  // namespace
 
 void installWheelGuard(QApplication& app) {
@@ -554,6 +623,7 @@ void endAltWheel(QWidget* w, const QWheelEvent* e) {
 
 void applyTheme(QApplication& app) {
     installWheelGuard(app);
+    app.installEventFilter(new TitleBarStyler(&app));
     current() = themePalette(QSettings().value("ui/theme", kDefaultTheme).toString());
     applyCurrentTheme(app);
     applyMotionEffects();
@@ -577,6 +647,7 @@ void setTheme(QApplication& app, const QString& name) {
     applyCurrentTheme(app);
     refreshIcons();
     emit ThemeNotifier::instance().changed();
+    for (QWidget* w : QApplication::topLevelWidgets()) styleTitleBar(w);
     for (QWidget* w : QApplication::allWidgets()) w->update();
 }
 

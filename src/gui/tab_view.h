@@ -6,6 +6,7 @@
 #include <unordered_set>
 
 #include "app/editing.h"
+#include "gui/tab_editor.h"
 #include "core/notes.h"
 #include "tab/rhythm.h"
 
@@ -28,6 +29,13 @@ public:
     void setPaper(bool paper);  // white page colours instead of the dark theme
     bool paper() const { return paper_; }
     QRectF noteRect(const TabNote& n) const;  // where a note is drawn (also for the smoke tests)
+    // The other positions of the selected note while they are shown (TabEditor::showPositions):
+    // a fret number on each string it can be played on, in the note's column.
+    struct PositionBox {
+        QRectF rect;
+        TabEditor::PositionChoice choice;
+    };
+    std::vector<PositionBox> positionBoxes() const;
 
 signals:
     void hint(const QString& text);
@@ -67,6 +75,8 @@ private:
     void rebuildRhythm();
     void paintRhythm(QPainter& p, const Colors& col);
     void paintTechniques(QPainter& p, const Colors& col);
+    void paintPositions(QPainter& p, const Colors& col);
+    int positionAt(QPointF pos) const;  // index into positionBoxes(), or -1
 
     Controller* c_;
     TimelineModel* tl_;
@@ -86,6 +96,7 @@ private:
     IdSet rubberBase_;        // the selection when a Ctrl/Shift rectangle started
     double panScrollS_ = 0;
     double lastPlayheadX_ = -1;
+    int hoverPosition_ = -1;
     std::unordered_set<std::string> sounding_;  // notes drawn as sounding (partial repaints while playing)
 };
 

@@ -12,7 +12,47 @@
 
 namespace fl::ui {
 
-TabEditor::TabEditor(Controller* c, QObject* parent) : QObject(parent), c_(c) {}
+TabEditor::TabEditor(Controller* c, QObject* parent) : QObject(parent), c_(c) {
+    // The positions follow the selected note and every edit (a fret change moves them).
+    connect(c_, &Controller::selectionChanged, this, [this] {
+        if (showPositions_) updateChoices();
+    });
+    connect(c_, &Controller::projectChanged, this, [this] {
+        if (showPositions_) updateChoices();
+    });
+}
+
+void TabEditor::setShowPositions(bool on) {
+    if (on == showPositions_) return;
+    showPositions_ = on;
+    updateChoices();
+    if (on && choices_.empty())
+        emit hint(c_->selection().size() == 1 ? tr("This note can only be played where it is")
+                                              : tr("Select one note: the other strings it can be played on show in the tab"));
+    else if (on)
+        emit hint(tr("Click a position to move the note there - A or Esc hides them"));
+}
+
+void TabEditor::updateChoices() {
+    choices_.clear();
+    choicesNote_.clear();
+    const TabNote* n = c_->primaryTabNote();
+    if (showPositions_ && n && c_->selection().size() == 1) {
+        const Project& p = c_->project();
+        choicesNote_ = n->id;
+        for (const AlternativePosition& a : alternativesForNote(p.notes, noteIndex(p, n->id), p.instrument,
+                                                                weightsFor(p.settings.fingering, p.settings.targetPosition)))
+            if (!(a.position == n->position)) choices_.push_back({a.position, a.costDelta, a.optimal});
+    }
+    emit positionsChanged();
+}
+
+void TabEditor::choosePosition(const FretPosition& pos) {
+    if (choicesNote_.empty()) return;
+    const std::string id = choicesNote_;
+    c_->edit(tr("Change position"), [&](Project& p) { setPosition(p, id, pos); });
+    emit hint(tr("Now on string %1, fret %2 (locked) - Ctrl+Z puts it back").arg(pos.string).arg(pos.fret));
+}
 
 void TabEditor::setCaret(Tick t, int string) {
     caretTick_ = std::max<Tick>(0, t);
@@ -237,6 +277,10 @@ void TabEditor::legato() {
 
 void TabEditor::escape() {
     digitBuffer_.clear();
+    if (showPositions_) {  // first Esc: only the positions go
+        setShowPositions(false);
+        return;
+    }
     if (!c_->selection().empty()) {
         c_->clearSelection();
     } else if (c_->loopRange()) {
@@ -335,6 +379,7 @@ bool TabEditor::handleKey(QKeyEvent* e) {
         case Qt::Key_N: setTechnique(Technique::Harmonic); return true;
         case Qt::Key_R: toggleLetRing(); return true;
         case Qt::Key_M: toggleMute(); return true;
+        case Qt::Key_A: setShowPositions(!showPositions_); return true;
         default: return false;
     }
 }

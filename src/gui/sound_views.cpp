@@ -1,5 +1,8 @@
 #include "gui/sound_views.h"
 
+#include <QBoxLayout>
+#include <QGuiApplication>
+#include <QLabel>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QWheelEvent>
@@ -10,6 +13,7 @@
 #include <cmath>
 
 #include "gui/motion.h"
+#include "playback/envelope_shape.h"
 #include "gui/theme.h"
 
 namespace fl::ui {
@@ -55,191 +59,197 @@ QFont tiny(double pt, bool bold = false) {
 
 }  // namespace
 
-// ================================================================== EnvelopeView
+// ================================================================== AmpEnvelopeView
 
-EnvelopeView::EnvelopeView(QWidget* parent) : QWidget(parent) {
+namespace {
+constexpr double kStripH = 19.0;      // the value boxes under the picture
+constexpr double kSustainShowS = 0.35; // held at the S level after the decay, before note off
+constexpr double kMaxAS = 2.0, kMaxHS = 2.0, kMinDS = 0.005, kMaxDS = 8.0;
+
+QString msText(double s) {
+    if (s < 0.9995) return QString("%1 ms").arg(std::lround(s * 1000.0));
+    return QString("%1 s").arg(s, 0, 'f', s < 9.95 ? 2 : 1);
+}
+}  // namespace
+
+AmpEnvelopeView::AmpEnvelopeView(QWidget* parent) : QWidget(parent) {
     setMouseTracking(true);
-    setCursor(Qt::PointingHandCursor);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    setToolTip(tr("One note played by the chosen guitar with this tone, on a dB scale. The line traces its "
-                  "envelope: the attack up to its peak, the held part (Sustain) and the fade after note off "
-                  "(Release).\nDrag in a zone to turn its knob; click to hear the note."));
+    setToolTip(tr("The envelope of every note, over one note played with this sound.\n"
+                  "Drag the points: A (fade in), H (hold; Ctrl+drag when it sits on A), D (fall) and S (the level\n"
+                  "it falls to), R (how long the string rings after the note ends).\n"
+                  "The round handles bend the attack and the fall.\n"
+                  "Drag a value below up or down; double-click a point or a value for its default.\n"
+                  "Click the picture to hear the note."));
 }
 
-QRectF EnvelopeView::plotRect() const { return QRectF(rect()).adjusted(1, 1, -1, -1); }
-
-double EnvelopeView::xForTime(double t) const {
-    const QRectF r = plotRect();
-    const double w = r.width();
-    if (t <= kAttackS) return r.left() + 0.22 * w * std::max(t, 0.0) / kAttackS;
-    if (t <= kHeldS) return r.left() + 0.22 * w + 0.48 * w * (t - kAttackS) / (kHeldS - kAttackS);
-    return r.left() + 0.70 * w + 0.30 * w * std::min(1.0, (t - kHeldS) / kReleaseS);
+double AmpEnvelopeView::heldFor(const ToneSettings& t) {
+    const double s = (t.envAttackMs + t.envHoldMs + t.envDecayMs) / 1000.0 + kSustainShowS;
+    return std::clamp(s, 0.8, 8.0);
 }
 
-EnvelopeView::Zone EnvelopeView::zoneAt(double x) const {
-    if (!rect().contains(QPoint(static_cast<int>(x), height() / 2))) return None;
-    if (x < xForTime(kAttackS)) return Attack;
-    if (x < xForTime(kHeldS)) return Sustain;
-    return Release;
-}
-
-std::vector<float> EnvelopeView::columns(int n) const {
-    std::vector<float> out(static_cast<size_t>(std::max(n, 0)), 0.f);
-    if (mono_.empty() || n <= 0) return out;
-    // Time at the left edge of column i (inverse of xForTime on a 0 ... n axis).
-    auto timeAt = [&](double u) {  // u in 0 ... 1
-        if (u <= 0.22) return kAttackS * u / 0.22;
-        if (u <= 0.70) return kAttackS + (kHeldS - kAttackS) * (u - 0.22) / 0.48;
-        return kHeldS + kReleaseS * (u - 0.70) / 0.30;
-    };
-    float peak = 1e-9f;
-    for (float x : mono_) peak = std::max(peak, std::abs(x));
-    for (int i = 0; i < n; ++i) {
-        const auto a = static_cast<size_t>(timeAt(static_cast<double>(i) / n) * rate_);
-        const auto b = std::max(a + 1, static_cast<size_t>(timeAt(static_cast<double>(i + 1) / n) * rate_));
-        float m = 0.f;
-        for (size_t k = a; k < b && k < mono_.size(); ++k) m = std::max(m, std::abs(mono_[k]));
-        // dB scale: an exponential decay is a straight line, so Sustain and Release show as
-        // slopes, and the quiet tail stays visible.
-        const double db = 20.0 * std::log10(std::max(1e-9, static_cast<double>(m / peak)));
-        out[static_cast<size_t>(i)] = static_cast<float>(std::clamp(1.0 - db / kFloorDb, 0.0, 1.0));
-    }
-    return out;
-}
-
-std::array<QPointF, 5> EnvelopeView::fitLine() const {
-    std::array<QPointF, 5> pts{};
-    if (mono_.empty()) return pts;
-    float peakAbs = 1e-9f;
-    for (float x : mono_) peakAbs = std::max(peakAbs, std::abs(x));
-    // Peak level of a window, as 0 ... 1 on the display scale.
-    auto level = [&](double t0, double t1) {
-        const auto a = static_cast<size_t>(std::max(0.0, t0) * rate_);
-        const auto b = std::min(mono_.size(), static_cast<size_t>(std::max(t0, t1) * rate_));
-        float m = 0.f;
-        for (size_t k = a; k < b; ++k) m = std::max(m, std::abs(mono_[k]));
-        const double db = 20.0 * std::log10(std::max(1e-9, static_cast<double>(m / peakAbs)));
-        return std::clamp(1.0 - db / kFloorDb, 0.0, 1.0);
-    };
-    // A straight line (on the dB scale) through the 10 ms peaks in [t0, t1] that are above
-    // the floor: {level at t0, slope per second}.
-    auto fit = [&](double t0, double t1, double* slope) {
-        double st = 0, sl = 0, stt = 0, stl = 0;
-        int n = 0;
-        for (double t = t0; t + 0.01 <= t1; t += 0.01) {
-            const double l = level(t, t + 0.01);
-            if (l <= 0.02) continue;
-            st += t;
-            sl += l;
-            stt += t * t;
-            stl += t * l;
-            ++n;
-        }
-        if (n < 3 || n * stt - st * st <= 0) {
-            *slope = 0;
-            return n ? sl / n : 0.0;
-        }
-        *slope = (n * stl - st * sl) / (n * stt - st * st);
-        return (sl - *slope * st) / n + *slope * t0;
-    };
-    // Onset and attack peak (2 ms windows in the stretched attack zone).
-    double tPeak = 0, lPeak = 0;
-    for (double t = 0; t < kAttackS; t += 0.002) {
-        const double l = level(t, t + 0.002);
-        if (l > lPeak + 1e-9) lPeak = l, tPeak = t + 0.001;
-    }
-    pts[0] = {0.0, 0.0};
-    pts[1] = {tPeak, lPeak};
-    // The held part: a line from the end of the attack zone to note off.
-    double slope = 0;
-    const double l0 = fit(kAttackS + 0.02, kHeldS - 0.02, &slope);
-    const double lA = std::clamp(l0 - slope * 0.02, 0.0, 1.0);
-    const double lH = std::clamp(l0 + slope * (kHeldS - kAttackS - 0.02), 0.0, 1.0);
-    pts[2] = {kAttackS, std::min(lA, lPeak)};
-    pts[3] = {kHeldS, std::min(lH, pts[2].y())};
-    // The release: from note off down to the floor (or the end of the view).
-    double rSlope = 0;
-    fit(kHeldS + 0.01, kHeldS + kReleaseS, &rSlope);
-    double tEnd = kHeldS + kReleaseS, lEnd = 0.0;
-    if (rSlope < -1e-6) {
-        tEnd = kHeldS + pts[3].y() / -rSlope;
-        if (tEnd > kHeldS + kReleaseS) {
-            lEnd = pts[3].y() + rSlope * kReleaseS;
-            tEnd = kHeldS + kReleaseS;
-        }
-    } else {  // gone at once (nothing above the floor after note off)
-        tEnd = kHeldS + 0.01;
-        for (double t = kHeldS; t < kHeldS + kReleaseS; t += 0.005)
-            if (level(t, t + 0.005) <= 0.02) {
-                tEnd = t;
-                break;
-            }
-    }
-    pts[4] = {std::max(tEnd, kHeldS + 0.005), std::clamp(lEnd, 0.0, 1.0)};
-    return pts;
-}
-
-void EnvelopeView::rebuild(bool animate) {
-    const int n = std::max(1, static_cast<int>(plotRect().width()) - 4);
-    std::vector<float> next = columns(n);
-    // The picture now (mid-morph included) is where the new one starts from.
-    std::vector<float> now(next.size(), 0.f);
-    if (from_.size() == next.size() && to_.size() == next.size())
-        for (size_t i = 0; i < now.size(); ++i)
-            now[i] = static_cast<float>(from_[i] + (to_[i] - from_[i]) * morph_);
-    from_ = std::move(now);
-    to_ = std::move(next);
-    // The envelope line morphs with the picture.
-    const std::array<QPointF, 5> nextLine = fitLine();
-    if (hasLine_)
-        for (size_t i = 0; i < line_.size(); ++i) lineFrom_[i] = lineFrom_[i] + (line_[i] - lineFrom_[i]) * morph_;
-    else
-        lineFrom_ = nextLine;
-    line_ = nextLine;
-    hasLine_ = !mono_.empty();
-    const int ms = animate ? motion::duration(220) : 0;
-    if (!anim_) {
-        anim_ = new QVariantAnimation(this);
-        anim_->setEasingCurve(QEasingCurve::OutCubic);
-        anim_->setStartValue(0.0);
-        anim_->setEndValue(1.0);
-        connect(anim_, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) {
-            morph_ = v.toDouble();
-            update();
-        });
-    }
-    anim_->stop();
-    if (ms > 0 && isVisible()) {
-        morph_ = 0.0;
-        anim_->setDuration(ms);
-        anim_->start();
-    } else {
-        morph_ = 1.0;
-    }
+void AmpEnvelopeView::setTone(const ToneSettings& t) {
+    tone_ = t;
+    if (frozenSpan_ <= 0) rebuildColumns();
     update();
 }
 
-void EnvelopeView::setNote(std::vector<float> mono, int rate) {
-    const bool first = mono_.empty();
+void AmpEnvelopeView::setNote(std::vector<float> mono, int rate, double heldS, double releaseAtRender) {
     mono_ = std::move(mono);
     rate_ = rate;
-    rebuild(!first);
-}
-
-void EnvelopeView::setZoneValues(const QString& attack, const QString& sustain, const QString& release) {
-    values_[0] = attack;
-    values_[1] = sustain;
-    values_[2] = release;
+    noteHeldS_ = heldS;
+    releaseAtRender_ = std::max(1e-3, releaseAtRender);
+    // The release as heard: from note off until the note is 40 dB below its level there.
+    measuredReleaseS_ = 0.4;
+    const size_t off = static_cast<size_t>(heldS * rate);
+    if (off + 16 < mono_.size()) {
+        float at = 0.f;
+        for (size_t i = off > static_cast<size_t>(rate / 50) ? off - rate / 50 : 0; i < off; ++i) at = std::max(at, std::abs(mono_[i]));
+        const float floor = at * 0.01f;
+        size_t last = off;
+        for (size_t i = off; i < mono_.size(); ++i)
+            if (std::abs(mono_[i]) > floor) last = i;
+        measuredReleaseS_ = std::clamp(static_cast<double>(last - off) / rate, 0.03, 8.0);
+    }
+    rebuildColumns();
     update();
 }
 
-void EnvelopeView::resizeEvent(QResizeEvent*) {
-    from_.clear();
-    to_.clear();
-    rebuild(false);
+QRectF AmpEnvelopeView::plotRect() const { return QRectF(rect()).adjusted(1, 1, -1, -1 - kStripH); }
+
+double AmpEnvelopeView::releaseS() const {
+    return std::clamp(measuredReleaseS_ * tone_.release / releaseAtRender_, 0.02, 12.0);
 }
 
-void EnvelopeView::paintEvent(QPaintEvent*) {
+double AmpEnvelopeView::spanS() const {
+    if (frozenSpan_ > 0) return frozenSpan_;
+    return std::max(1.0, heldFor(tone_) + releaseS()) * 1.06;
+}
+
+double AmpEnvelopeView::xFor(double t) const {
+    const QRectF r = plotRect().adjusted(8, 0, -8, 0);
+    return r.left() + r.width() * std::max(0.0, t) / spanS();
+}
+
+double AmpEnvelopeView::yFor(double level) const {
+    const QRectF r = plotRect().adjusted(0, 10, 0, -6);
+    return r.bottom() - r.height() * std::clamp(level, 0.0, 1.0);
+}
+
+void AmpEnvelopeView::rebuildColumns() {
+    columns_.clear();
+    if (mono_.empty()) return;
+    const QRectF r = plotRect();
+    const int n = std::max(1, static_cast<int>(r.width()));
+    columns_.assign(static_cast<size_t>(n), 0.f);
+    float peak = 1e-9f;
+    for (float x : mono_) peak = std::max(peak, std::abs(x));
+    const double span = spanS(), x0 = xFor(0.0), x1 = xFor(span);
+    for (int i = 0; i < n; ++i) {
+        const double ta = (r.left() + i - x0) / (x1 - x0) * span, tb = (r.left() + i + 1 - x0) / (x1 - x0) * span;
+        if (tb <= 0) continue;
+        const size_t a = static_cast<size_t>(std::max(0.0, ta) * rate_), b = static_cast<size_t>(tb * rate_) + 1;
+        float m = 0.f;
+        for (size_t k = a; k < b && k < mono_.size(); ++k) m = std::max(m, std::abs(mono_[k]));
+        columns_[static_cast<size_t>(i)] = m / peak;
+    }
+}
+
+QPointF AmpEnvelopeView::pointPos(Part part) const {
+    const double a = tone_.envAttackMs / 1000.0, h = tone_.envHoldMs / 1000.0, d = tone_.envDecayMs / 1000.0;
+    const double held = heldFor(tone_);
+    switch (part) {
+    case A: return {xFor(a), yFor(1.0)};
+    case H: return {xFor(a + h), yFor(1.0)};
+    case D:
+    case S: return {xFor(a + h + d), yFor(tone_.envSustain)};
+    case R: return {xFor(held + releaseS()), yFor(0.0)};
+    case AttackCurve: return {xFor(a / 2), yFor(ampEnvelopeGain(a / 2, held, tone_))};
+    case DecayCurve: return {xFor(a + h + d / 2), yFor(ampEnvelopeGain(a + h + d / 2, held, tone_))};
+    default: return {};
+    }
+}
+
+QRectF AmpEnvelopeView::valueRect(Part part) const {
+    if (part < A || part > R) return {};
+    const QRectF strip(1, height() - kStripH, width() - 2, kStripH - 1);
+    const double w = strip.width() / 5.0;
+    return QRectF(strip.left() + w * part, strip.top(), w, strip.height()).adjusted(1, 2, -1, 0);
+}
+
+AmpEnvelopeView::Part AmpEnvelopeView::partAt(QPointF pos) const {
+    for (int p = A; p <= R; ++p)
+        if (valueRect(static_cast<Part>(p)).contains(pos)) return static_cast<Part>(p);
+    if (!plotRect().contains(pos)) return None;
+    // The nearest point within reach; the points win over the curve handles. With no hold the H
+    // point sits on the A point: A wins, Ctrl+drag pulls the hold out instead.
+    const bool holdFirst = QGuiApplication::keyboardModifiers() & Qt::ControlModifier;
+    Part best = None;
+    double bestD = 9.0;
+    for (Part p : {R, D, holdFirst ? H : A, holdFirst ? A : H, AttackCurve, DecayCurve}) {
+        if (p == AttackCurve && tone_.envAttackMs < 8.0) continue;  // no room for it
+        if (p == DecayCurve && tone_.envSustain > 0.995) continue;   // a flat line: nothing to bend
+        const double dist = QLineF(pos, pointPos(p)).length() + (p >= AttackCurve ? 2.0 : 0.0);
+        if (dist < bestD) {
+            bestD = dist;
+            best = p;
+        }
+    }
+    return best;
+}
+
+double AmpEnvelopeView::position(Part part) const {
+    switch (part) {
+    case A: return std::sqrt(tone_.envAttackMs / (kMaxAS * 1000.0));
+    case H: return std::sqrt(tone_.envHoldMs / (kMaxHS * 1000.0));
+    case D: return std::log(tone_.envDecayMs / (kMinDS * 1000.0)) / std::log(kMaxDS / kMinDS);
+    case S: return tone_.envSustain;
+    case R: return (std::log2(std::max(tone_.release, 1e-3)) + 2.0) / 4.0;
+    default: return 0.0;
+    }
+}
+
+void AmpEnvelopeView::setPosition(Part part, double pos) {
+    pos = std::clamp(pos, 0.0, 1.0);
+    switch (part) {
+    case A: tone_.envAttackMs = pos * pos * kMaxAS * 1000.0; break;
+    case H: tone_.envHoldMs = pos * pos * kMaxHS * 1000.0; break;
+    case D: tone_.envDecayMs = kMinDS * 1000.0 * std::pow(kMaxDS / kMinDS, pos); break;
+    case S: tone_.envSustain = pos; break;
+    case R: tone_.release = std::pow(2.0, pos * 4.0 - 2.0); break;
+    default: break;
+    }
+}
+
+void AmpEnvelopeView::resetPart(Part part) {
+    const ToneSettings d;
+    switch (part) {
+    case A: tone_.envAttackMs = d.envAttackMs; break;
+    case H: tone_.envHoldMs = d.envHoldMs; break;
+    case D: tone_.envDecayMs = d.envDecayMs; tone_.envSustain = d.envSustain; break;
+    case S: tone_.envSustain = d.envSustain; break;
+    case R: tone_.release = d.release; break;
+    case AttackCurve: tone_.envAttackCurve = 0; break;
+    case DecayCurve: tone_.envDecayCurve = 0; break;
+    default: return;
+    }
+    update();
+    emit edited(tone_);
+}
+
+QString AmpEnvelopeView::valueText(Part part) const {
+    switch (part) {
+    case A: return msText(tone_.envAttackMs / 1000.0);
+    case H: return msText(tone_.envHoldMs / 1000.0);
+    case D: return msText(tone_.envDecayMs / 1000.0);
+    case S: return tone_.envSustain >= 0.995 ? QStringLiteral("100 %")
+                                             : QString("%1 dB").arg(20.0 * std::log10(std::max(1e-3, tone_.envSustain)), 0, 'f', 1);
+    case R: return msText(releaseS());
+    default: return {};
+    }
+}
+
+void AmpEnvelopeView::paintEvent(QPaintEvent*) {
     const Palette& c = colors();
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
@@ -249,150 +259,177 @@ void EnvelopeView::paintEvent(QPaintEvent*) {
     QPainterPath clip;
     clip.addRoundedRect(r.adjusted(1, 1, -1, -1), 5, 5);
     p.setClipPath(clip);
-
-    const double xA = xForTime(kAttackS), xS = xForTime(kHeldS);
-    const QRectF zones[3] = {QRectF(r.left(), r.top(), xA - r.left(), r.height()),
-                             QRectF(xA, r.top(), xS - xA, r.height()), QRectF(xS, r.top(), r.right() - xS, r.height())};
-    // The zone under the mouse (or being dragged) lights up.
-    const Zone lit = drag_ != None ? drag_ : hover_;
-    if (lit != None) {
-        p.fillRect(zones[lit], withAlpha(c.accent, drag_ != None ? 0.12 : 0.07));
-    }
-    // Zone borders and the note-off line.
-    p.setPen(QPen(withAlpha(c.borderStrong, 0.9), 1.0, Qt::DashLine));
-    p.drawLine(QPointF(xA, r.top() + 4), QPointF(xA, r.bottom() - 4));
+    // A faint grid: quarter levels and the note-off line.
+    p.setPen(QPen(withAlpha(c.border, 0.7), 1.0));
+    for (double l : {0.25, 0.5, 0.75}) p.drawLine(QPointF(r.left() + 2, yFor(l)), QPointF(r.right() - 2, yFor(l)));
+    const double held = heldFor(tone_), xOff = xFor(held);
     p.setPen(QPen(withAlpha(c.textMuted, 0.55), 1.0, Qt::DashLine));
-    p.drawLine(QPointF(xS, r.top() + 4), QPointF(xS, r.bottom() - 4));
+    p.drawLine(QPointF(xOff, r.top() + 4), QPointF(xOff, r.bottom() - 4));
 
-    // The note: mirrored peaks around the middle line.
-    const double cy = r.center().y() + 4;
-    const double half = r.height() / 2 - 14;
-    p.setPen(QPen(withAlpha(c.border, 0.8), 1.0));
-    p.drawLine(QPointF(r.left() + 2, cy), QPointF(r.right() - 2, cy));
-    if (!to_.empty()) {
-        const size_t n = to_.size();
-        const bool morphing = from_.size() == n;
-        auto amp = [&](size_t i) {
-            const double b = to_[i];
-            return morphing ? from_[i] + (b - from_[i]) * morph_ : b;
-        };
-        QPolygonF top, bottom;
-        for (size_t i = 0; i < n; ++i) {
-            const double x = r.left() + 2 + static_cast<double>(i);
-            const double a = amp(i) * half;
-            top << QPointF(x, cy - a);
-            bottom << QPointF(x, cy + a);
-        }
-        QPainterPath body;
-        body.addPolygon(top);
-        for (auto it = bottom.crbegin(); it != bottom.crend(); ++it) body.lineTo(*it);
-        body.closeSubpath();
-        QLinearGradient g(0, cy - half, 0, cy + half);
-        g.setColorAt(0.0, withAlpha(c.accent, 0.20));
-        g.setColorAt(0.5, withAlpha(c.accent, 0.55));
-        g.setColorAt(1.0, withAlpha(c.accent, 0.20));
+    // The note under the curve (peaks, linear), dim.
+    if (!columns_.empty() && frozenSpan_ <= 0) {
+        QPolygonF poly;
+        poly << QPointF(r.left(), yFor(0));
+        for (size_t i = 0; i < columns_.size(); ++i) poly << QPointF(r.left() + static_cast<double>(i), yFor(columns_[i]));
+        poly << QPointF(r.left() + static_cast<double>(columns_.size()), yFor(0));
         p.setPen(Qt::NoPen);
-        p.setBrush(g);
-        p.drawPath(body);
-        p.setBrush(Qt::NoBrush);
-        p.setPen(QPen(withAlpha(c.accent, 0.75), 1.0));
-        p.drawPolyline(top);
-        p.setPen(QPen(withAlpha(c.accent, 0.45), 1.0));
-        p.drawPolyline(bottom);
-        // The clean envelope line over the sound: attack up to its peak, down to the held
-        // level, the held part, and the release after note off.
-        if (hasLine_) {
-            QPolygonF line, mirror;
-            for (size_t i = 0; i < line_.size(); ++i) {
-                const QPointF q = lineFrom_[i] + (line_[i] - lineFrom_[i]) * morph_;
-                const double x = xForTime(q.x()), a = std::clamp(q.y(), 0.0, 1.0) * half;
-                line << QPointF(x, cy - a);
-                mirror << QPointF(x, cy + a);
-            }
-            p.setPen(QPen(withAlpha(c.text, 0.35), 1.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            p.drawPolyline(mirror);
-            QPen pen(c.text, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-            p.setPen(pen);
-            p.drawPolyline(line);
-            // Knee points: the zone being adjusted lights its points.
-            for (int i = 1; i < static_cast<int>(line.size()); ++i) {
-                const Zone owner = i <= 2 ? Attack : i == 3 ? Sustain : Release;
-                const bool on = owner == lit;
-                p.setPen(QPen(c.text, 1.2));
-                p.setBrush(on ? c.accent : c.window);
-                p.drawEllipse(line[i], on ? 3.4 : 2.6, on ? 3.4 : 2.6);
-            }
+        p.setBrush(withAlpha(c.accent, 0.16));
+        p.drawPolygon(poly);
+    }
+
+    // The envelope: A, H, D to S, held to note off, then the release.
+    QPolygonF line;
+    const double relS = releaseS();
+    const int steps = 160;
+    for (int i = 0; i <= steps; ++i) {
+        const double t = held * i / steps;
+        line << QPointF(xFor(t), yFor(ampEnvelopeGain(t, held, tone_)));
+    }
+    const double atOff = ampEnvelopeGain(held, held, tone_);
+    for (int i = 1; i <= 40; ++i) {
+        const double u = i / 40.0;
+        const double fall = (std::exp(-5.0 * u) - std::exp(-5.0)) / (1.0 - std::exp(-5.0));
+        line << QPointF(xFor(held + relS * u), yFor(atOff * fall));
+    }
+    QPolygonF fill = line;
+    fill << QPointF(line.back().x(), yFor(0)) << QPointF(xFor(0), yFor(0));
+    QLinearGradient g(0, yFor(1), 0, yFor(0));
+    g.setColorAt(0.0, withAlpha(c.accent, 0.30));
+    g.setColorAt(1.0, withAlpha(c.accent, 0.04));
+    p.setPen(Qt::NoPen);
+    p.setBrush(g);
+    p.drawPolygon(fill);
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(c.accent, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.drawPolyline(line);
+
+    // Points (filled) and curve handles (rings).
+    const Part lit = drag_ != None ? drag_ : hover_;
+    for (Part part : {AttackCurve, DecayCurve, A, H, D, R}) {
+        if (part == AttackCurve && tone_.envAttackMs < 8.0) continue;
+        if (part == DecayCurve && tone_.envSustain > 0.995) continue;
+        const QPointF q = pointPos(part);
+        const bool on = part == lit || (part == D && lit == S);
+        if (part >= AttackCurve) {
+            p.setPen(QPen(on ? c.accent : withAlpha(c.text, 0.7), 1.3));
+            p.setBrush(c.window);
+            p.drawEllipse(q, on ? 3.6 : 2.8, on ? 3.6 : 2.8);
+        } else {
+            p.setPen(QPen(c.text, 1.2));
+            p.setBrush(on ? c.accent : c.text);
+            p.drawEllipse(q, on ? 4.2 : 3.3, on ? 4.2 : 3.3);
         }
-    } else {
+    }
+    if (mono_.empty()) {
         p.setPen(c.textFaint);
         p.setFont(tiny(7.5));
-        p.drawText(r, Qt::AlignCenter, tr("Rendering…"));
+        p.drawText(r.adjusted(0, 0, -8, -4), Qt::AlignRight | Qt::AlignBottom, tr("Rendering…"));
     }
-
-    // Labels: zone names on top, values at the bottom.
-    static const char* names[3] = {QT_TR_NOOP("ATTACK"), QT_TR_NOOP("SUSTAIN"), QT_TR_NOOP("RELEASE")};
-    for (int z = 0; z < 3; ++z) {
-        const QRectF zr = zones[z].adjusted(6, 4, -4, -4);
-        p.setFont(tiny(6.6, true));
-        p.setPen(z == lit ? c.accent : c.textMuted);
-        p.drawText(zr, Qt::AlignLeft | Qt::AlignTop, tr(names[z]));
-        p.setFont(tiny(7.4));
-        p.setPen(z == lit ? c.text : c.textMuted);
-        p.drawText(zr, Qt::AlignLeft | Qt::AlignBottom, values_[z]);
-    }
-    // Note off.
-    p.setFont(tiny(6.4));
-    p.setPen(c.textFaint);
-    const QString off = tr("note off");
-    const QFontMetricsF fm(p.font());
-    p.drawText(QPointF(xS - fm.horizontalAdvance(off) - 3, r.bottom() - 5), off);
     // Play hint in the corner.
     const QPointF tip(r.right() - 10, r.top() + 9);
     QPolygonF tri({tip + QPointF(-4, -4.5), tip + QPointF(4, 0), tip + QPointF(-4, 4.5)});
     p.setPen(Qt::NoPen);
-    p.setBrush(hover_ != None ? c.accent : withAlpha(c.textMuted, 0.7));
+    p.setBrush(underMouse() && hover_ == None ? c.accent : withAlpha(c.textMuted, 0.7));
     p.drawPolygon(tri);
     p.restore();
+
+    // The values: A H D S R, each a small box to drag.
+    static const char* names[5] = {"A", "H", "D", "S", "R"};
+    for (int i = A; i <= R; ++i) {
+        const QRectF vr = valueRect(static_cast<Part>(i));
+        const bool on = lit == i || (i == D && lit == DecayCurve) || (i == A && lit == AttackCurve);
+        p.setPen(QPen(on ? c.accent : c.border, 1.0));
+        p.setBrush(on ? withAlpha(c.accent, 0.10) : withAlpha(c.surface, 0.6));
+        p.drawRoundedRect(vr.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3);
+        p.setFont(tiny(6.6, true));
+        p.setPen(on ? c.accent : c.textMuted);
+        p.drawText(vr.adjusted(4, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter, QString::fromLatin1(names[i]));
+        p.setFont(tiny(7.2));
+        p.setPen(on ? c.text : c.textMuted);
+        p.drawText(vr.adjusted(0, 0, -4, 0), Qt::AlignRight | Qt::AlignVCenter, valueText(static_cast<Part>(i)));
+    }
 }
 
-void EnvelopeView::mousePressEvent(QMouseEvent* e) {
+void AmpEnvelopeView::mousePressEvent(QMouseEvent* e) {
     if (e->button() != Qt::LeftButton) return;
-    drag_ = zoneAt(e->position().x());
-    press_ = last_ = e->position().toPoint();
+    press_ = last_ = e->position();
     moved_ = false;
+    drag_ = partAt(e->position());
+    dragValue_ = drag_ != None && valueRect(drag_).contains(e->position());
+    if (drag_ != None) frozenSpan_ = spanS();  // the picture holds still under the mouse
     update();
 }
 
-void EnvelopeView::mouseMoveEvent(QMouseEvent* e) {
-    const QPoint pos = e->position().toPoint();
+void AmpEnvelopeView::mouseMoveEvent(QMouseEvent* e) {
+    const QPointF pos = e->position();
     if (drag_ == None) {
-        const Zone z = zoneAt(pos.x());
-        if (z != hover_) {
-            hover_ = z;
-            update();
+        const Part p = partAt(pos);
+        if (p != hover_) {
+            hover_ = p;
+            setCursor(p == None ? (plotRect().contains(pos) ? Qt::PointingHandCursor : Qt::ArrowCursor)
+                      : p >= A && valueRect(p).contains(pos) ? Qt::SizeVerCursor
+                      : p >= AttackCurve || p == S         ? Qt::SizeVerCursor
+                      : p == D                             ? Qt::SizeAllCursor
+                                                           : Qt::SizeHorCursor);
         }
+        update();
         return;
     }
-    if (!moved_ && (pos - press_).manhattanLength() < 4) return;
-    if (!moved_) setCursor(Qt::SizeAllCursor);
+    if (!moved_ && (pos - press_).manhattanLength() < 3) return;
     moved_ = true;
-    const QPoint d = pos - last_;
+    const QPointF d = pos - last_;
     last_ = pos;
-    const double speed = (e->modifiers() & Qt::ShiftModifier) ? 0.2 : 1.0;
-    emit zoneDragged(drag_, (d.x() - d.y()) / 200.0 * speed);
+    const double fine = (e->modifiers() & Qt::ShiftModifier) ? 0.2 : 1.0;
+    if (dragValue_) {
+        setPosition(drag_, position(drag_) - d.y() / 140.0 * fine);
+    } else {
+        const QRectF r = plotRect().adjusted(8, 0, -8, 0);
+        const double t = std::max(0.0, (pos.x() - r.left()) / r.width() * spanS());
+        const double a = tone_.envAttackMs / 1000.0, h = tone_.envHoldMs / 1000.0;
+        switch (drag_) {
+        case A: tone_.envAttackMs = std::clamp(t, 0.0, kMaxAS) * 1000.0; break;
+        case H: tone_.envHoldMs = std::clamp(t - a, 0.0, kMaxHS) * 1000.0; break;
+        case D: {
+            tone_.envDecayMs = std::clamp(t - a - h, kMinDS, kMaxDS) * 1000.0;
+            const QRectF lv = plotRect().adjusted(0, 10, 0, -6);
+            tone_.envSustain = std::clamp((lv.bottom() - pos.y()) / lv.height(), 0.0, 1.0);
+            break;
+        }
+        case R: {
+            const double want = std::max(0.02, t - heldFor(tone_));
+            tone_.release = std::clamp(tone_.release * want / releaseS(), 0.25, 4.0);
+            break;
+        }
+        case AttackCurve: tone_.envAttackCurve = std::clamp(tone_.envAttackCurve - d.y() / 50.0 * fine, -1.0, 1.0); break;
+        case DecayCurve: tone_.envDecayCurve = std::clamp(tone_.envDecayCurve + d.y() / 50.0 * fine, -1.0, 1.0); break;
+        default: break;
+        }
+    }
+    update();
+    emit edited(tone_);
 }
 
-void EnvelopeView::mouseReleaseEvent(QMouseEvent* e) {
+void AmpEnvelopeView::mouseReleaseEvent(QMouseEvent* e) {
     if (e->button() != Qt::LeftButton) return;
-    const bool click = drag_ != None && !moved_;
+    const bool click = !moved_ && drag_ == None && plotRect().contains(e->position());
     drag_ = None;
     moved_ = false;
-    setCursor(Qt::PointingHandCursor);
+    frozenSpan_ = 0.0;  // fit the picture to the new envelope
+    rebuildColumns();
     update();
     if (click) emit auditionRequested();
 }
 
-void EnvelopeView::leaveEvent(QEvent*) {
+void AmpEnvelopeView::mouseDoubleClickEvent(QMouseEvent* e) {
+    if (e->button() != Qt::LeftButton) return;
+    const Part p = partAt(e->position());
+    if (p == None) return;
+    resetPart(p);
+    frozenSpan_ = 0.0;
+    rebuildColumns();
+}
+
+void AmpEnvelopeView::leaveEvent(QEvent*) {
     hover_ = None;
     update();
 }
@@ -637,22 +674,58 @@ void PowerButton::paintEvent(QPaintEvent*) {
 
 // ================================================================== ReverbModule
 
-ReverbModule::ReverbModule(QWidget* parent) : QFrame(parent) { setObjectName("pluginModule"); }
+PluginModule::PluginModule(Kind kind, QWidget* parent) : QFrame(parent), kind_(kind) { setObjectName("pluginModule"); }
 
-void ReverbModule::paintEvent(QPaintEvent*) {
+double PluginModule::shade(Kind k) {
+    // Neutral steps, alternating down the panel: Mix darkest (a console strip), Guitar lightest.
+    switch (k) {
+        case Kind::Mix: return -0.045;
+        case Kind::Guitar: return 0.03;
+        case Kind::Effects: return -0.02;
+        case Kind::Reverb: return 0.01;
+    }
+    return 0.0;
+}
+
+QHBoxLayout* PluginModule::addHeader(QBoxLayout* into, const QString& title, const QString& sub, QWidget* lead) {
+    auto* head = new QHBoxLayout;
+    head->setSpacing(6);
+    if (lead) head->addWidget(lead);
+    auto* titles = new QVBoxLayout;
+    titles->setSpacing(0);
+    auto* tl = new QLabel(title.toUpper());
+    tl->setObjectName("pluginTitle");
+    titles->addWidget(tl);
+    if (!sub.isEmpty()) {
+        auto* sl = new QLabel(sub);
+        sl->setObjectName("pluginSub");
+        titles->addWidget(sl);
+    }
+    head->addLayout(titles);
+    head->addStretch(1);
+    into->addLayout(head);
+    return head;
+}
+
+void PluginModule::paintEvent(QPaintEvent*) {
     const Palette& c = colors();
+    // Lighter steps blend toward the text colour, darker toward the window: no hue of their own.
+    const double step = shade(kind_);
+    const QColor toward = step > 0 ? (c.dark ? c.text : QColor(255, 255, 255)) : (c.dark ? c.window : c.borderStrong);
+    const double a = std::abs(step);
+    auto face = [&](const QColor& base) { return blend(base, toward, a); };
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
     const QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-    // Brushed faceplate: a vertical gradient with a lit top edge.
+    // Brushed faceplate: a vertical gradient in the group's shade with a lit top edge.
     QLinearGradient g(r.topLeft(), r.bottomLeft());
     if (c.dark) {
-        g.setColorAt(0.0, blend(c.raised, c.text, 0.05));
-        g.setColorAt(0.12, c.raised);
-        g.setColorAt(1.0, blend(c.surface, c.window, 0.4));
+        g.setColorAt(0.0, face(blend(c.raised, c.text, 0.05)));
+        g.setColorAt(0.12, face(c.raised));
+        g.setColorAt(1.0, face(blend(c.surface, c.window, 0.4)));
     } else {
-        g.setColorAt(0.0, QColor(255, 255, 255));
-        g.setColorAt(1.0, blend(c.surface, c.panel, 0.7));
+        g.setColorAt(0.0, face(QColor(255, 255, 255)));
+        g.setColorAt(1.0, face(blend(c.surface, c.panel, 0.7)));
     }
     p.setPen(QPen(c.borderStrong, 1.0));
     p.setBrush(g);

@@ -8,6 +8,7 @@
 #include <QScrollBar>
 #include <QSettings>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
@@ -15,6 +16,7 @@
 
 #include "gui/controller.h"
 #include "gui/icons.h"
+#include "gui/inspector.h"
 #include "gui/motion.h"
 #include "gui/page_view.h"
 #include "gui/piano_roll.h"
@@ -24,6 +26,19 @@
 #include "gui/timeline.h"
 
 namespace fl::ui {
+
+namespace {
+
+// The page's scroll area. When the page (which has the focus) is hidden by a switch to another
+// view, Qt moves the focus on and QScrollArea then scrolls to show the focused widget: the whole
+// page, which centres it and moved the page every time you came back. The focus moves, the page
+// stays where it was.
+class PageScrollArea : public QScrollArea {
+protected:
+    bool focusNextPrevChild(bool next) override { return QWidget::focusNextPrevChild(next); }
+};
+
+}  // namespace
 
 TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWidget(parent), c_(c), timeline_(timeline) {
     editor_ = new TabEditor(c_, this);
@@ -40,7 +55,7 @@ TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWid
     stack_ = new QStackedWidget;
     tab_ = new TabView(c_, timeline, editor_);
     page_ = new PageView(c_, editor_);
-    pageScroll_ = new QScrollArea;
+    pageScroll_ = new PageScrollArea;
     pageScroll_->setWidget(page_);
     pageScroll_->setWidgetResizable(false);
     pageScroll_->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
@@ -52,6 +67,9 @@ TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWid
     stack_->addWidget(pageScroll_);
     stack_->addWidget(roll_);
     v->addWidget(stack_, 1);
+    // The selected note on one line under every view (it replaced the side panel's Note box).
+    noteBar_ = new Inspector(c_, editor_);
+    v->addWidget(noteBar_);
 
     // ---- view switch
     auto* group = new QActionGroup(this);
@@ -80,6 +98,7 @@ TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWid
     connect(paperAct_, &QAction::toggled, this, [this](bool on) {
         tab_->setPaper(on);
         page_->setPaper(on);
+        setPagePaper(on);
         QSettings().setValue("editor/paper", on);
     });
 
@@ -185,7 +204,7 @@ TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWid
     expandAct_ = bar_->addAction(tr("Expand editor"));
     setIcon(expandAct_, "expand");
     expandAct_->setCheckable(true);
-    expandAct_->setToolTip(tr("Expand the editor over the waveform's height (F7); click again to restore"));
+    expandAct_->setToolTip(tr("Expand the editor over the waveform's height (F7); click again to restore.\nWith no recording the lanes are hidden completely: only the transport bar stays."));
     connect(expandAct_, &QAction::toggled, this, &TabPane::expandToggled);
     bar_->addSeparator();
 
@@ -242,6 +261,7 @@ TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWid
     paperAct_->setChecked(paper);
     tab_->setPaper(paper);
     page_->setPaper(paper);
+    setPagePaper(paper);
     snap_->setCurrentIndex(s.value("pianoRoll/snap", 0).toInt());
     setView(static_cast<View>(s.value("editor/view", s.value("editor/page", false).toBool() ? 1 : 0).toInt()));
     updateActions();
@@ -252,6 +272,14 @@ bool TabPane::pageMode() const { return stack_->currentIndex() == 1; }
 void TabPane::setPageMode(bool page) { setView(page ? PageMode : TimelineView); }
 
 TabPane::View TabPane::view() const { return static_cast<View>(stack_->currentIndex()); }
+
+void TabPane::setPagePaper(bool paper) {
+    pageScroll_->setProperty("paper", paper);
+    for (QWidget* w : {static_cast<QWidget*>(pageScroll_), pageScroll_->viewport()}) {
+        w->style()->unpolish(w);
+        w->style()->polish(w);
+    }
+}
 
 void TabPane::setView(View v) {
     if (v < TimelineView || v > PianoRoll) v = TimelineView;
@@ -270,6 +298,7 @@ void TabPane::setView(View v) {
     rowsShorterAct_->setVisible(v == PianoRoll);
     rowsTallerAct_->setVisible(v == PianoRoll);
     laneAct_->setVisible(v == PianoRoll);
+    noteBar_->setPositionsAvailable(v != PianoRoll);
     QSettings().setValue("editor/view", static_cast<int>(v));
     if (page && fitPending_) {
         fitPending_ = false;
@@ -279,7 +308,7 @@ void TabPane::setView(View v) {
     focusEditor();
     // Usage hint in the status bar (keeps the toolbar free for the tools).
     emit hint(v == PianoRoll ? tr("Click to add a note, drag to move it, Ctrl+drag to select several, Shift+drag to "
-                                  "copy - the tab finds the string and fret")
+                                  "draw a longer note or copy one - the tab finds the string and fret")
                              : tr("Click a string and type a fret number - Esc clears the selection"));
     emit pageModeChanged(page);
 }

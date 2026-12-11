@@ -69,15 +69,17 @@ double maxBpm(const TempoMap& t) {
     return m == 0 ? t.averageBpm() : m;
 }
 
-// A titled card (rounded frame) holding one section of a panel; returns its body layout.
-QVBoxLayout* addCard(QVBoxLayout* parent, const QString& title) {
-    auto* card = new QFrame;
-    card->setObjectName("card");
-    auto* v = new QVBoxLayout(card);
-    v->setContentsMargins(12, 10, 12, 12);
+// A settings page (the body of a project bar popup) with its title; returns its body layout.
+// The page is a child of `owner` (hidden) until the project bar puts it in its popup.
+QVBoxLayout* addPage(QWidget* owner, QWidget*& page, const QString& title) {
+    page = new QWidget(owner);
+    page->setObjectName("settingsPage");
+    page->hide();
+    auto* v = new QVBoxLayout(page);
+    v->setContentsMargins(14, 12, 14, 14);
     v->setSpacing(8);
     v->addWidget(section(title));
-    parent->addWidget(card);
+    page->setMinimumWidth(300);
     return v;
 }
 
@@ -94,11 +96,8 @@ void compact(QComboBox* c, int chars = 8) {
 // ------------------------------------------------------------------ ProjectPanel
 
 ProjectPanel::ProjectPanel(Controller* c, QWidget* parent) : QWidget(parent), c_(c) {
-    auto* v = new QVBoxLayout(this);
-    v->setContentsMargins(10, 10, 10, 10);
-    v->setSpacing(10);
-
-    QVBoxLayout* card = addCard(v, tr("Project"));
+    hide();  // only its pages are shown, in the project bar's popups
+    QVBoxLayout* card = addPage(this, pages_[ProjectPage], tr("Project"));
     title_ = new QLineEdit;
     title_->setPlaceholderText(tr("Song title"));
     connect(title_, &QLineEdit::editingFinished, this, [this] { c_->setTitle(title_->text()); });
@@ -109,7 +108,7 @@ ProjectPanel::ProjectPanel(Controller* c, QWidget* parent) : QWidget(parent), c_
     file_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     card->addWidget(file_);
 
-    card = addCard(v, tr("Transcription"));
+    card = addPage(this, pages_[TranscriptionPage], tr("Transcription"));
     auto* f2 = form();
     mode_ = new QComboBox;
     compact(mode_, 10);
@@ -239,7 +238,7 @@ ProjectPanel::ProjectPanel(Controller* c, QWidget* parent) : QWidget(parent), c_
     analysisInfo_ = muted();
     card->addWidget(analysisInfo_);
 
-    card = addCard(v, tr("Tuning & capo"));
+    card = addPage(this, pages_[TuningPage], tr("Tuning & capo"));
     instrumentHint_ = muted();
     instrumentHint_->setWordWrap(true);
     card->addWidget(instrumentHint_);
@@ -275,10 +274,10 @@ ProjectPanel::ProjectPanel(Controller* c, QWidget* parent) : QWidget(parent), c_
     connect(detect_, &QPushButton::clicked, this, &ProjectPanel::detectInstrument);
     card->addWidget(detect_);
 
-    // Tempo, grid and fingering: set once per song, so they live here in the recipe.
-    v->addWidget(new TempoPanel(c_, this, true));
+    // Tempo, grid and fingering: their own pages (TempoPanel).
+    tempoPanel_ = new TempoPanel(c_, this);
 
-    card = addCard(v, tr("Note confidence"));
+    card = addPage(this, pages_[ConfidencePage], tr("Note confidence"));
     auto* legend = muted();
     legend->setTextFormat(Qt::RichText);
     legend->setText(tr("Detected notes are coloured by how sure the analysis is: "
@@ -311,7 +310,6 @@ ProjectPanel::ProjectPanel(Controller* c, QWidget* parent) : QWidget(parent), c_
         c_->edit(tr("Delete hidden notes"), [](Project& p) { deleteHiddenNotes(p); });
     });
     card->addWidget(deleteHidden_);
-    v->addStretch(1);
 
     connect(c_, &Controller::projectChanged, this, &ProjectPanel::refresh);
     connect(c_, &Controller::audioChanged, this, &ProjectPanel::refresh);
@@ -406,11 +404,9 @@ void ProjectPanel::applyConfidence() {
 
 // ------------------------------------------------------------------ TempoPanel
 
-TempoPanel::TempoPanel(Controller* c, QWidget* parent, bool embedded) : QWidget(parent), c_(c) {
-    auto* v = new QVBoxLayout(this);
-    v->setContentsMargins(embedded ? 0 : 10, embedded ? 0 : 10, embedded ? 0 : 10, embedded ? 0 : 10);
-    v->setSpacing(10);
-    QVBoxLayout* card = addCard(v, tr("Tempo & grid"));
+TempoPanel::TempoPanel(Controller* c, QWidget* parent) : QWidget(parent), c_(c) {
+    hide();  // only its pages are shown
+    QVBoxLayout* card = addPage(this, tempoPage_, tr("Tempo & grid"));
     auto* f = form();
     bpm_ = new QDoubleSpinBox;
     bpm_->setRange(20, 400);
@@ -536,7 +532,7 @@ TempoPanel::TempoPanel(Controller* c, QWidget* parent, bool embedded) : QWidget(
     beatRow->addWidget(downbeat, 2);
     card->addLayout(beatRow);
 
-    card = addCard(v, tr("Fingering"));
+    card = addPage(this, fingeringPage_, tr("Fingering"));
     auto* f2 = form();
     preset_ = new QComboBox;
     compact(preset_, 10);
@@ -574,7 +570,6 @@ TempoPanel::TempoPanel(Controller* c, QWidget* parent, bool embedded) : QWidget(
         c_->edit(tr("Unlock all"), [&](Project& p) { setLocked(p, all, false); });
     });
     card->addWidget(unlock);
-    if (!embedded) v->addStretch(1);  // cards keep their height; spare room goes below them
 
     connect(c_, &Controller::projectChanged, this, &TempoPanel::refresh);
     refresh();

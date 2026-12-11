@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "app/editing.h"
 #include "core/notes.h"
@@ -45,6 +46,15 @@ public:
     void fitWidth(int viewportWidth);
     void relayout();  // after the page layout settings changed
     void setFollowPlayhead(bool on) { follow_ = on; }
+    // The shown positions of the selected note (TabEditor::showPositions), in widget
+    // coordinates: a fret number on each other string it can be played on.
+    struct PositionBox {
+        QRectF rect;
+        FretPosition position;
+        double cost = 0.0;
+        bool easiest = false;
+    };
+    std::vector<PositionBox> positionBoxes() const;
     QSize sizeHint() const override;
 
 signals:
@@ -74,6 +84,9 @@ private:
     std::optional<std::pair<Tick, int>> caretAt(QPointF pos) const;
     bool playheadHit(QPointF pos) const;
     QRectF noteRectWidget(size_t box) const;
+    int noteBoxOf(const std::string& id) const;  // the box a note is drawn in, or -1
+    int positionAt(QPointF pos) const;           // index into positionBoxes(), or -1
+    void paintPositions(QPainter& p, const QColor& paper);
     void rebuild();
     void showTick(Tick t);
 
@@ -94,6 +107,7 @@ private:
     IdSet rubberBase_;        // the selection when a Ctrl/Shift rectangle started
     std::string toggleNote_;  // Ctrl+press on a note: toggled on release unless a rectangle is dragged
     std::optional<std::pair<Tick, int>> hover_;  // where a click would put the caret
+    int hoverPosition_ = -1;
 };
 
 }  // namespace fl::ui

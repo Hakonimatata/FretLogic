@@ -296,22 +296,6 @@ TransportBar::TransportBar(Controller* c, QWidget* parent) : QFrame(parent), c_(
     h->addWidget(speed_);
     h->addWidget(vline());
 
-    // Timeline audio: import into the timeline, split clips, analyse what is selected.
-    auto* import = toolButton("import", tr("Import audio into the timeline (Ctrl+I) — a new lane when there is audio "
-                                           "already.\nThen analyse all of it, a clip, a lane or a section you cut out."));
-    connect(import, &QToolButton::clicked, this, &TransportBar::importRequested);
-    h->addWidget(import);
-    split_ = toolButton("scissors", tr("Split the clips under the playhead (S in the waveform).\n"
-                                       "Only the selected lane, when one is selected."));
-    connect(split_, &QToolButton::clicked, c_, [this] { c_->splitClips(); });
-    h->addWidget(split_);
-    analyze_ = toolButton("analyze", QString());
-    analyze_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    analyze_->setObjectName("analyzeScope");
-    connect(analyze_, &QToolButton::clicked, c_, [this] { c_->analyzeSelection(); });
-    makeCompactable(analyze_);
-    h->addWidget(analyze_);
-
     h->addStretch(1);
 
     connect(c_, &Controller::playStateChanged, this, &TransportBar::refresh);
@@ -375,18 +359,9 @@ void TransportBar::updateLoading() {
                                         : tr("%1\nPlay now plays what is ready; the rest joins when loaded").arg(what));
 }
 
-void TransportBar::addWindowButtons(QAction* leftPanel, QAction* rightPanel, const QList<QAction*>& playback,
-                                    const QList<QWidget*>& trailing) {
+void TransportBar::addPlaybackButtons(const QList<QAction*>& actions) {
     int at = layout_->indexOf(return_) + 1;
-    for (QAction* a : playback) layout_->insertWidget(at++, actionButton(a));
-    layout_->insertWidget(0, actionButton(leftPanel));
-    layout_->insertWidget(1, vline());
-    for (QWidget* w : trailing) {
-        layout_->addWidget(w);
-        if (auto* b = qobject_cast<QToolButton*>(w); b && b->toolButtonStyle() == Qt::ToolButtonTextBesideIcon) makeCompactable(b);
-    }
-    layout_->addWidget(vline());
-    layout_->addWidget(actionButton(rightPanel));
+    for (QAction* a : actions) layout_->insertWidget(at++, actionButton(a));
 }
 
 void TransportBar::makeCompactable(QToolButton* b) {
@@ -451,14 +426,7 @@ void TransportBar::refresh() {
     }
     modes_[3]->setToolTip(ab ? (c_->abHearingTab() ? tr("A/B: hearing the tab now (Ctrl+4)") : tr("A/B: hearing the recording now (Ctrl+4)"))
                              : tr("Alternate between recording and tab on every loop pass, or every 2 bars (Ctrl+4)"));
-    const bool has = c_->hasAudio();
-    split_->setEnabled(has);
-    analyze_->setEnabled(has && !c_->analysisRunning());
-    analyze_->setText(c_->selectionScopeText());
     updateCompact();
-    analyze_->setToolTip(tr("%1 — select a clip or a lane (click its name at the left), or right-drag a loop range\n"
-                            "to analyse only that. Nothing selected: the whole recording.")
-                             .arg(c_->selectionScopeText()));
     const auto& p = c_->project();
     tempo_->setText(QString("♩ = %1  %2").arg(p.tempoMap.averageBpm(), 0, 'f', 1).arg(QString::fromStdString(p.tempoMap.timeSignature().toString())));
 }

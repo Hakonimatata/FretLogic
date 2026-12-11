@@ -3,27 +3,33 @@
 #include <algorithm>
 #include <cmath>
 
+#include "playback/envelope_shape.h"
 #include "playback/karplus.h"
 
 namespace fl {
 
 namespace {
 
-// Scales another voice's output.
+// Scales another voice's output and shapes every note with the amplitude envelope
+// (envelope_shape.h: applyAmpEnvelope).
 class LevelledVoice : public GuitarVoice {
 public:
-    LevelledVoice(std::unique_ptr<GuitarVoice> inner, double gain) : inner_(std::move(inner)), gain_(gain) {}
+    LevelledVoice(std::unique_ptr<GuitarVoice> inner, double gain, const ToneSettings& tone)
+        : inner_(std::move(inner)), gain_(gain), tone_(tone) {}
     int sampleRate() const override { return inner_->sampleRate(); }
     std::string name() const override { return inner_->name(); }
     std::vector<float> renderNote(const PerformanceNote& note, int stringCount) const override {
         std::vector<float> out = inner_->renderNote(note, stringCount);
-        for (float& v : out) v = static_cast<float>(v * gain_);
+        if (gain_ != 1.0)
+            for (float& v : out) v = static_cast<float>(v * gain_);
+        applyAmpEnvelope(out, inner_->sampleRate(), note.durationS, tone_);
         return out;
     }
 
 private:
     std::unique_ptr<GuitarVoice> inner_;
     double gain_;
+    ToneSettings tone_;
 };
 
 struct Biquad {
@@ -74,14 +80,23 @@ std::vector<double> kWeighted(const std::vector<float>& in, double sr) {
 
 }  // namespace
 
-std::vector<VoiceEntry> voiceCatalog(bool withSampled) {
+std::vector<VoiceEntry> voiceCatalog(bool withSampled, bool withIchiyanagi) {
     // levelDb: measured with voiceLoudnessDb() so every voice reads about -22 dB on the
     // reference phrase at default tone (re-measure when a voice changes).
     std::vector<VoiceEntry> out;
     if (withSampled) {
         // General MIDI programs (0-based): 24 nylon, 25 steel, 26 jazz, 27 clean electric.
-        out.push_back({"Acoustic steel (sampled)", -1, 0, 25, 0.9});
+        out.push_back({"Acoustic steel (sampled)", -1, 0, 25, -1.6});
+        out.push_back({"12-string acoustic (sampled)", -1, 8, 25, 0.9});  // GS variation bank 8
         out.push_back({"Classical nylon (sampled)", -1, 0, 24, -4.1});
+    }
+    if (withIchiyanagi) {
+        // A real classical guitar (one player, one microphone): bank 0 its natural tone,
+        // bank 8 the brighter "Cl.Guitar2" edit.
+        out.push_back({"Classical nylon (Ichiyanagi)", -1, 0, 24, -8.1, kIchiyanagiFont});
+        out.push_back({"Classical nylon, bright (Ichiyanagi)", -1, 8, 24, -8.0, kIchiyanagiFont});
+    }
+    if (withSampled) {
         out.push_back({"Clean electric (sampled)", -1, 0, 27, -3.4});
         out.push_back({"Jazz electric (sampled)", -1, 0, 26, -5.0});
     }
@@ -106,8 +121,8 @@ std::unique_ptr<GuitarVoice> makeVoice(const VoiceEntry& entry, const std::share
         if (!preset || preset->zones.empty()) return nullptr;
         voice = std::make_unique<SampledGuitar>(font, preset, entry.name, sampleRate, seed, tone);
     }
-    if (entry.levelDb == 0.0) return voice;
-    return std::make_unique<LevelledVoice>(std::move(voice), std::pow(10.0, entry.levelDb / 20.0));
+    if (entry.levelDb == 0.0 && !tone.envelopeActive()) return voice;
+    return std::make_unique<LevelledVoice>(std::move(voice), std::pow(10.0, entry.levelDb / 20.0), tone);
 }
 
 std::vector<PerformanceNote> loudnessReferencePhrase() {

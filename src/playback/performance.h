@@ -27,6 +27,7 @@ struct PerformanceNote {
     Articulation articulation = Articulation::Normal;
     double detuneCents = 0.0;  // tuning offset of this pluck (humanize.h)
     std::string sourceId;
+    bool operator==(const PerformanceNote&) const = default;
 };
 
 class GuitarVoice {
@@ -47,8 +48,9 @@ std::vector<PerformanceNote> tabToPerformance(const std::vector<TabNote>& notes,
 // A string sounds one note at a time: a new note on a string ends the previous one.
 std::vector<PerformanceNote> applyStringChoking(std::vector<PerformanceNote> notes);
 
-// Mono buffer at voice.sampleRate(). totalDurationS extends the buffer if larger.
+// Mono buffer at voice.sampleRate(). totalDurationS extends the buffer if larger. The buffer starts
+// at `originS` in the song (the notes keep their own times, so each pluck sounds as in a full render).
 std::vector<float> renderPerformance(const std::vector<PerformanceNote>& notes, const GuitarVoice& voice,
-                                     int stringCount, double totalDurationS = 0.0);
+                                     int stringCount, double totalDurationS = 0.0, double originS = 0.0);
 
 }  // namespace fl

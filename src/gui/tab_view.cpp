@@ -37,6 +37,10 @@ TabView::TabView(Controller* controller, TimelineModel* timeline, TabEditor* edi
         update();
     });
     connect(c_, &Controller::selectionChanged, this, qOverload<>(&QWidget::update));
+    connect(ed_, &TabEditor::positionsChanged, this, [this] {
+        hoverPosition_ = -1;
+        update();
+    });
     connect(c_, &Controller::highlightChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::playbackSettingsChanged, this, qOverload<>(&QWidget::update));
     // The live notes of a take being recorded: about ten repaints a second is enough.
@@ -128,6 +132,64 @@ QRectF TabView::noteRect(const TabNote& n) const {
     double w = n.position.fret >= 10 ? 18 : 12;
     if (n.technique == Technique::Harmonic) w += 10;
     return QRectF(x - w / 2, stringY(n.position.string) - 8, w, 16);
+}
+
+std::vector<TabView::PositionBox> TabView::positionBoxes() const {
+    std::vector<PositionBox> out;
+    const TabNote* n = ed_->positionChoices().empty() ? nullptr : findNote(c_->project(), ed_->positionsNote());
+    if (!n) return out;
+    const double x = tickX(n->startTick);
+    for (const TabEditor::PositionChoice& ch : ed_->positionChoices()) {
+        const double w = ch.position.fret >= 10 ? 21 : 16;
+        out.push_back({QRectF(x - w / 2, stringY(ch.position.string) - 8.5, w, 17), ch});
+    }
+    return out;
+}
+
+int TabView::positionAt(QPointF pos) const {
+    const auto boxes = positionBoxes();
+    for (size_t i = 0; i < boxes.size(); ++i)
+        if (boxes[i].rect.adjusted(-3, -2, 3, 2).contains(pos)) return static_cast<int>(i);
+    return -1;
+}
+
+void TabView::paintPositions(QPainter& p, const Colors& col) {
+    const auto boxes = positionBoxes();
+    if (boxes.empty()) return;
+    const Palette& pal = colors();
+    const TabNote* n = findNote(c_->project(), ed_->positionsNote());
+    const QRectF cur = noteRect(*n);
+    // A faint guide down the note's column, through the places it can go.
+    double y0 = cur.center().y(), y1 = y0;
+    for (const PositionBox& b : boxes) {
+        y0 = std::min(y0, b.rect.center().y());
+        y1 = std::max(y1, b.rect.center().y());
+    }
+    QColor guide = pal.accent;
+    guide.setAlpha(80);
+    p.setPen(QPen(guide, 1.0, Qt::DashLine));
+    p.drawLine(QPointF(cur.center().x(), y0), QPointF(cur.center().x(), y1));
+    for (size_t i = 0; i < boxes.size(); ++i) {
+        const PositionBox& b = boxes[i];
+        const bool hover = static_cast<int>(i) == hoverPosition_;
+        p.setPen(Qt::NoPen);
+        p.setBrush(col.bg);  // hide the string line under it
+        p.drawRoundedRect(b.rect, 4, 4);
+        QColor fill = pal.accent;
+        fill.setAlpha(hover ? 120 : 36);
+        p.setBrush(fill);
+        p.setPen(QPen(pal.accent, hover ? 1.6 : 1.1, b.choice.easiest || hover ? Qt::SolidLine : Qt::DashLine));
+        p.drawRoundedRect(b.rect, 4, 4);
+        p.setFont(tabFont(9.5));
+        p.setPen(hover ? (paper_ ? QColor(20, 20, 20) : pal.text) : pal.accent);
+        p.drawText(b.rect, Qt::AlignCenter, QString::number(b.choice.position.fret));
+        // The easiest one is named; how much harder the others are is in their tooltip.
+        if (b.choice.easiest) {
+            p.setFont(uiFont(7, true));
+            p.setPen(pal.accent);
+            p.drawText(QRectF(b.rect.right() + 4, b.rect.top(), 60, b.rect.height()), Qt::AlignLeft | Qt::AlignVCenter, tr("easiest"));
+        }
+    }
 }
 
 const TabNote* TabView::noteAt(QPointF pos) const {
@@ -286,6 +348,7 @@ void TabView::paintEvent(QPaintEvent* ev) {
         }
     }
     paintTechniques(p, col);
+    paintPositions(p, col);
 
     // While recording: the notes heard so far, in red outlines (they become real notes when
     // the take is analysed).
@@ -523,6 +586,10 @@ void TabView::mousePressEvent(QMouseEvent* e) {
     const bool ctrl = e->modifiers() & Qt::ControlModifier, shift = e->modifiers() & Qt::ShiftModifier;
     toggleNote_.clear();
     rubberBase_ = (ctrl || shift) ? c_->selection() : IdSet{};
+    if (const int i = positionAt(pressPos_); i >= 0) {  // a shown position: the note moves there
+        ed_->choosePosition(positionBoxes()[static_cast<size_t>(i)].choice.position);
+        return;
+    }
     if (playheadHit(pressPos_)) {
         drag_ = Drag::Playhead;
         update();
@@ -565,6 +632,22 @@ void TabView::mousePressEvent(QMouseEvent* e) {
 
 void TabView::mouseMoveEvent(QMouseEvent* e) {
     if (drag_ == Drag::None) {
+        if (const int i = positionAt(e->position()); i >= 0 || hoverPosition_ >= 0) {
+            if (i != hoverPosition_) {
+                hoverPosition_ = i;
+                update();
+            }
+            if (i >= 0) {
+                const TabEditor::PositionChoice ch = positionBoxes()[static_cast<size_t>(i)].choice;
+                setCursor(Qt::PointingHandCursor);
+                setToolTip(tr("String %1, fret %2 - %3. Click to move the note here.")
+                               .arg(ch.position.string)
+                               .arg(ch.position.fret)
+                               .arg(ch.easiest ? tr("the easiest for this passage")
+                                               : tr("a little harder for this passage (+%1)").arg(ch.cost, 0, 'f', 1)));
+                return;
+            }
+        }
         const TabNote* n = noteAt(e->position());
         const TabNote* mark = n ? nullptr : techniqueNoteAt(e->position());
         setCursor(n || mark ? Qt::PointingHandCursor : playheadHit(e->position()) ? Qt::SizeHorCursor : Qt::ArrowCursor);

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "playback/sound.h"
+
 namespace fl {
 
 namespace {
@@ -83,6 +85,46 @@ void applySustain(std::vector<double>& x, double sampleRate, double sustain, siz
         const double t = std::min(static_cast<double>(a) / sampleRate, tRelease);
         const double g = std::pow(10.0, std::clamp(-extra * (t - t0), -90.0, kMaxBoostDb) / 20.0);
         for (size_t i = a; i < std::min(x.size(), a + kBlock); ++i) x[i] *= g;
+    }
+}
+
+}  // namespace fl
+
+namespace fl {
+
+double envelopeBend(double u, double curve) {
+    u = std::clamp(u, 0.0, 1.0);
+    const double c = std::clamp(curve, -1.0, 1.0);
+    if (std::abs(c) < 1e-6) return u;
+    const double k = 1.0 + 5.0 * std::abs(c);  // exponent 1 ... 6
+    return c > 0 ? 1.0 - std::pow(1.0 - u, k) : std::pow(u, k);
+}
+
+double ampEnvelopeGain(double t, double noteDurS, const ToneSettings& tone) {
+    const double a = std::max(0.0, tone.envAttackMs) / 1000.0;
+    const double h = std::max(0.0, tone.envHoldMs) / 1000.0;
+    const double d = std::max(0.001, tone.envDecayMs / 1000.0);
+    const double s = std::clamp(tone.envSustain, 0.0, 1.0);
+    t = std::min(std::max(0.0, t), std::max(0.0, noteDurS));  // the level at note off stays
+    if (t < a) return envelopeBend(t / a, tone.envAttackCurve);
+    if (t < a + h) return 1.0;
+    return 1.0 - (1.0 - s) * envelopeBend((t - a - h) / d, tone.envDecayCurve);
+}
+
+void applyAmpEnvelope(std::vector<float>& x, double sampleRate, double noteDurS, const ToneSettings& tone) {
+    if (!tone.envelopeActive() || x.empty()) return;
+    // Exact per sample over the attack (it can be a few ms), then in 1 ms steps.
+    const size_t attackEnd = std::min(x.size(), static_cast<size_t>(tone.envAttackMs / 1000.0 * sampleRate) + 1);
+    for (size_t i = 0; i < attackEnd; ++i)
+        x[i] = static_cast<float>(x[i] * ampEnvelopeGain(static_cast<double>(i) / sampleRate, noteDurS, tone));
+    const size_t step = std::max<size_t>(1, static_cast<size_t>(sampleRate / 1000.0));
+    double g0 = ampEnvelopeGain(static_cast<double>(attackEnd) / sampleRate, noteDurS, tone);
+    for (size_t a = attackEnd; a < x.size(); a += step) {
+        const size_t b = std::min(x.size(), a + step);
+        const double g1 = ampEnvelopeGain(static_cast<double>(b) / sampleRate, noteDurS, tone);
+        for (size_t i = a; i < b; ++i)
+            x[i] = static_cast<float>(x[i] * (g0 + (g1 - g0) * static_cast<double>(i - a) / static_cast<double>(b - a)));
+        g0 = g1;
     }
 }
 

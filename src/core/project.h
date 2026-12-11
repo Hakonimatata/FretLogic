@@ -55,6 +55,15 @@ struct LaneSettings {
     bool operator==(const LaneSettings&) const = default;
 };
 
+// A numbered flag in the ruler: a place in the song to play from (Shift+number). Flag 1 is
+// always bar 1 (the downbeat) and is not stored; the others are numbered from 2.
+struct Flag {
+    int number = 2;
+    double timeS = 0.0;  // timeline (song) time, like the notes' onsets
+    std::string name;    // optional, shown after the number
+    bool operator==(const Flag&) const = default;
+};
+
 enum class Subdivision { Quarter = 1, Eighth = 2, Sixteenth = 4, ThirtySecond = 8, EighthTriplet = 3, SixteenthTriplet = 6 };
 const char* toString(Subdivision s);
 Subdivision subdivisionFromString(const std::string& s);
@@ -127,6 +136,7 @@ struct Project {
     std::vector<AudioClip> clips;
     bool clipsEdited = false;  // the clip list is explicit (even when empty: all clips deleted)
     std::vector<LaneSettings> lanes;  // by lane number (app/clips.h: laneSettings)
+    std::vector<Flag> flags;  // numbered flags in the ruler (app/flags.h); flag 1 is bar 1, not stored
     std::vector<DetectedNote> detectedNotes;
     std::vector<TabNote> notes;
     ProjectSettings settings;

@@ -59,6 +59,9 @@ public:
     void zoomRows(double factor, double anchorY = -1);  // anchorY: the pitch under it stays put
     // The velocity lane along the bottom (FL Studio's event editor), kept between sessions.
     bool velocityLane() const { return lane_; }
+    int topVisiblePitch() const;  // the pitch of the top row on screen (smoke tests)
+    int pitchAt(double y) const { return pitchAtY(y); }  // smoke tests
+    double xAtTick(Tick t) const { return tickX(t); }     // smoke tests
     void setVelocityLane(bool on);
 
 signals:
@@ -100,6 +103,7 @@ private:
     void clampScroll();
     void selectOnly(const std::string& id);
     void centreOnNotes();
+    bool anyNoteInView() const;  // some note row is on screen
     IdSet rubberSelection() const;  // what the selection becomes if the rubber band is released now
     void revealPrimary();           // scrolls a newly selected single note into view
     void setHoverPitch(int pitch);
@@ -127,6 +131,7 @@ private:
     Tick createStart_ = 0, createEnd_ = 0;
     int createPitch_ = 0;
     std::optional<Tuning> createTuning_;  // drawing below the tuning: the tuning that reaches the note
+    bool createSizing_ = false;           // Shift: the drag sets the new note's length (else it moves it)
     Tick deltaTicks_ = 0;
     int deltaPitch_ = 0;
     Tick spanStart_ = 0, spanLength_ = 0;  // the dragged note's span while resizing
@@ -152,6 +157,7 @@ private:
     int lastPreviewPitch_ = -1;
     bool centrePending_ = true;
     bool hadNotes_ = false;
+    int lastHighPitch_ = -1;  // the top row's pitch: a new tuning keeps the rows where they were
 };
 
 }  // namespace fl::ui

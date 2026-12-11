@@ -61,7 +61,9 @@ std::map<std::string, Chunk> chunks(const Reader& r, size_t from, size_t to) {
 
 enum Gen : int {
     StartAddrs = 0, EndAddrs = 1, StartLoopAddrs = 2, EndLoopAddrs = 3, StartAddrsCoarse = 4,
-    FilterFc = 8, FilterQ = 9, EndAddrsCoarse = 12, Pan = 17, DelayVolEnv = 33, AttackVolEnv = 34,
+    FilterFc = 8, FilterQ = 9, ModEnvToFilterFc = 11, EndAddrsCoarse = 12, Pan = 17, DelayModEnv = 25,
+    AttackModEnv = 26, HoldModEnv = 27, DecayModEnv = 28, SustainModEnv = 29, ReleaseModEnv = 30,
+    KeyToModHold = 31, KeyToModDecay = 32, DelayVolEnv = 33, AttackVolEnv = 34,
     HoldVolEnv = 35, DecayVolEnv = 36, SustainVolEnv = 37, ReleaseVolEnv = 38, KeyToHold = 39, KeyToDecay = 40,
     InstrumentGen = 41, KeyRange = 43, VelRange = 44, StartLoopAddrsCoarse = 45, Attenuation = 48,
     EndLoopAddrsCoarse = 50, CoarseTune = 51, FineTune = 52, SampleId = 53, SampleModes = 54, ScaleTuning = 56,
@@ -76,12 +78,15 @@ struct GenSet {
 
 struct Bag {
     GenSet gens;
+    std::vector<SfModulator> mods;
 };
 
-// Zones (bags) of a preset or instrument: [bagFrom, bagTo) of the bag list.
-std::vector<Bag> readBags(const Reader& r, const Chunk& bag, const Chunk& gen, size_t bagFrom, size_t bagTo) {
+// Zones (bags) of a preset or instrument: [bagFrom, bagTo) of the bag list. `mod` may be
+// empty (a file without modulators).
+std::vector<Bag> readBags(const Reader& r, const Chunk& bag, const Chunk& gen, const Chunk& mod, size_t bagFrom,
+                          size_t bagTo) {
     std::vector<Bag> out;
-    const size_t nBags = bag.size / 4, nGens = gen.size / 4;
+    const size_t nBags = bag.size / 4, nGens = gen.size / 4, nMods = mod.size / 10;
     for (size_t b = bagFrom; b < bagTo && b + 1 < nBags; ++b) {
         const size_t g0 = r.u16(bag.at + b * 4), g1 = r.u16(bag.at + (b + 1) * 4);
         Bag z;
@@ -89,10 +94,110 @@ std::vector<Bag> readBags(const Reader& r, const Chunk& bag, const Chunk& gen, s
             const int oper = r.u16(gen.at + g * 4);
             if (oper >= 0 && oper < GenCount) z.gens.v[oper] = r.s16(gen.at + g * 4 + 2);
         }
-        out.push_back(z);
+        const size_t m0 = r.u16(bag.at + b * 4 + 2), m1 = r.u16(bag.at + (b + 1) * 4 + 2);
+        for (size_t m = m0; m < m1 && m < nMods; ++m) {
+            const size_t a = mod.at + m * 10;
+            SfModulator md{r.u16(a), r.u16(a + 2), r.u16(a + 6), r.u16(a + 8), r.s16(a + 4)};
+            if (md.dest & 0x8000) continue;  // linked to another modulator: not supported
+            auto same = std::find_if(z.mods.begin(), z.mods.end(), [&](const SfModulator& o) { return o.sameKind(md); });
+            if (same != z.mods.end()) *same = md;  // a later identical one replaces it (SF2.04 7.4)
+            else z.mods.push_back(md);
+        }
+        out.push_back(std::move(z));
     }
     return out;
 }
+
+// Instrument modulators of a zone: the zone's own, plus its instrument's global ones that
+// it does not replace.
+std::vector<SfModulator> mergeModulators(const std::vector<SfModulator>& local, const std::vector<SfModulator>* global) {
+    std::vector<SfModulator> out = local;
+    if (global)
+        for (const SfModulator& g : *global)
+            if (std::none_of(local.begin(), local.end(), [&](const SfModulator& l) { return l.sameKind(g); }))
+                out.push_back(g);
+    return out;
+}
+
+// SF2.04 8.2.1: a controller value 0 ... 1 through the source's direction, polarity and curve.
+double mapSource(uint16_t src, double x) {
+    const bool negative = src & 0x0100, bipolar = src & 0x0200;
+    const int type = src >> 10;
+    if (negative) x = 1.0 - x;
+    auto curve = [type](double v) {
+        v = std::clamp(v, 0.0, 1.0);
+        auto concave = [](double u) { return u >= 1.0 ? 1.0 : std::clamp(-(5.0 / 12.0) * std::log10(1.0 - u), 0.0, 1.0); };
+        switch (type) {
+            case 1: return concave(v);
+            case 2: return 1.0 - concave(1.0 - v);  // convex
+            case 3: return v >= 0.5 ? 1.0 : 0.0;    // switch
+            default: return v;
+        }
+    };
+    if (!bipolar) return curve(x);
+    const double s = 2.0 * x - 1.0;
+    if (type == 3) return s >= 0 ? 1.0 : -1.0;
+    return s >= 0 ? curve(s) : -curve(-s);
+}
+
+// The raw value 0 ... 1 of a source for a note.
+double sourceValue(uint16_t src, int velocity, int key) {
+    const int index = src & 0x7f;
+    if (src & 0x0080) {  // a MIDI controller at its default position
+        const int cc = index == 7 ? 100 : index == 10 ? 64 : index == 11 ? 127 : 0;
+        return cc / 127.0;
+    }
+    switch (index) {
+        case 0: return 1.0;              // no controller: counts as 1
+        case 2: return velocity / 127.0;
+        case 3: return key / 127.0;
+        case 14: return 0.5;             // pitch wheel at rest
+        case 16: return 2.0 / 127.0;     // pitch wheel sensitivity: 2 semitones
+        default: return 0.0;             // pressure
+    }
+}
+
+}  // namespace
+
+double modulatorValue(const SfModulator& m, int velocity, int key) {
+    // "No controller" as the primary source makes the modulator do nothing (as in FluidSynth).
+    if ((m.src & 0x00ff) == 0) return 0.0;
+    const double a = mapSource(m.src, sourceValue(m.src, velocity, key));
+    const double b = (m.amountSrc & 0x00ff) == 0 ? 1.0 : mapSource(m.amountSrc, sourceValue(m.amountSrc, velocity, key));
+    double v = m.amount * a * b;
+    if (m.transform == 2) v = std::abs(v);
+    return v;
+}
+
+double SfZone::Filter::at(double t) const {
+    double e = 0.0;  // modulation envelope level 0 ... 1
+    if (envCents != 0.0 && t >= delayS) {
+        t -= delayS;
+        if (t < attackS) e = t / attackS;
+        else if ((t -= attackS) < holdS) e = 1.0;
+        else e = decayS <= 0.0 ? sustain : std::max(sustain, 1.0 - (t - holdS) / decayS);  // linear, full-scale time
+    }
+    return std::clamp(baseCents + e * envCents, 1500.0, 13500.0);
+}
+
+SfZone::Filter SfZone::filterFor(int velocity, int key) const {
+    auto secs = [](double tc) { return tc <= -12000 ? 0.0 : std::pow(2.0, tc / 1200.0); };
+    Filter f;
+    f.baseCents = filterFcCents;
+    f.envCents = modEnvToFilterFc;
+    for (const SfModulator& m : modulators) {
+        if (m.dest == 8) f.baseCents += modulatorValue(m, velocity, key);
+        else if (m.dest == 11) f.envCents += modulatorValue(m, velocity, key);
+    }
+    f.delayS = secs(modDelayTc);
+    f.attackS = secs(modAttackTc);
+    f.holdS = secs(modHoldTc + keyToModHold * (60 - key));
+    f.decayS = secs(modDecayTc + keyToModDecay * (60 - key));
+    f.sustain = 1.0 - std::clamp(modSustain, 0.0, 1000.0) / 1000.0;
+    return f;
+}
+
+namespace {
 
 bool isGlobal(const Bag& z, int terminal) { return !z.gens.v[terminal].has_value(); }
 
@@ -123,6 +228,22 @@ struct Biquad {
     static Biquad lowpass(double f, double sr, double q = 0.7071) {
         const double w = 2 * kPi * f / sr, alpha = std::sin(w) / (2 * q), c = std::cos(w), a0 = 1 + alpha;
         return {(1 - c) / 2 / a0, (1 - c) / a0, (1 - c) / 2 / a0, -2 * c / a0, (1 - alpha) / a0};
+    }
+    // A low-pass whose cut-off follows cutoff(t) (Hz, t in seconds), new coefficients every
+    // 32 samples; the state carries over, so the sweep is smooth.
+    template <class F>
+    static void sweep(std::vector<double>& x, double sr, double q, F cutoff) {
+        double z1 = 0, z2 = 0;
+        constexpr size_t kBlock = 32;
+        for (size_t a = 0; a < x.size(); a += kBlock) {
+            const Biquad b = lowpass(cutoff(static_cast<double>(a) / sr), sr, q);
+            for (size_t i = a; i < std::min(x.size(), a + kBlock); ++i) {
+                const double v = x[i], y = b.b0 * v + z1;
+                z1 = b.b1 * v - b.a1 * y + z2;
+                z2 = b.b2 * v - b.a2 * y;
+                x[i] = y;
+            }
+        }
     }
     static Biquad peak(double f, double q, double gainDb, double sr) {
         const double A = std::pow(10.0, gainDb / 40.0), w = 2 * kPi * f / sr, alpha = std::sin(w) / (2 * q);
@@ -211,6 +332,7 @@ std::shared_ptr<const SoundFont> parseSoundFont(const std::vector<uint8_t>& byte
     const Chunk inst = pdta.at("inst"), ibag = pdta.at("ibag"), igen = pdta.at("igen");
     const size_t nInst = inst.size / 22;
     const Chunk phdr = pdta.at("phdr"), pbag = pdta.at("pbag"), pgen = pdta.at("pgen");
+    const Chunk pmod = pdta.count("pmod") ? pdta.at("pmod") : Chunk{}, imod = pdta.count("imod") ? pdta.at("imod") : Chunk{};
     const size_t nPresets = phdr.size / 38;
     for (size_t p = 0; p + 1 < nPresets; ++p) {
         const size_t a = phdr.at + p * 38;
@@ -218,15 +340,20 @@ std::shared_ptr<const SoundFont> parseSoundFont(const std::vector<uint8_t>& byte
         preset.name = r.name(a);
         preset.program = r.u16(a + 20);
         preset.bank = r.u16(a + 22);
-        const auto pzones = readBags(r, pbag, pgen, r.u16(a + 24), r.u16(a + 38 + 24));
+        const auto pzones = readBags(r, pbag, pgen, pmod, r.u16(a + 24), r.u16(a + 38 + 24));
         const GenSet* pglobal = !pzones.empty() && isGlobal(pzones[0], InstrumentGen) ? &pzones[0].gens : nullptr;
+        const std::vector<SfModulator>* pglobalMods =
+            !pzones.empty() && isGlobal(pzones[0], InstrumentGen) ? &pzones[0].mods : nullptr;
         for (const Bag& pz : pzones) {
             if (isGlobal(pz, InstrumentGen)) continue;
             const int ii = *pz.gens.v[InstrumentGen];
             if (ii < 0 || static_cast<size_t>(ii) + 1 >= nInst) continue;
             const size_t ia = inst.at + static_cast<size_t>(ii) * 22;
-            const auto izones = readBags(r, ibag, igen, r.u16(ia + 20), r.u16(ia + 22 + 20));
+            const auto izones = readBags(r, ibag, igen, imod, r.u16(ia + 20), r.u16(ia + 22 + 20));
             const GenSet* iglobal = !izones.empty() && isGlobal(izones[0], SampleId) ? &izones[0].gens : nullptr;
+            const std::vector<SfModulator>* iglobalMods =
+                !izones.empty() && isGlobal(izones[0], SampleId) ? &izones[0].mods : nullptr;
+            const std::vector<SfModulator> presetMods = mergeModulators(pz.mods, pglobalMods);
             // Preset zone value added to the instrument value (preset global as default).
             auto padd = [&](int g) { return value(pz.gens, pglobal, g, 0); };
             const GenSet& pr = pz.gens;
@@ -273,6 +400,17 @@ std::shared_ptr<const SoundFont> parseSoundFont(const std::vector<uint8_t>& byte
                 z.releaseTc = iv(ReleaseVolEnv, -12000) + padd(ReleaseVolEnv);
                 z.keyToHold = iv(KeyToHold, 0) + padd(KeyToHold);
                 z.keyToDecay = iv(KeyToDecay, 0) + padd(KeyToDecay);
+                z.modDelayTc = iv(DelayModEnv, -12000) + padd(DelayModEnv);
+                z.modAttackTc = iv(AttackModEnv, -12000) + padd(AttackModEnv);
+                z.modHoldTc = iv(HoldModEnv, -12000) + padd(HoldModEnv);
+                z.modDecayTc = iv(DecayModEnv, -12000) + padd(DecayModEnv);
+                z.modSustain = iv(SustainModEnv, 0) + padd(SustainModEnv);
+                z.modReleaseTc = iv(ReleaseModEnv, -12000) + padd(ReleaseModEnv);
+                z.keyToModHold = iv(KeyToModHold, 0) + padd(KeyToModHold);
+                z.keyToModDecay = iv(KeyToModDecay, 0) + padd(KeyToModDecay);
+                z.modEnvToFilterFc = iv(ModEnvToFilterFc, 0) + padd(ModEnvToFilterFc);
+                z.modulators = mergeModulators(iz.mods, iglobalMods);
+                z.modulators.insert(z.modulators.end(), presetMods.begin(), presetMods.end());
                 preset.zones.push_back(z);
             }
         }
@@ -362,6 +500,14 @@ std::vector<float> SampledGuitar::renderNote(const PerformanceNote& note, int st
         lead = std::min(lead, idx < leadIn_.size() ? leadIn_[idx] : 0L);
     }
 
+    // Tone: velocity and the tone control move a gentle low-pass (with the zone's own filter
+    // below); a pick adds bite.
+    const double tone = std::clamp(ts.tone, -1.0, 1.0), attack = std::clamp(ts.attack, 0.0, 1.0);
+    double lp = 9000.0 * std::pow(2.0, 1.3 * tone) * (0.55 + 0.45 * velocity);
+    if (palm) lp = std::min(lp, 900.0);
+    if (muted) lp = std::min(lp, 1500.0);
+
+    std::vector<double> zoneOut;
     for (const SfZone* z : zones) {
         const SfSample& s = font_->samples[static_cast<size_t>(z->sample)];
         const long start = std::max<long>(0, static_cast<long>(s.start) + z->startOffset);
@@ -392,6 +538,7 @@ std::vector<float> SampledGuitar::renderNote(const PerformanceNote& note, int st
         const double gain = std::pow(10.0, gainDb / 20.0) * velGain;
 
         const long skip = loops && start + lead >= loopStart ? 0 : lead;
+        zoneOut.assign(static_cast<size_t>(nSamples), 0.0);
         double pos = static_cast<double>(start + skip);
         double levelDb = 0.0;      // decay/release level
         double releaseFrom = 0.0;  // envelope amplitude when the release starts
@@ -431,11 +578,28 @@ std::vector<float> SampledGuitar::renderNote(const PerformanceNote& note, int st
                 const double y0 = at(k - 1), y1 = at(k), y2 = at(k + 1), y3 = at(k + 2);
                 const double v = y1 + 0.5 * f * (y2 - y0 + f * (2 * y0 - 5 * y1 + 4 * y2 - y3 +
                                                                  f * (3 * (y1 - y2) + y3 - y0)));
-                out[static_cast<size_t>(j)] += gain * env * v;
+                zoneOut[static_cast<size_t>(j)] = gain * env * v;
                 pos += rate;
                 if (loops && pos >= static_cast<double>(loopEnd)) pos -= static_cast<double>(loopEnd - loopStart);
             }
         }
+        // A sample started after its lead-in begins with a 1 ms fade, never a step.
+        if (skip > 0) {
+            const size_t fadeIn = std::min(zoneOut.size(), static_cast<size_t>(0.001 * sr) + 1);
+            for (size_t i = 0; i < fadeIn; ++i)
+                zoneOut[i] *= 0.5 - 0.5 * std::cos(kPi * static_cast<double>(i) / static_cast<double>(fadeIn));
+        }
+        // The zone's own low-pass (swept by its modulation envelope), under the tone low-pass:
+        // per zone, so a dark layer (Ichiyanagi's low-string knock) no longer darkens the others.
+        const SfZone::Filter filter = z->filterFor(vel127, key);
+        const double q = 0.7071 * std::pow(10.0, std::clamp(z->filterQCb, 0.0, 960.0) / 200.0);
+        auto cutoff = [&](double t) { return std::min({lp, 8.176 * std::pow(2.0, filter.at(t) / 1200.0), 0.45 * sr}); };
+        if (filter.moves()) {
+            Biquad::sweep(zoneOut, sr, q, cutoff);
+        } else if (const double fc = cutoff(0.0); fc < 0.45 * sr) {
+            Biquad::lowpass(fc, sr, q).process(zoneOut);
+        }
+        for (size_t i = 0; i < zoneOut.size(); ++i) out[i] += zoneOut[i];
     }
     if (zones.size() > 1) {
         // Stereo pairs (left + right zones) and layers: keep the level of one zone.
@@ -446,15 +610,6 @@ std::vector<float> SampledGuitar::renderNote(const PerformanceNote& note, int st
     if (!muted && !palm) applySustain(out, sr, sustain, static_cast<size_t>(releaseAt));
     if (!muted) applyAttack(out, sr, ts.attack);
 
-    // Tone: velocity and the tone control move a gentle low-pass; a pick adds bite.
-    const double tone = std::clamp(ts.tone, -1.0, 1.0), attack = std::clamp(ts.attack, 0.0, 1.0);
-    double lp = 9000.0 * std::pow(2.0, 1.3 * tone) * (0.55 + 0.45 * velocity);
-    if (palm) lp = std::min(lp, 900.0);
-    if (muted) lp = std::min(lp, 1500.0);
-    double minFc = 1e9;
-    for (const SfZone* z : zones) minFc = std::min(minFc, 8.176 * std::pow(2.0, z->filterFcCents / 1200.0));
-    lp = std::min(lp, minFc);
-    if (lp < 0.45 * sr) Biquad::lowpass(lp, sr).process(out);
     if (tone < -0.3) Biquad::lowpass(std::min(lp * 1.4, 0.45 * sr), sr).process(out);
     const double bite = 6.0 * (attack - 0.35);  // dB above 3 kHz
     if (std::abs(bite) > 0.3) Biquad::highShelf(3000.0, bite, sr).process(out);

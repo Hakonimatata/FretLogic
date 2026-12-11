@@ -30,6 +30,8 @@ cp -r "$BUILD/soundfonts" "$DIST/"
     echo "WARNING: no guitar model - run tools/fetch_guitar_model.sh (the package gets Basic Pitch only)"
 [ -f "$DIST/soundfonts/GeneralUser-GS.sf2" ] ||
     echo "WARNING: no SoundFont - run tools/fetch_soundfont.sh (the package gets the synth guitar only)"
+[ -f "$DIST/soundfonts/Classical-Guitar_Ichiyanagi-v1_03.sf2" ] ||
+    echo "WARNING: no Ichiyanagi SoundFont - run tools/fetch_soundfont_ichiyanagi.sh (the package lacks that nylon guitar)"
 echo "== windeployqt"
 windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw \
     --skip-plugin-types generic,networkinformation,tls,qmltooling "$DIST/FretLogic.exe" >/dev/null
@@ -43,6 +45,7 @@ cp resources/licenses/*.txt "$DIST/licenses/"
 cp resources/models/LICENSE-basic-pitch.txt "$DIST/licenses/"
 cp resources/models/LICENSE-guitar-model.txt "$DIST/licenses/"
 cp resources/soundfonts/LICENSE-GeneralUser-GS.txt "$DIST/licenses/"
+cp resources/soundfonts/LICENSE-Ichiyanagi.txt "$DIST/licenses/"
 cp .toolchain/onnxruntime/LICENSE "$DIST/licenses/LICENSE-onnxruntime.txt"
 cp .toolchain/onnxruntime/ThirdPartyNotices.txt "$DIST/licenses/ThirdPartyNotices-onnxruntime.txt"
 cp third_party/miniaudio/LICENSE "$DIST/licenses/LICENSE-miniaudio.txt"

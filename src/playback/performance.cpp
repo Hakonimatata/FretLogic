@@ -68,7 +68,7 @@ std::vector<PerformanceNote> applyStringChoking(std::vector<PerformanceNote> not
 }
 
 std::vector<float> renderPerformance(const std::vector<PerformanceNote>& input, const GuitarVoice& voice,
-                                     int stringCount, double totalDurationS) {
+                                     int stringCount, double totalDurationS, double originS) {
     const int sr = voice.sampleRate();
     const std::vector<PerformanceNote> notes = applyStringChoking(input);
     // Render notes in parallel; each note is independent.
@@ -83,10 +83,10 @@ std::vector<float> renderPerformance(const std::vector<PerformanceNote>& input, 
 
     double endS = totalDurationS;
     for (size_t i = 0; i < notes.size(); ++i)
-        endS = std::max(endS, notes[i].startS + static_cast<double>(audio[i].size()) / sr);
+        endS = std::max(endS, notes[i].startS - originS + static_cast<double>(audio[i].size()) / sr);
     std::vector<float> out(static_cast<size_t>(std::ceil(endS * sr)) + 1, 0.f);
     for (size_t i = 0; i < notes.size(); ++i) {
-        const long start = std::max(0L, std::lround(notes[i].startS * sr));
+        const long start = std::max(0L, std::lround((notes[i].startS - originS) * sr));
         for (size_t k = 0; k < audio[i].size() && static_cast<size_t>(start) + k < out.size(); ++k)
             out[static_cast<size_t>(start) + k] += audio[i][k];
     }

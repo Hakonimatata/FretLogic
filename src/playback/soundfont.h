@@ -5,10 +5,14 @@
 // instrument zones (key and velocity ranges), 16-bit samples with loop points, tuning
 // (root key, coarse/fine tune, pitch correction, scale tuning), attenuation, the
 // volume envelope (delay, attack, hold, decay, sustain, release, key-to-hold/decay
-// scaling), the initial low-pass filter and the sample modes (loop or not). Preset
-// zone generators are added to instrument zone generators and global zones supply
-// defaults, as the SF2.04 specification says. Modulators are not read; the default
-// velocity-to-attenuation and velocity-to-filter modulators are applied in the voice.
+// scaling), the low-pass filter with the modulation envelope that sweeps it, and the
+// sample modes (loop or not). Preset zone generators are added to instrument zone
+// generators and global zones supply defaults, as the SF2.04 specification says.
+// Modulators are read too: the ones driven by note-on velocity or key number (fixed for a
+// note) are evaluated per note for the filter generators. GeneralUser's steel guitars
+// need them: their filter sits at 495 Hz and only velocity opens it, through the
+// modulation envelope, so without them the guitar sounded muffled. Velocity-to-volume
+// modulators are not applied: velocity follows the KS voice (ToneSettings::dynamics).
 //
 // The default bank is GeneralUser GS by S. Christian Collins (free to use, also in
 // software; see resources/soundfonts/README.md). tools/fetch_soundfont.sh downloads it.
@@ -32,6 +36,19 @@ struct SfSample {
     int pitchCorrection = 0;  // cents
 };
 
+// An SF2 modulator: amount × source × amount source, added to generator `dest`.
+struct SfModulator {
+    uint16_t src = 0, dest = 0, amountSrc = 0, transform = 0;
+    int16_t amount = 0;
+    bool sameKind(const SfModulator& o) const {
+        return src == o.src && dest == o.dest && amountSrc == o.amountSrc && transform == o.transform;
+    }
+};
+
+// The value of a modulator for a note: its sources read the note-on velocity and key; MIDI
+// controllers stand at their defaults (volume 100, pan centre, expression full, others 0).
+double modulatorValue(const SfModulator& m, int velocity, int key);
+
 // One playable zone: an instrument zone with its preset zone added.
 struct SfZone {
     int keyLo = 0, keyHi = 127, velLo = 0, velHi = 127;
@@ -48,6 +65,22 @@ struct SfZone {
     // Volume envelope, timecents and centibels.
     double delayTc = -12000, attackTc = -12000, holdTc = -12000, decayTc = -12000, sustainCb = 0,
            releaseTc = -12000, keyToHold = 0, keyToDecay = 0;
+    // Modulation envelope (timecents; sustain in 0.1 % below full) and how far it moves the
+    // filter cut-off (cents at full level).
+    double modDelayTc = -12000, modAttackTc = -12000, modHoldTc = -12000, modDecayTc = -12000, modSustain = 0,
+           modReleaseTc = -12000, keyToModHold = 0, keyToModDecay = 0, modEnvToFilterFc = 0;
+    // Instrument modulators (a zone's own replace its instrument's global ones of the same
+    // kind), then the preset's, which add to them.
+    std::vector<SfModulator> modulators;
+    // Cut-off in cents for this note at time t after the onset (the release is not
+    // modelled: by then the note is fading anyway). 13500 or more means no filter.
+    struct Filter {
+        double baseCents = 13500, envCents = 0;
+        double delayS = 0, attackS = 0, holdS = 0, decayS = 0, sustain = 1;
+        bool moves() const { return envCents != 0.0; }
+        double at(double t) const;
+    };
+    Filter filterFor(int velocity, int key) const;
 };
 
 struct SfPreset {
