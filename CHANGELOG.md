@@ -10,6 +10,8 @@ New entries go under **Unreleased**. `build.cmd release X.Y.Z` turns that headin
 
 ## Unreleased
 
+## 1.1.0 - 2026-12-12
+
 ### Note entry in Timeline and Page
 - A new note (double-click, or a fret number typed at the caret) gets the length of the last note you added, or the last length you set with the note values, + − . or the note bar's *Length* box. Before that it is one grid step.
 - Ctrl+← / → moves the selected notes one step along the grid, just as Ctrl+↑ / ↓ moves a note to another string. A note off the grid snaps to the next grid line. Alt+← / → does the same; plain ← / → still goes to the previous or next note.
