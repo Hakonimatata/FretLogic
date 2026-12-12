@@ -52,6 +52,7 @@
 #include <QSplitter>
 #include "gui/tab_view.h"
 #include "gui/theme.h"
+#include "gui/theme_dialog.h"
 #include "gui/timeline.h"
 #include "gui/knob.h"
 #include "gui/sound_views.h"
@@ -1713,6 +1714,258 @@ void runRecordSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString&
     });
 }
 
+// Round 20 in a new project, with real mouse and key events: notes added in the Timeline
+// (double-click, a digit at the caret) and in the Page view get the last length used (+ and .
+// change it), and Ctrl+Right/Left steps the selected note along the grid (an off-grid note
+// snaps to the next line). Screenshots: <png> (the page) and <png>_timeline.png. The project is
+// not saved. RESULT ok or FAILED in the log, exit code 1 on failure.
+void runRound20Smoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString& png, const QString& log) {
+    using fl::Tick;
+    QStringList report;
+    bool ok = true;
+    auto check = [&](bool cond, const QString& what) {
+        report << QString(cond ? "ok      " : "FAILED  ") + what;
+        ok = ok && cond;
+    };
+    auto wait = [](int ms) {
+        QEventLoop loop;
+        QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+        loop.exec();
+    };
+    auto mouse = [](QWidget* t, QEvent::Type type, QPointF pos, Qt::MouseButton b, Qt::MouseButtons bs) {
+        QMouseEvent ev(type, pos, t->mapToGlobal(pos), b, bs, Qt::NoModifier);
+        QApplication::sendEvent(t, &ev);
+    };
+    auto click = [&](QWidget* t, QPointF pos) {
+        mouse(t, QEvent::MouseButtonPress, pos, Qt::LeftButton, Qt::LeftButton);
+        mouse(t, QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::NoButton);
+        QApplication::processEvents();
+    };
+    auto doubleClick = [&](QWidget* t, QPointF pos) {
+        click(t, pos);
+        mouse(t, QEvent::MouseButtonDblClick, pos, Qt::LeftButton, Qt::LeftButton);
+        mouse(t, QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::NoButton);
+        QApplication::processEvents();
+    };
+    auto key = [](QWidget* t, int k, Qt::KeyboardModifiers mods = Qt::NoModifier, const QString& text = {}) {
+        QKeyEvent press(QEvent::KeyPress, k, mods, text);
+        QApplication::sendEvent(t, &press);
+        QKeyEvent release(QEvent::KeyRelease, k, mods, text);
+        QApplication::sendEvent(t, &release);
+        QApplication::processEvents();
+    };
+    auto selected = [&c]() -> const fl::TabNote* {
+        return c.selection().size() == 1 ? fl::findNote(c.project(), *c.selection().begin()) : nullptr;
+    };
+    auto name = [](Tick t) { return fl::ui::TabEditor::lengthName(t); };
+
+    c.newProject();
+    fl::ui::TabPane* pane = w.tabPane();
+    fl::ui::TabEditor* ed = pane->editor();
+    pane->setView(fl::ui::TabPane::TimelineView);
+    wait(400);
+    fl::ui::TabView* tab = pane->timelineView();
+    const Tick grid = fl::gridTicks(c.project().settings.grid);
+    const Tick first = std::max(grid, fl::kPPQ / 4);
+    report << QString("grid %1 ticks (%2)").arg(grid).arg(name(grid));
+
+    // ---- The length is remembered
+    const QPointF at1(tab->width() * 0.2, 40);  // string 1 lies at the top of the staff
+    doubleClick(tab, at1);
+    const fl::TabNote* n = selected();
+    check(n && n->durationTicks == first, QString("double-click adds a note: %1").arg(n ? name(n->durationTicks) : "none"));
+    const std::string id1 = n ? n->id : std::string();
+    key(tab, Qt::Key_Plus, Qt::NoModifier, "+");
+    n = fl::findNote(c.project(), id1);
+    check(n && n->durationTicks == 2 * first, QString("+ makes it longer: %1").arg(n ? name(n->durationTicks) : "none"));
+    doubleClick(tab, QPointF(tab->width() * 0.45, 40));
+    n = selected();
+    check(n && n->id != id1 && n->durationTicks == 2 * first,
+          QString("the next double-click gets the same length: %1").arg(n ? name(n->durationTicks) : "none"));
+    key(tab, Qt::Key_Period, Qt::NoModifier, ".");
+    n = selected();
+    const Tick dotted = 3 * first;
+    check(n && n->durationTicks == dotted, QString(". dots it: %1").arg(n ? name(n->durationTicks) : "none"));
+    c.clearSelection();
+    ed->setCaret(n ? n->endTick() + 2 * fl::kPPQ : 8 * fl::kPPQ, 3);
+    key(tab, Qt::Key_5, Qt::NoModifier, "5");
+    n = selected();
+    check(n && n->position.string == 3 && n->position.fret == 5 && n->durationTicks == dotted,
+          QString("a digit at the caret adds a note with it: %1").arg(n ? name(n->durationTicks) : "none"));
+
+    // ---- Ctrl+Right/Left along the grid
+    click(tab, at1);
+    n = selected();
+    check(n && n->id == id1, "a click selects the first note");
+    if (n) {
+        const Tick s0 = n->startTick;
+        key(tab, Qt::Key_Right, Qt::ControlModifier);
+        const Tick s1 = fl::findNote(c.project(), id1)->startTick;
+        check(s1 == (s0 / grid + 1) * grid, QString("Ctrl+Right: %1 -> %2 ticks (the next grid line)").arg(s0).arg(s1));
+        check(c.undoText().contains("Move note"), "undo: \"" + c.undoText() + "\"");
+        key(tab, Qt::Key_Left, Qt::ControlModifier);
+        key(tab, Qt::Key_Left, Qt::ControlModifier);
+        const Tick s2 = fl::findNote(c.project(), id1)->startTick;
+        check(s2 == s1 - 2 * grid, QString("Ctrl+Left twice: %1 ticks").arg(s2));
+        check(c.selection().size() == 1 && c.primaryNote() == id1, "the note stays selected");
+        key(tab, Qt::Key_Right, Qt::AltModifier);
+        check(fl::findNote(c.project(), id1)->startTick == s2 + grid, "Alt+Right still moves it one step");
+        key(tab, Qt::Key_Right);
+        check(c.primaryNote() != id1, "plain Right still goes to the next note");
+    }
+    tab->repaint();
+    tab->grab().save(png.left(png.size() - 4) + "_timeline.png");
+
+    // ---- Page view: same editor, same remembered length
+    pane->setView(fl::ui::TabPane::PageMode);
+    wait(500);
+    fl::ui::PageView* page = pane->pageView();
+    c.clearSelection();
+    Tick lastEnd = 0;
+    for (const fl::TabNote& x : c.project().notes) lastEnd = std::max(lastEnd, x.endTick());
+    ed->setCaret(lastEnd + fl::kPPQ + 7, 2);  // off the grid on purpose
+    key(page, Qt::Key_7, Qt::NoModifier, "7");
+    n = selected();
+    check(n && n->durationTicks == dotted, QString("Page: a digit adds a note with the last length: %1").arg(n ? name(n->durationTicks) : "none"));
+    if (n) {
+        const std::string id = n->id;
+        const Tick s0 = n->startTick;
+        key(page, Qt::Key_Right, Qt::ControlModifier);
+        const Tick s1 = fl::findNote(c.project(), id)->startTick;
+        check(s1 > s0 && s1 % grid == 0, QString("Page: Ctrl+Right snaps an off-grid note to the next line: %1 -> %2").arg(s0).arg(s1));
+        key(page, Qt::Key_Left, Qt::ControlModifier);
+        const Tick s2 = fl::findNote(c.project(), id)->startTick;
+        check(s2 == s1 - grid, QString("Page: Ctrl+Left: %1").arg(s2));
+    }
+    wait(300);
+    page->grab().save(png);
+    report << QString("notes: %1").arg(c.project().notes.size());
+    report << (ok ? "RESULT ok" : "RESULT FAILED");
+    if (!log.isEmpty()) {
+        QFile f(log);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(report.join('\n').toUtf8() + '\n');
+    }
+    QApplication::exit(ok ? 0 : 1);
+}
+
+// View > Theme and accent colour: opens the dialog from its menu action and clicks theme
+// pictures and accent swatches with real mouse events. Checks that the window follows, that
+// each theme remembers its own accent, that the theme's own swatch forgets the choice again,
+// and that light themes offer their deeper shades. Screenshots: <png> (the window in Graphite
+// with a green accent), <png>_dialog.png (the dialog then), <png>_light.png (Daylight in violet).
+// Your theme and accent choices are put back. RESULT ok or FAILED in the log, exit code 1 on failure.
+void runThemeSmoke(fl::ui::MainWindow& window, const QString& png, const QString& log) {
+    fl::ui::MainWindow* const win = &window;
+    using namespace fl::ui;
+    const QString base = png.left(png.size() - 4);
+    QSettings settings;
+    const QVariant savedTheme = settings.value("ui/theme");
+    std::map<QString, QVariant> savedAccents;
+    settings.beginGroup("ui/accent");
+    for (const QString& k : settings.childKeys()) savedAccents[k] = settings.value(k);
+    settings.endGroup();
+    settings.remove("ui/accent");  // every theme starts with its own accent
+
+    auto report = std::make_shared<QStringList>();
+    auto ok = std::make_shared<bool>(true);
+    auto check = [report, ok](bool cond, const QString& what) {
+        *report << QString(cond ? "ok      " : "FAILED  ") + what;
+        *ok = *ok && cond;
+    };
+    auto finish = [report, ok, log, savedTheme, savedAccents] {
+        QSettings s;
+        s.remove("ui/accent");
+        for (const auto& [k, v] : savedAccents) s.setValue("ui/accent/" + k, v);
+        if (savedTheme.isValid()) s.setValue("ui/theme", savedTheme);
+        else s.remove("ui/theme");
+        *report << (*ok ? "RESULT ok" : "RESULT FAILED");
+        if (!log.isEmpty()) {
+            QFile f(log);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(report->join('\n').toUtf8() + '\n');
+        }
+        QApplication::exit(*ok ? 0 : 1);
+    };
+
+    QAction* action = win->findChild<QAction*>("themeAction");
+    check(action != nullptr, "View menu has 'Theme and accent colour...'");
+    if (!action) return finish();
+    action->trigger();
+    QApplication::processEvents();
+    auto* dialog = win->findChild<ThemeDialog*>();
+    check(dialog && dialog->isVisible(), "the dialog opens");
+    if (!dialog) return finish();
+    dialog->move(win->geometry().right() - dialog->width() - 40, win->geometry().top() + 80);
+
+    auto click = [dialog](const QString& name) {
+        auto* target = dialog->findChild<QWidget*>(name);
+        if (!target) return false;
+        const QPointF pos = QRectF(target->rect()).center();
+        for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+            QMouseEvent ev(type, pos, target->mapToGlobal(pos), Qt::LeftButton,
+                           type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(target, &ev);
+        }
+        QApplication::processEvents();
+        return true;
+    };
+    auto choice = [](const QString& theme, const QString& hue) {
+        for (const AccentChoice& c : accentChoices(themePalette(theme)))
+            if (c.name == hue) return c.color;
+        return QColor();
+    };
+    auto swatchCount = [dialog] {
+        int n = 0;
+        for (QWidget* sw : dialog->findChildren<QWidget*>())
+            if (sw->objectName().startsWith("accentSwatch:") && sw->isVisible()) ++n;
+        return n;
+    };
+
+    // Each step runs after the previous one's 320 ms crossfade.
+    auto steps = std::make_shared<std::vector<std::function<void()>>>();
+    steps->push_back([=] {
+        check(click("themeCard:Graphite") && colors().name == "Graphite", "a click on the Graphite picture switches to Graphite");
+        check(colors().accent == themePalette("Graphite").accent, "Graphite has its own accent (blue)");
+        check(swatchCount() == 11, QString("accent swatches shown: %1 (10 hues + custom)").arg(swatchCount()));
+    });
+    steps->push_back([=] {
+        const QColor green = choice("Graphite", "Green");
+        check(click("accentSwatch:Green") && colors().accent.rgb() == green.rgb(), "a click on Green makes it the accent " + green.name());
+        check(qApp->styleSheet().contains(green.name()), "the style sheet uses it");
+        check(QSettings().value("ui/accent/Graphite").toString() == green.name(), "it is saved for Graphite");
+        check(contrastRatio(colors().onAccent, colors().accent) >= 4.5,
+              QString("text on the accent: %1, contrast %2").arg(colors().onAccent.name()).arg(contrastRatio(colors().onAccent, colors().accent), 0, 'f', 1));
+    });
+    steps->push_back([=] {
+        win->grab().save(png);
+        dialog->grab().save(base + "_dialog.png");
+        check(click("themeCard:Daylight") && colors().name == "Daylight", "a click on Daylight switches theme");
+        check(colors().accent == themePalette("Daylight").accent, "Daylight keeps its own accent (the green was Graphite's)");
+    });
+    steps->push_back([=] {
+        const QColor violet = choice("Daylight", "Violet");
+        check(violet.lightnessF() < choice("Graphite", "Violet").lightnessF(), "a light theme offers a deeper violet than a dark one");
+        check(click("accentSwatch:Violet") && colors().accent.rgb() == violet.rgb(), "Violet on Daylight: " + violet.name());
+        check(colors().handleHover.rgb() == violet.rgb(), "the slider handle follows it (light theme)");
+    });
+    steps->push_back([=] {
+        win->grab().save(base + "_light.png");
+        check(click("themeCard:Graphite") && colors().accent.rgb() == choice("Graphite", "Green").rgb(),
+              "back in Graphite: its green is remembered");
+    });
+    steps->push_back([=] {
+        check(click("accentSwatch:Blue") && colors().accent == themePalette("Graphite").accent,
+              "a click on the theme's own swatch (Blue) restores the original accent");
+        check(!QSettings().contains("ui/accent/Graphite"), "and forgets the choice");
+    });
+    steps->push_back(finish);
+    auto run = std::make_shared<std::function<void(size_t)>>();
+    *run = [steps, run](size_t i) {
+        (*steps)[i]();
+        if (i + 1 < steps->size()) QTimer::singleShot(500, [run, i] { (*run)(i + 1); });
+    };
+    QTimer::singleShot(300, [run] { (*run)(0); });
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1857,6 +2110,19 @@ int main(int argc, char* argv[]) {
                     QApplication::exit(0);
                 });
             });
+        });
+    } else if (cli.isSet(smokeView) && cli.value(smokeView) == "round20") {
+        // Round 20: remembered note length, Ctrl+Left/Right along the grid (runRound20Smoke).
+        const QString png = cli.value(smokeShot), log = cli.value(smokeLog);
+        QTimer::singleShot(600, &window, [&window, &controller, png, log] { runRound20Smoke(controller, window, png, log); });
+    } else if (cli.isSet(smokeView) && cli.value(smokeView) == "theme") {
+        // The theme dialog: theme pictures and accent swatches clicked (runThemeSmoke).
+        const QString path = cli.positionalArguments().isEmpty() ? QString()
+                                                                 : QDir::fromNativeSeparators(cli.positionalArguments().first());
+        const QString png = cli.value(smokeShot), log = cli.value(smokeLog);
+        QTimer::singleShot(0, &window, [&window, path, png, log] {
+            if (!path.isEmpty()) window.openFromCommandLine(path);
+            QTimer::singleShot(path.isEmpty() ? 300 : 2000, &window, [&window, png, log] { runThemeSmoke(window, png, log); });
         });
     } else if (cli.isSet(smokeView) && cli.value(smokeView) == "round19" && !cli.positionalArguments().isEmpty()) {
         // Round 19: quick sound changes, the page keeping its place, the page shadow, preset buttons.

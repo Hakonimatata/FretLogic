@@ -76,6 +76,12 @@ void transpose(Project& p, const IdSet& ids, int semitones);
 void setDurationTicks(Project& p, const IdSet& ids, Tick ticks);
 void scaleDuration(Project& p, const IdSet& ids, double factor);
 void moveNotes(Project& p, const IdSet& ids, Tick deltaTicks);
+// Ctrl+Left/Right in the tab: the notes move one step along the grid. The earliest lands on the
+// next grid line in `direction` (a note off the grid snaps to the nearest line that way) and the
+// others keep their distance to it. Returns the move in ticks: 0 when the earliest note is at
+// the start already. Throws EditError (and changes nothing) when a note would start where
+// another note on its string starts.
+Tick stepNotes(Project& p, const IdSet& ids, int direction, Tick grid);
 void deleteNotes(Project& p, const IdSet& ids);
 std::string addNote(Project& p, Tick start, int string, int fret, Tick durationTicks);
 std::string splitNote(Project& p, const std::string& id);  // returns id of the new second half

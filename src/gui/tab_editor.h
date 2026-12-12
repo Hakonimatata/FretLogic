@@ -37,6 +37,12 @@ public:
     void enterDigit(int digit);
     void editSelection(const QString& label, const std::function<void(Project&, const IdSet&)>& fn);
     void addNoteAt(Tick t, int string, int fret = 0);
+    // Ctrl+Left/Right (or Alt): the selection one step along the grid (stepNotes).
+    void stepSelection(int direction);
+    // New notes (double-click, a digit at the caret) get the length of the last note you added
+    // or the last length you set (note values, + - .); before that one grid step (at least a 1/16).
+    Tick newNoteLength() const;
+    static QString lengthName(Tick t);  // "eighth", "dotted quarter", ... or "1.25 beats"
 
     void deleteSelection();
     void splitSelection();
@@ -86,7 +92,10 @@ signals:
 
 private:
     void updateChoices();
+    void rememberLength();  // the selected note's length becomes the length of new notes
+    void scaleLength(const QString& label, double factor);
     Controller* c_;
+    Tick lastLength_ = 0;  // 0: one grid step
     Tick caretTick_ = 0;
     int caretString_ = 1;
     QString digitBuffer_;

@@ -60,7 +60,7 @@ Inspector::Inspector(Controller* c, TabEditor* editor, QWidget* parent) : QWidge
     outer->addWidget(stack_);
 
     auto* empty = muted(tr("No note selected  ·  click a fret number  ·  digits set the fret  ·  A shows the other strings "
-                           "it can be played on  ·  Ctrl+↑/↓ other string  ·  Shift+↑/↓ transpose  ·  +/− length  ·  L lock"));
+                           "it can be played on  ·  Ctrl+↑/↓ other string  ·  Ctrl+←/→ move along the grid  ·  Shift+↑/↓ transpose  ·  +/− length  ·  L lock"));
     empty->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);  // clipped, never widens the window
     stack_->addWidget(empty);
 
@@ -110,9 +110,8 @@ Inspector::Inspector(Controller* c, TabEditor* editor, QWidget* parent) : QWidge
     for (const auto& [name, ticks] : kDurations) duration_->addItem(tr(name), static_cast<qlonglong>(ticks));
     duration_->setFixedWidth(128);
     connect(duration_, &QComboBox::activated, this, [this] {
-        const Tick t = duration_->currentData().toLongLong();
-        const IdSet ids = c_->selection();
-        c_->edit(tr("Set duration"), [&](Project& p) { setDurationTicks(p, ids, t); });
+        // Through the editor, so new notes get this length too.
+        ed_->setDuration(duration_->currentData().toLongLong());
     });
     h->addWidget(duration_);
     h->addWidget(muted(tr("Vel")));

@@ -134,6 +134,8 @@ configure_file(resources/fretlogic.rc.in ${CMAKE_BINARY_DIR}/fretlogic.rc @ONLY)
 qt_add_executable(FretLogic WIN32
     src/main.cpp
     src/gui/theme.cpp
+    src/gui/theme_dialog.cpp
+    src/gui/palette.cpp
     src/gui/icons.cpp
     src/gui/timeline.cpp
     src/gui/waveform_view.cpp
@@ -163,14 +165,14 @@ if(WIN32)
 endif()
 
 # Regenerates resources/fretlogic.ico from the vector logo (run manually: cmake --build build --target icon).
-add_executable(fl_make_icon EXCLUDE_FROM_ALL tools/make_icon.cpp src/gui/icons.cpp src/gui/theme.cpp)
+add_executable(fl_make_icon EXCLUDE_FROM_ALL tools/make_icon.cpp src/gui/icons.cpp src/gui/theme.cpp src/gui/palette.cpp)
 target_include_directories(fl_make_icon PRIVATE src)
 target_link_libraries(fl_make_icon PRIVATE Qt6::Widgets)
 add_custom_target(icon
     COMMAND fl_make_icon "${CMAKE_SOURCE_DIR}/resources/fretlogic.ico" "${CMAKE_SOURCE_DIR}/resources/fretlogic.png"
     DEPENDS fl_make_icon)
 # Regenerates the installer artwork in resources/installer/ (cmake --build build --target installer_art).
-add_executable(fl_make_installer_art EXCLUDE_FROM_ALL tools/make_installer_art.cpp src/gui/icons.cpp src/gui/theme.cpp)
+add_executable(fl_make_installer_art EXCLUDE_FROM_ALL tools/make_installer_art.cpp src/gui/icons.cpp src/gui/theme.cpp src/gui/palette.cpp)
 target_include_directories(fl_make_installer_art PRIVATE src)
 target_link_libraries(fl_make_installer_art PRIVATE Qt6::Widgets)
 add_custom_target(installer_art
@@ -263,7 +265,10 @@ if(FRETLOGIC_BUILD_TESTS)
     tests/test_effects.cpp
     tests/test_sf2_modulators.cpp
     tests/test_round18.cpp
-    tests/test_round19.cpp)
+    tests/test_round19.cpp
+    tests/test_accent.cpp
+    tests/test_round20.cpp
+    src/gui/palette.cpp)
     target_link_libraries(fl_tests PRIVATE fl_io catch2_main)
     target_include_directories(fl_tests PRIVATE tests)
     target_compile_definitions(fl_tests PRIVATE FL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

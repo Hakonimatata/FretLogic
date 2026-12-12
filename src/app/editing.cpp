@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -703,6 +704,28 @@ void moveNotes(Project& p, const IdSet& ids, Tick delta) {
         markEdited(n);
     }
     sortNotes(p.notes);
+}
+
+Tick stepNotes(Project& p, const IdSet& ids, int direction, Tick grid) {
+    if (ids.empty() || direction == 0 || grid <= 0) return 0;
+    Tick first = std::numeric_limits<Tick>::max();
+    for (const auto& id : ids) first = std::min(first, require(p, id).startTick);
+    Tick target = 0;
+    if (direction > 0) {
+        target = (first / grid + 1) * grid;
+    } else {
+        if (first <= 0) return 0;
+        target = (first - 1) / grid * grid;
+    }
+    const Tick delta = target - first;
+    for (const auto& id : ids) {
+        const TabNote& n = require(p, id);
+        for (const TabNote& o : p.notes)
+            if (!ids.count(o.id) && o.position.string == n.position.string && o.startTick == n.startTick + delta)
+                throw EditError("Another note starts there on the same string");
+    }
+    moveNotes(p, ids, delta);
+    return delta;
 }
 
 void deleteNotes(Project& p, const IdSet& ids) {

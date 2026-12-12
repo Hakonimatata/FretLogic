@@ -57,6 +57,7 @@
 #include "gui/transport_bar.h"
 #include "gui/project_bar.h"
 #include "gui/sound_views.h"
+#include "gui/theme_dialog.h"
 #include "gui/waveform_view.h"
 #include "project/project_file.h"
 #include "tab/rhythm.h"
@@ -190,15 +191,19 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
     buildToolbar();
     if (QMenu* view = menuBar()->findChild<QMenu*>("viewMenu")) {
         view->addSeparator();
-        QMenu* themes = view->addMenu(tr("&Theme"));
-        auto* group = new QActionGroup(themes);
-        for (const QString& name : themeNames()) {
-            QAction* a = themes->addAction(name);
-            a->setCheckable(true);
-            a->setChecked(name == colors().name);
-            group->addAction(a);
-            connect(a, &QAction::triggered, this, [name] { setTheme(*qApp, name); });
-        }
+        // The themes as pictures and the accent colours as swatches; every click applies at once.
+        QAction* theme = view->addAction(tr("&Theme and accent colour..."));
+        theme->setObjectName("themeAction");
+        connect(theme, &QAction::triggered, this, [this] {
+            if (auto* open = findChild<ThemeDialog*>()) {
+                open->raise();
+                open->activateWindow();
+                return;
+            }
+            auto* dialog = new ThemeDialog(this);
+            dialog->setAttribute(Qt::WA_DeleteOnClose);
+            dialog->show();
+        });
         QAction* anim = view->addAction(tr("&Animations"));
         anim->setCheckable(true);
         anim->setChecked(motion::enabled());
@@ -1135,8 +1140,8 @@ void MainWindow::shortcuts() {
            "<tr><td><b>↑ ↓</b></td><td>Move between strings</td></tr>"
            "<tr><td><b>Ctrl+↑/↓</b></td><td>Same pitch on another string</td></tr>"
            "<tr><td><b>Shift+↑/↓</b></td><td>Transpose a semitone</td></tr>"
-           "<tr><td><b>Alt+← →</b></td><td>Move notes by one grid step</td></tr>"
-           "<tr><td><b>Double-click</b></td><td>Add a note</td></tr>"
+           "<tr><td><b>Ctrl+← →</b></td><td>Move the selected notes along the grid (Alt too)</td></tr>"
+           "<tr><td><b>Double-click</b></td><td>Add a note (the last length you used)</td></tr>"
            "<tr><td colspan=2><br><b>Piano roll</b></td></tr>"
            "<tr><td><b>Click / drag</b></td><td>Add a note (it gets the last length used) / move it</td></tr>"
            "<tr><td><b>Shift+drag</b></td><td>On empty space: draw a note and set its length; on a note: copy it</td></tr>"

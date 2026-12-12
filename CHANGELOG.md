@@ -10,6 +10,10 @@ New entries go under **Unreleased**. `build.cmd release X.Y.Z` turns that headin
 
 ## Unreleased
 
+### Note entry in Timeline and Page
+- A new note (double-click, or a fret number typed at the caret) gets the length of the last note you added, or the last length you set with the note values, + − . or the note bar's *Length* box. Before that it is one grid step.
+- Ctrl+← / → moves the selected notes one step along the grid, just as Ctrl+↑ / ↓ moves a note to another string. A note off the grid snaps to the next grid line. Alt+← / → does the same; plain ← / → still goes to the previous or next note.
+
 ### Faster sound changes
 - A change of the sound or an effect is heard within about a tenth of a second (an effect) to a quarter of a second (the guitar's tone) instead of one to two seconds: a few seconds from the playhead are rendered first and laid into the playing track, and the rest of the song follows in the background.
 - While a knob is turned you hear it change as you go (about ten updates a second), not only after you let go.
@@ -22,6 +26,11 @@ New entries go under **Unreleased**. `build.cmd release X.Y.Z` turns that headin
 
 ### Project bar
 - The transcription settings (chords or single notes, the note model, techniques, tempo, *Advanced*) moved from their own button to an arrow right beside **Analyze**, where you use them. They open under the Analyze button.
+
+### Theme and accent colour
+- Pick the highlight colour (the accent: playhead, selection, main buttons, everything that is switched on) for each theme. Each theme remembers its own; the theme's original is one click away.
+- *View › Theme and accent colour…* replaces the Theme menu: every theme is shown as a small picture of the window in its colours, the accents as colour swatches, with real buttons, a check box and a slider as a preview. Every click applies at once and the window stays usable beside it.
+- The ten accents come in a bright shade for dark themes and a deeper one for light themes, so they always stand out, and the text on them stays readable. Any other colour can be picked from the wheel.
 
 ### Window
 - The title bar at the top of the window takes the theme's colours (Windows 11), in dark and light mode.

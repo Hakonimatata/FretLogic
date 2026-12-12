@@ -105,11 +105,12 @@ Ichiyanagi classical guitar (22 MB, a real nylon guitar sampled by Kazuma Yamamo
 4. Correct notes:
    - Click a note, then type a fret.
    - Ctrl+↑/↓ plays the same pitch on another string.
+   - Ctrl+←/→ moves the selected notes one step along the grid (a note off the grid snaps to the next line).
    - Shift+↑/↓ transposes.
    - +/− changes the duration.
    - S splits, J merges, L locks, Del deletes, Esc clears the selection.
    - H hammer-on/pull-off, / slide, B bend, N harmonic, R let ring (or the toolbar).
-   - Double-click a string to add a note.
+   - Double-click a string to add a note. It gets the length of the last note you added (or the last length you set), in Timeline and Page.
    - Right-click for alternatives.
 5. Listen to the result. Choose *Original*, *Tab*, *Both* or *A/B*. Right-drag in the waveform to
    set a loop (Esc removes it); click or drag with the left button to scrub. Slow down to 50–90 % for fast passages.
@@ -143,6 +144,8 @@ Ichiyanagi classical guitar (22 MB, a real nylon guitar sampled by Kazuma Yamamo
    playhead back where playback started (the return button in the transport, or Playback ›
    Return to Start on Stop, turns this off).
    Views, themes and panels move with short animations; *View › Animations* turns them off.
+   *View › Theme and accent colour…* shows the themes as pictures and the highlight colour as
+   swatches; each theme keeps the accent you pick for it.
    A quiet recording: right-click its clip › *Clip Gain* › *Normalize*.
    Edit the audio like clips: drag a clip header to move it (it stops against the next clip),
    drag its edges to trim, S to split at the playhead, Del to delete, M to mute (right-click

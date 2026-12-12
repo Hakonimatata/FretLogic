@@ -145,13 +145,56 @@ void TabEditor::editSelection(const QString& label, const std::function<void(Pro
     c_->edit(label, [&](Project& p) { fn(p, ids); });
 }
 
+Tick TabEditor::newNoteLength() const {
+    if (lastLength_ > 0) return lastLength_;
+    return std::max(gridTicks(c_->project().settings.grid), kPPQ / 4);
+}
+
+QString TabEditor::lengthName(Tick t) {
+    const std::pair<Tick, const char*> names[] = {
+        {4 * kPPQ, QT_TR_NOOP("whole")},          {3 * kPPQ, QT_TR_NOOP("dotted half")},
+        {2 * kPPQ, QT_TR_NOOP("half")},           {kPPQ * 3 / 2, QT_TR_NOOP("dotted quarter")},
+        {kPPQ, QT_TR_NOOP("quarter")},            {kPPQ * 3 / 4, QT_TR_NOOP("dotted eighth")},
+        {kPPQ / 2, QT_TR_NOOP("eighth")},         {kPPQ / 3, QT_TR_NOOP("eighth triplet")},
+        {kPPQ / 4, QT_TR_NOOP("sixteenth")},      {kPPQ / 6, QT_TR_NOOP("sixteenth triplet")},
+        {kPPQ / 8, QT_TR_NOOP("thirty-second")}};
+    for (const auto& [ticks, name] : names)
+        if (ticks == t) return tr(name);
+    return tr("%1 beats").arg(static_cast<double>(t) / kPPQ, 0, 'g', 3);
+}
+
+void TabEditor::rememberLength() {
+    if (const TabNote* n = c_->primaryTabNote(); n && n->durationTicks > 0) lastLength_ = n->durationTicks;
+}
+
 void TabEditor::addNoteAt(Tick t, int string, int fret) {
     std::string id;
-    const Tick dur = std::max(gridTicks(c_->project().settings.grid), kPPQ / 4);
+    const Tick dur = newNoteLength();
     if (c_->edit(tr("Add note"), [&](Project& p) { id = addNote(p, t, string, fret, dur); })) {
         c_->select({id}, id);
-        emit hint(tr("Note added - type a fret number to change it"));
+        emit hint(tr("Note added (%1, the last length you used) - type a fret number to change it").arg(lengthName(dur)));
     }
+}
+
+void TabEditor::stepSelection(int direction) {
+    const IdSet ids = c_->selection();
+    if (ids.empty()) return;
+    const Tick grid = gridTicks(c_->project().settings.grid);
+    Tick moved = 0;
+    if (!c_->edit(ids.size() > 1 ? tr("Move notes") : tr("Move note"),
+                  [&](Project& p) { moved = stepNotes(p, ids, direction, grid); }))
+        return;
+    if (moved == 0) {
+        emit hint(tr("Already at the start"));
+        return;
+    }
+    if (const TabNote* n = c_->primaryTabNote()) {
+        caretTick_ = n->startTick;
+        caretString_ = n->position.string;
+        if (!c_->isPlaying()) c_->seek(c_->project().tempoMap.ticksToSeconds(static_cast<double>(n->startTick)));
+        emit ensureVisible(n->startTick);
+    }
+    emit caretChanged();
 }
 
 void TabEditor::enterDigit(int digit) {
@@ -168,9 +211,8 @@ void TabEditor::enterDigit(int digit) {
         c_->edit(tr("Set fret %1").arg(fret), [&](Project& p) { setFret(p, id, fret); });
     } else {
         std::string id;
-        const Tick dur = gridTicks(c_->project().settings.grid);
-        if (c_->edit(tr("Add note"),
-                     [&](Project& p) { id = addNote(p, caretTick_, caretString_, fret, std::max(dur, kPPQ / 4)); }))
+        const Tick dur = newNoteLength();
+        if (c_->edit(tr("Add note"), [&](Project& p) { id = addNote(p, caretTick_, caretString_, fret, dur); }))
             c_->select({id}, id);
     }
     emit caretChanged();
@@ -261,6 +303,12 @@ void TabEditor::toggleLetRing() {
 
 void TabEditor::setDuration(Tick ticks) {
     editSelection(tr("Set duration"), [ticks](Project& p, const IdSet& ids) { setDurationTicks(p, ids, ticks); });
+    rememberLength();
+}
+
+void TabEditor::scaleLength(const QString& label, double factor) {
+    editSelection(label, [factor](Project& p, const IdSet& ids) { scaleDuration(p, ids, factor); });
+    rememberLength();
 }
 
 void TabEditor::legato() {
@@ -313,8 +361,8 @@ bool TabEditor::handleKey(QKeyEvent* e) {
         case Qt::Key_Left:
         case Qt::Key_Right: {
             const int dir = key == Qt::Key_Right ? 1 : -1;
-            if (alt && !c_->selection().empty()) {
-                editSelection(tr("Move notes"), [&](Project& p, const IdSet& ids) { moveNotes(p, ids, dir * grid); });
+            if ((ctrl || alt) && !c_->selection().empty()) {
+                stepSelection(dir);  // along the grid, as Ctrl+Up/Down moves between strings
             } else if (c_->selection().empty() && !ctrl) {
                 caretTick_ = std::max<Tick>(0, caretTick_ + dir * grid);
                 emit ensureVisible(caretTick_);
@@ -342,14 +390,14 @@ bool TabEditor::handleKey(QKeyEvent* e) {
         case Qt::Key_Plus:
         case Qt::Key_Equal:
             if (ctrl) return false;
-            editSelection(tr("Longer"), [](Project& p, const IdSet& ids) { scaleDuration(p, ids, 2.0); });
+            scaleLength(tr("Longer"), 2.0);
             return true;
         case Qt::Key_Minus:
             if (ctrl) return false;
-            editSelection(tr("Shorter"), [](Project& p, const IdSet& ids) { scaleDuration(p, ids, 0.5); });
+            scaleLength(tr("Shorter"), 0.5);
             return true;
         case Qt::Key_Period:
-            editSelection(tr("Dotted"), [](Project& p, const IdSet& ids) { scaleDuration(p, ids, 1.5); });
+            scaleLength(tr("Dotted"), 1.5);
             return true;
         case Qt::Key_Home:
             if (!c_->project().notes.empty()) selectNote(c_->project().notes.front().id, false, false);

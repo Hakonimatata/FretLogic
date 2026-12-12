@@ -283,3 +283,10 @@ Bedre effekter:
 - "... to save" virker litt rart. Få en finere knapp for å lagre preset.
 
 - Page har en tendens til å flytte seg (bli scrollet nedover) når jeg går ut og inn av den. Fiks dette.
+
+
+## Runde 20
+
+- Når jeg legger ned noter i timeline og page så vil jeg at duration huskes fra sist note jeg la ned. 
+
+- når jeg har en note markert så kan jeg bruke ctrl opp og ned for å bytte streng som er veldig fint, men kan vi også få pil høyre og venstre for å flytte den i tid langs gridet?
