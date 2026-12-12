@@ -28,8 +28,8 @@ Versjonsnummeret endres ikke, og ingenting committes.
 ## Release (ny versjon)
 
 1. Sørg for at alt er merget til `main` og at `CHANGELOG.md` har punkter under `## Unreleased`.
-2. Arbeidskopien må være helt ren, også uten filer git ikke følger med på (for eksempel `promo\`).
-   Commit dem, eller flytt dem midlertidig ut av repo-mappen.
+2. Arbeidskopien må være helt ren (`git status` viser ingenting), også uten nye filer git ikke
+   følger med på. Commit dem, legg dem i `.gitignore` (som `promo\`), eller flytt dem ut av repo-mappen.
 3. Kjør:
 
    ```powershell
