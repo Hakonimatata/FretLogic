@@ -28,3 +28,4 @@ research/model_eval/*/.venv/
 resources/models/guitar_gaps.onnx
 # The SoundFont (32 MB) is installed locally by tools/fetch_soundfont.sh
 resources/soundfonts/*.sf2
+/promo/
