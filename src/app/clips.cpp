@@ -5,6 +5,7 @@
 #include <limits>
 
 #include "core/notes.h"
+#include "core/warp.h"
 
 namespace fl {
 
@@ -68,13 +69,9 @@ std::optional<std::string> splitClip(Project& p, const std::string& id, double a
     materializeClips(p);
     AudioClip* c = findMutable(p, id);
     if (!c || atS <= c->startS + kMinClipS || atS >= c->endS() - kMinClipS) return std::nullopt;
-    AudioClip right = *c;
+    AudioClip right = clipPartFrom(*c, atS);  // warp markers follow (core/warp.h)
     right.id = newId();
-    const double leftLen = atS - c->startS;
-    right.startS = atS;
-    right.sourceStartS = c->sourceStartS + leftLen;
-    right.lengthS = c->lengthS - leftLen;
-    c->lengthS = leftLen;
+    clipEndAt(*c, atS);
     p.clips.push_back(right);
     return right.id;
 }
@@ -94,6 +91,36 @@ bool removeClip(Project& p, const std::string& id) {
     const auto before = p.clips.size();
     std::erase_if(p.clips, [&](const AudioClip& c) { return c.id == id; });
     return p.clips.size() != before;
+}
+
+double freeStartFrom(const Project& p, int lane, double fromS, double lengthS) {
+    std::vector<AudioClip> on;
+    for (const AudioClip& c : effectiveClips(p))
+        if (c.lane == lane) on.push_back(c);
+    std::sort(on.begin(), on.end(), [](const AudioClip& a, const AudioClip& b) { return a.startS < b.startS; });
+    double t = std::max(0.0, fromS);
+    for (const AudioClip& c : on)  // sorted by start: each clip in the way pushes t past its end
+        if (c.endS() > t + 1e-9 && c.startS < t + lengthS - 1e-9) t = c.endS();
+    return t;
+}
+
+std::string pasteClip(Project& p, const AudioClip& source, double startS, int lane) {
+    materializeClips(p);
+    AudioClip c = source;
+    c.id = newId();
+    c.lane = std::clamp(lane, 0, 63);
+    c.startS = freeStartFrom(p, c.lane, startS, c.lengthS);
+    p.clips.push_back(c);
+    return c.id;
+}
+
+std::optional<std::string> duplicateClip(Project& p, const std::string& id) {
+    for (const AudioClip& c : effectiveClips(p))
+        if (c.id == id) {
+            const AudioClip copy = c;  // pasteClip may make the list explicit
+            return pasteClip(p, copy, copy.endS(), copy.lane);
+        }
+    return std::nullopt;
 }
 
 double freeClipStart(const Project& p, const std::string& id, int lane, double desiredS, double lengthS) {
@@ -154,9 +181,21 @@ bool trimClip(Project& p, const std::string& id, double startS, double endS) {
     AudioClip* c = findMutable(p, id);
     if (!c) return false;
     const double srcLen = sourceDurationS(p, c->take);
+    const auto [roomLo, roomHi] = clipRoom(p, id);
+    if (!c->warp.empty()) {
+        // A warped clip trims inside its audio only (its map stays where it is).
+        double s = std::max({startS, c->startS, roomLo});
+        double e = std::min(endS, roomHi);
+        if (srcLen > 0) e = std::min(e, timelineAt(*c, srcLen));
+        if (e - s < kMinClipS) return false;
+        AudioClip t = clipPartFrom(*c, s);
+        clipEndAt(t, e);
+        t.id = c->id;
+        *c = t;
+        return true;
+    }
     // Timeline time t plays source time t - (startS - sourceStartS).
     const double offset = c->startS - c->sourceStartS;
-    const auto [roomLo, roomHi] = clipRoom(p, id);
     double s = std::max({startS, offset, roomLo});
     double e = std::min(endS, roomHi);
     if (srcLen > 0) e = std::min(e, offset + srcLen);
@@ -196,15 +235,12 @@ int cutRange(Project& p, double fromS, double toS, std::optional<int> lane) {
         ++changed;
         if (c.startS < fromS - kMinClipS) {  // the part before the range
             AudioClip left = c;
-            left.lengthS = fromS - c.startS;
+            clipEndAt(left, fromS);
             out.push_back(left);
         }
         if (c.endS() > toS + kMinClipS) {  // the part after it
-            AudioClip right = c;
+            AudioClip right = clipPartFrom(c, toS);
             right.id = c.startS < fromS - kMinClipS ? newId() : c.id;
-            right.startS = toS;
-            right.sourceStartS = c.sourceStartS + (toS - c.startS);
-            right.lengthS = c.endS() - toS;
             out.push_back(right);
         }
     }
@@ -242,6 +278,47 @@ std::string addTakeClip(Project& p, const AudioTake& take, double startS, TakeMo
     return c.id;
 }
 
+std::vector<std::string> addLoopTakeClips(Project& p, const AudioTake& take, double startS, double passS, int lane,
+                                          double minPartS) {
+    std::vector<std::string> ids;
+    const double total = take.ref.durationS;
+    if (!(passS > kMinClipS) || total < kMinClipS) return ids;
+    int passes = static_cast<int>(std::floor(total / passS + 1e-9));
+    const double rest = total - passes * passS;
+    const bool partial = rest >= std::max(kMinClipS, minPartS);
+    if (partial) ++passes;
+    if (passes == 0) return ids;
+    // Pass 1 goes where a plain take would go; it is cut to one pass.
+    const std::string first = addTakeClip(p, take, startS, TakeMode::Overwrite, lane);
+    int heard = partial && passes > 1 ? passes - 2 : passes - 1;  // the last full pass
+    int firstLane = lane;
+    for (AudioClip& c : p.clips)
+        if (c.id == first) {
+            c.lengthS = std::min(c.lengthS, passS);
+            firstLane = c.lane;
+        }
+    ids.push_back(first);
+    for (int k = 1; k < passes; ++k) {
+        AudioClip c;
+        c.id = newId();
+        c.take = take.id;
+        c.startS = startS;
+        c.sourceStartS = k * passS;
+        c.lengthS = std::min(passS, total - k * passS);
+        c.lane = std::clamp(std::max(firstLane + 1, nextFreeLane(p)), 0, 63);
+        LaneSettings s = laneSettings(p, c.lane);
+        if (s.name.empty()) {
+            s.name = "Pass " + std::to_string(k + 1);
+            setLaneSettings(p, c.lane, s);
+        }
+        p.clips.push_back(c);
+        ids.push_back(c.id);
+    }
+    for (size_t k = 0; k < ids.size(); ++k)
+        if (static_cast<int>(k) != heard) setClipMuted(p, ids[k], true);
+    return ids;
+}
+
 // ------------------------------------------------------------------ lanes
 
 LaneSettings laneSettings(const Project& p, int lane) {
@@ -253,6 +330,41 @@ void setLaneSettings(Project& p, int lane, const LaneSettings& s) {
     if (p.lanes.size() <= static_cast<size_t>(lane)) p.lanes.resize(static_cast<size_t>(lane) + 1);
     p.lanes[static_cast<size_t>(lane)] = s;
     while (!p.lanes.empty() && p.lanes.back() == LaneSettings{}) p.lanes.pop_back();  // keep files tidy
+}
+
+int setLanesMuted(Project& p, const std::vector<int>& lanes, bool muted) {
+    int changed = 0;
+    for (int lane : lanes) {
+        if (lane < 0 || lane > 63) continue;
+        LaneSettings s = laneSettings(p, lane);
+        if (s.muted == muted) continue;
+        s.muted = muted;
+        setLaneSettings(p, lane, s);
+        ++changed;
+    }
+    return changed;
+}
+
+bool laneSoloed(const Project& p, int lane) {
+    const int n = laneCount(p);
+    if (n < 2 || lane < 0 || lane >= n || laneSettings(p, lane).muted) return false;
+    for (int l = 0; l < n; ++l)
+        if (l != lane && !laneSettings(p, l).muted) return false;
+    return true;
+}
+
+bool soloLane(Project& p, int lane) {
+    const int n = laneCount(p);
+    if (lane < 0 || lane >= n) return false;
+    std::vector<int> all(static_cast<size_t>(n));
+    for (int l = 0; l < n; ++l) all[static_cast<size_t>(l)] = l;
+    if (laneSoloed(p, lane)) {
+        setLanesMuted(p, all, false);
+        return false;
+    }
+    setLanesMuted(p, all, true);
+    setLanesMuted(p, {lane}, false);
+    return true;
 }
 
 std::string laneName(const Project& p, int lane) {

@@ -15,9 +15,11 @@
 #include "core/pitch.h"
 #include "guitar/fretboard.h"
 #include "gui/controller.h"
+#include "gui/recorder.h"
 #include "gui/tab_editor.h"
 #include "gui/theme.h"
 #include "gui/timeline.h"
+#include "gui/transcribing.h"
 #include "gui/waveform_view.h"
 
 namespace fl::ui {
@@ -115,6 +117,17 @@ PianoRollView::PianoRollView(Controller* controller, TimelineModel* timeline, QW
     });
     connect(c_, &Controller::highlightChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::playbackSettingsChanged, this, qOverload<>(&QWidget::update));
+    // The live notes of a take being recorded (Description.md "Runde 21"): ten repaints a second.
+    connect(c_->recorder(), &Recorder::liveUpdated, this, [this, n = 0]() mutable {
+        if (!c_->recorder()->active() || ++n % 3 == 0) {
+            followLiveNotes();
+            update();
+        }
+    });
+    connect(c_->recorder(), &Recorder::stateChanged, this, qOverload<>(&QWidget::update));
+    followTranscribing(
+        this, c_, tl_,
+        [this] { return QRectF(tl_->leftMargin(), kRuler, width() - tl_->leftMargin(), rollBottom() - kRuler); }, false);
     connect(c_, &Controller::positionChanged, this, [this](double s) {
         const double x = tl_->xForTime(s);
         if (std::abs(x - lastPlayheadX_) >= 1.0) {
@@ -315,6 +328,25 @@ bool PianoRollView::anyNoteInView() const {
     return false;
 }
 
+// While recording: a live note above or below the rows in view scrolls them (the least it
+// takes), unless you are dragging something.
+void PianoRollView::followLiveNotes() {
+    if (!c_->recorder()->active() || drag_ != Drag::None || !isVisible()) return;
+    int lo = 999, hi = -999;
+    for (const LiveNote& n : c_->recorder()->liveNotes()) {
+        lo = std::min(lo, n.pitch);
+        hi = std::max(hi, n.pitch);
+    }
+    if (hi < lo) return;
+    const int top = highPitch() - scrollRow_, rowsShown = std::max(1, visibleRows() - 1);
+    const int bottom = top - rowsShown + 1;
+    const int before = scrollRow_;
+    if (hi > top) scrollRow_ -= hi - top + 1;
+    else if (lo < bottom) scrollRow_ += std::min(bottom - lo + 1, std::max(0, top - hi));  // keep the highest in view
+    clampScroll();
+    if (scrollRow_ != before) update();
+}
+
 // Scrolls so the notes (or, without notes, the middle of the guitar's range) are centred.
 void PianoRollView::centreOnNotes() {
     centrePending_ = false;
@@ -336,6 +368,30 @@ void PianoRollView::centreOnNotes() {
 
 // `d` is the note whose edge is dragged; `left` says which edge (passed in, because the
 // release handler has already cleared drag_).
+double PianoRollView::seekTime(double x, bool free) const {
+    // The playhead snaps to the piano roll's grid, Alt: free (FL Studio).
+    if (free) return std::max(0.0, tl_->timeForX(x));
+    return std::max(0.0, c_->project().tempoMap.ticksToSeconds(static_cast<double>(snapped(ticksAtX(x), false))));
+}
+
+std::optional<NoteJunction> PianoRollView::junctionAt(QPointF pos) const {
+    Part part = Part::None;
+    const TabNote* n = noteAt(pos, &part);
+    if (!n || (part != Part::LeftEdge && part != Part::RightEdge)) return std::nullopt;
+    const Project& proj = c_->project();
+    IdSet among;
+    if (c_->selection().size() > 1 && c_->selection().count(n->id)) {
+        among = c_->selection();
+    } else {
+        for (const TabNote& m : proj.notes)
+            if (fl::isVisible(proj, m)) among.insert(m.id);
+    }
+    // The edge under the mouse: the right edge is where the note ends, the left where it starts.
+    NoteJunction j = findJunction(proj, part == Part::RightEdge ? n->endTick() : n->startTick, among);
+    if (!j.valid()) return std::nullopt;
+    return j;
+}
+
 std::pair<Tick, Tick> PianoRollView::resizedSpan(const TabNote& n, const TabNote& d, bool left) const {
     const Tick minLen = std::max<Tick>(resizeMin_, kPPQ / 32);
     if (left) {
@@ -490,6 +546,14 @@ void PianoRollView::paintEvent(QPaintEvent* ev) {
         const QRectF r = noteRect(n);
         // A moved or resized note is drawn where it goes, as it will look (FL Studio); a
         // Shift+drag copy leaves the original in place.
+        if (const auto jp = junctionPreview_.find(n.id); jp != junctionPreview_.end() && drag_ == Drag::Junction) {
+            // Shift+drag where notes meet: drawn where the meeting point goes.
+            TabNote g = n;
+            std::tie(g.startTick, g.durationTicks) = jp->second;
+            const QRectF gr = noteRect(g);
+            if (gr.intersects(exposed)) paintNote(gr, g, selected, false);
+            continue;
+        }
         const bool live = dragging || (selected && resizing);
         if ((!live || clone_) && r.intersects(exposed)) paintNote(r, n, selected && !(live && clone_), false);
         if (live) {
@@ -536,6 +600,33 @@ void PianoRollView::paintEvent(QPaintEvent* ev) {
         p.setPen(QPen(pal.accent, 1, Qt::DashLine));
         p.setBrush(f);
         p.drawRect(rubber_);
+    }
+    // While recording: the notes heard so far, red outlines on their pitch rows (they become
+    // real notes when the take is transcribed). After the take they stay, faded and dashed,
+    // until the transcription is done.
+    const Recorder* rec = c_->recorder();
+    if (rec->active() || !rec->pendingNotes().empty()) {
+        const bool pending = !rec->active();
+        p.save();
+        p.setClipRect(QRectF(area).intersected(exposed));
+        QColor fill = pal.record;
+        fill.setAlpha(pending ? 40 : 70);
+        p.setBrush(fill);
+        p.setPen(QPen(pal.record, 1.2, pending ? Qt::DashLine : Qt::SolidLine));
+        for (const LiveNote& n : pending ? rec->pendingNotes() : rec->liveNotes()) {
+            const double x0 = tl_->xForTime(n.onsetS), x1 = tl_->xForTime(std::max(n.offsetS, n.onsetS + 0.05));
+            if (x1 < exposed.left() || x0 > exposed.right()) continue;
+            const QRectF r(x0, pitchTop(n.pitch) + 1, std::max(4.0, x1 - x0 - 1), rh - 2);
+            if (!r.intersects(exposed)) continue;
+            p.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5));
+        }
+        p.restore();
+    }
+    {
+        p.save();
+        p.setClipRect(QRectF(area).intersected(exposed));
+        paintTranscribingIn(p, *c_, *tl_, QRectF(area), false);
+        p.restore();
     }
     p.setRenderHint(QPainter::Antialiasing, false);
     p.setClipRect(ev->rect());
@@ -676,7 +767,7 @@ void PianoRollView::mousePressEvent(QMouseEvent* e) {
     if (pressPos_.y() >= rollBottom()) return;  // the gap above the lane
     if (pressPos_.y() < kRuler) {
         drag_ = Drag::Seek;
-        c_->seek(std::max(0.0, tl_->timeForX(pressPos_.x())));
+        c_->seek(seekTime(pressPos_.x(), free));
         return;
     }
     const int pitch = pitchAtY(pressPos_.y());
@@ -704,6 +795,15 @@ void PianoRollView::mousePressEvent(QMouseEvent* e) {
         dragNote_ = n->id;
         lastLength_ = n->durationTicks;  // new notes get this length (FL Studio)
         if (shift) {
+            // Shift+drag on the edge where two notes meet moves that point: the first note
+            // ends and the next one starts there (FL Studio).
+            if (const auto j = junctionAt(pressPos_)) {
+                junction_ = *j;
+                junctionPreview_.clear();
+                drag_ = Drag::Junction;
+                setCursor(Qt::SplitHCursor);
+                return;
+            }
             // Shift+drag copies the note (the selection, if it is part of it); a Shift+click
             // without moving toggles it in the selection.
             clone_ = true;
@@ -772,13 +872,17 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* e) {
         const TabNote* n = pos.y() >= kRuler ? noteAt(pos, &part) : nullptr;
         const bool ctrl = e->modifiers() & Qt::ControlModifier, shift = e->modifiers() & Qt::ShiftModifier;
         if (ctrl && pos.y() >= kRuler && pos.x() >= tl_->leftMargin()) setCursor(Qt::CrossCursor);
+        else if (n && shift && junctionAt(pos)) setCursor(Qt::SplitHCursor);
         else if (n && shift) setCursor(Qt::DragCopyCursor);
         else if (n && (part == Part::LeftEdge || part == Part::RightEdge)) setCursor(Qt::SizeHorCursor);
         else if (n) setCursor(Qt::SizeAllCursor);
         else if (pos.x() >= tl_->leftMargin() && pos.y() >= kRuler) setCursor(Qt::CrossCursor);
         else setCursor(Qt::ArrowCursor);
         setHoverPitch(pos.y() >= kRuler ? pitchAtY(pos.y()) : -1);
-        if (n) {
+        if (n && shift && junctionAt(pos)) {
+            emit hint(tr("Shift+drag: move where the notes meet - the first ends and the next starts there "
+                         "(Alt: no snapping)"));
+        } else if (n) {
             emit hint(tr("%1 on string %2, fret %3, velocity %4 - drag to move, right-click to delete, "
                          "Shift+right-click to mute, Alt+wheel = velocity")
                           .arg(QString::fromStdString(noteName(n->pitch)))
@@ -798,7 +902,7 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* e) {
     resizeMin_ = minLen;
     switch (drag_) {
     case Drag::Seek:
-        c_->seek(std::max(0.0, tl_->timeForX(pos.x())));
+        c_->seek(seekTime(pos.x(), free));
         break;
     case Drag::Pan:
         tl_->setScroll(panScrollS_ - (pos.x() - pressPos_.x()) / tl_->pixelsPerSecond());
@@ -866,6 +970,14 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* e) {
         const Tick end = n->endTick();
         spanStart_ = std::min(end - minLen, snapped(ticksAtX(pos.x()), free));
         spanLength_ = end - spanStart_;
+        update();
+        break;
+    }
+    case Drag::Junction: {
+        junctionPreview_.clear();
+        if (moved_)
+            for (const NoteSpan& s : junctionSpans(c_->project(), junction_, snapped(ticksAtX(pos.x()), free), minLen))
+                junctionPreview_[s.id] = {s.start, s.durationTicks};
         update();
         break;
     }
@@ -972,6 +1084,16 @@ void PianoRollView::mouseReleaseEvent(QMouseEvent* e) {
     case Drag::Pan:
         setCursor(Qt::CrossCursor);
         break;
+    case Drag::Junction: {
+        std::vector<NoteSpan> spans;
+        for (const auto& [id, span] : junctionPreview_) spans.push_back({id, span.first, span.second});
+        junctionPreview_.clear();
+        setCursor(Qt::SplitHCursor);
+        if (moved_ && !spans.empty())
+            c_->edit(tr("Move where notes meet"), [&](Project& p) { setNoteSpans(p, spans); });
+        update();
+        break;
+    }
     case Drag::Move:
         if (clone_) {
             setCursor(Qt::SizeAllCursor);

@@ -38,6 +38,9 @@ int deleteHiddenNotes(Project& p);
 // Technique of the given notes (a hammer-on/pull-off is chosen from the pitch of the
 // previous note on the same string). Throws if a legato note has no previous note.
 void setTechnique(Project& p, const IdSet& ids, Technique t);
+// The same after Select Alike: a selected run on a string (the 2 and the 3 of a hammer-on) counts
+// only within one group (one place), never from the end of one place to the start of the next.
+void setTechnique(Project& p, const std::vector<std::vector<std::string>>& groups, Technique t);
 void toggleLetRing(Project& p, const IdSet& ids);
 
 // ---- analysis results -> tablature
@@ -113,6 +116,18 @@ struct NoteSpan {
     Tick durationTicks = 0;
 };
 void setNoteSpans(Project& p, const std::vector<NoteSpan>& spans);
+// Where notes meet (FL Studio: Shift+drag the edge between two notes in the piano roll): the
+// notes of `among` that end exactly at `at`, and those that start there.
+struct NoteJunction {
+    Tick at = 0;
+    std::vector<std::string> ending, starting;
+    bool valid() const { return !ending.empty() && !starting.empty(); }
+};
+NoteJunction findJunction(const Project& p, Tick at, const IdSet& among);
+// The spans with the meeting point moved to `to`: the ending notes end there, the starting
+// notes start there and keep their end. `to` is clamped so every note keeps at least
+// minLength. Only notes that change are returned.
+std::vector<NoteSpan> junctionSpans(const Project& p, const NoteJunction& j, Tick to, Tick minLength);
 // FL Studio's quick legato (Ctrl+L): each note lasts until the next of the given notes starts
 // (notes that start together end together); the last ones keep their length. Returns how
 // many notes changed; throws when none would.

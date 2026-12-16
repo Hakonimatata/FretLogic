@@ -70,6 +70,7 @@ private:
     Controller* c_;
     TimelineModel* timeline_;
     WaveformView* waveform_;
+    bool clipTarget() const;  // Ctrl+C / X / D go to the selected audio clip
     TabPane* pane_;
     TransportBar* transport_;
     ProjectBar* projectBar_;  // the song's settings, import, Analyze, undo and export (the top row)
@@ -92,7 +93,7 @@ private:
     QAction *legatoAct_ = nullptr;
     QAction *newAct_, *openAct_, *saveAct_, *saveAsAct_, *importAct_, *importMidiAct_, *recordAct_, *relinkAct_, *importRefAct_, *embedAct_, *exportPdfAct_, *exportMidiAct_, *exportVideoAct_;
     QAction *undoAct_, *redoAct_, *cutAct_, *copyAct_, *pasteAct_, *deleteAct_, *selectAllAct_, *splitAct_, *mergeAct_,
-        *lockAct_, *duplicateAct_;
+        *lockAct_, *duplicateAct_, *selectAlikeAct_ = nullptr, *highlightAlikeAct_ = nullptr;
     QAction *analyzeAct_, *analyzeLoopAct_, *cancelAct_;
     QAction *playAct_, *stopAct_, *loopAct_, *metronomeAct_, *modeActs_[4];
     QAction *zoomInAct_, *zoomOutAct_, *fitAct_, *followAct_;

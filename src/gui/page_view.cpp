@@ -1,6 +1,7 @@
 #include "gui/page_view.h"
 
 #include <QContextMenuEvent>
+#include <QFontMetricsF>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMouseEvent>
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "app/alike.h"
 #include "app/editing.h"
 #include "core/pitch.h"
 #include "export/tab_layout.h"
@@ -17,6 +19,7 @@
 #include "gui/recorder.h"
 #include "gui/tab_editor.h"
 #include "gui/theme.h"
+#include "gui/transcribing.h"
 
 namespace fl::ui {
 
@@ -49,15 +52,34 @@ PageView::PageView(Controller* c, TabEditor* editor, QWidget* parent) : QWidget(
     connect(c_, &Controller::selectionChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::highlightChanged, this, qOverload<>(&QWidget::update));
     connect(ed_, &TabEditor::caretChanged, this, qOverload<>(&QWidget::update));
+    connect(ed_, &TabEditor::alikeChanged, this, qOverload<>(&QWidget::update));
     connect(ed_, &TabEditor::positionsChanged, this, [this] {
         hoverPosition_ = -1;
         update();
     });
     // The live notes of a take being recorded: the playhead's line, about ten times a second.
+    // The page grows with the take (Description.md "Runde 21": the notes piled up at the end).
     connect(c_->recorder(), &Recorder::liveUpdated, this, [this, n = 0]() mutable {
-        if (++n % 3 == 0) update(lastSysRect_.isNull() ? rect() : lastSysRect_);
+        if (followLiveTake()) return;
+        if (!c_->recorder()->active()) update();  // the faded notes went
+        else if (++n % 3 == 0) update(lastSysRect_.isNull() ? rect() : lastSysRect_);
     });
-    connect(c_->recorder(), &Recorder::stateChanged, this, qOverload<>(&QWidget::update));
+    connect(c_->recorder(), &Recorder::stateChanged, this, [this] {
+        if (!followLiveTake()) update();
+    });
+    // While a take (or anything) is transcribed: a pill at the top of what you see.
+    connect(c_, &Controller::analysisStarted, this, qOverload<>(&QWidget::update));
+    connect(c_, &Controller::analysisFinished, this, qOverload<>(&QWidget::update));
+    // Where it was drawn last is repainted too: the page scrolls under it.
+    auto movePill = [this] {
+        const QRect r = pillRect();
+        update(r.united(lastPill_));
+        lastPill_ = r;
+    };
+    connect(c_, &Controller::analysisProgress, this, movePill);
+    connect(c_, &Controller::analysisAnimated, this, [this, movePill] {
+        if (isVisible()) movePill();
+    });
     connect(ed_, &TabEditor::ensureVisible, this, [this](Tick t) {
         if (isVisible()) showTick(t);
     });
@@ -94,36 +116,83 @@ PageLayoutSettings PageLayoutSettings::load() {
     PageLayoutSettings l;
     // The PDF dialog kept the repeat choice under export/ before the page view had it.
     l.condenseRepeats = s.value("layout/condenseRepeats", s.value("export/condenseRepeats", false)).toBool();
-    l.repeatTolerance = std::clamp(s.value("layout/repeatTolerance", s.value("export/repeatTolerance", 0)).toInt(), 0, 2);
+    l.earlierSections = std::clamp(s.value("layout/earlierSections", 1).toInt(), 0, 2);
     l.barsPerRow = std::clamp(s.value("layout/barsPerRow", 0).toInt(), 0, 8);
     l.rhythm = s.value("layout/rhythm", true).toBool();
-    l.markRepeats = s.value("layout/markRepeats", true).toBool();
     return l;
 }
 
 void PageLayoutSettings::save() const {
     QSettings s;
     s.setValue("layout/condenseRepeats", condenseRepeats);
-    s.setValue("layout/repeatTolerance", repeatTolerance);
+    s.setValue("layout/earlierSections", earlierSections);
     s.setValue("layout/barsPerRow", barsPerRow);
     s.setValue("layout/rhythm", rhythm);
-    s.setValue("layout/markRepeats", markRepeats);
 }
 
 void PageView::relayout() { rebuild(); }
+
+QRectF PageView::noteRect(const std::string& id) const {
+    const int box = noteBoxOf(id);
+    return box < 0 ? QRectF() : noteRectWidget(static_cast<size_t>(box));
+}
+
+QString PageView::compactSummary() const {
+    if (!layout_) return {};
+    const int song = layout_->songBarCount(), printed = layout_->barCount();
+    QString s = printed < song ? tr("Compact: %1 bars, %2 printed").arg(song).arg(printed)
+                               : tr("Compact: no passage is played again right away");
+    const int tags = static_cast<int>(layout_->alikeTags().size());
+    if (tags > 0) s += tr(" - %n bar(s) almost repeat (the ≈ tags): click one to make the bars alike", nullptr, tags);
+    return s;
+}
 
 void PageView::rebuild() {
     const PageLayoutSettings ls = PageLayoutSettings::load();
     LayoutOptions lo;
     lo.condenseRepeats = ls.condenseRepeats;
-    lo.repeatTolerance = ls.repeatTolerance;
+    lo.earlierSections = static_cast<EarlierSections>(ls.earlierSections);
+    lo.alikeTags = ls.condenseRepeats;
     lo.barsPerRow = ls.barsPerRow;
     lo.rhythm = ls.rhythm;
-    lo.markRepeats = ls.markRepeats;
+    lo.minEndTick = liveEnd_;
     layout_ = std::make_unique<TabLayout>(c_->project(), visibleNotes(c_->project()), lo);
+    hoverTag_ = -1;
     updateGeometry();
     resize(sizeHint());
     update();
+}
+
+bool PageView::followLiveTake() {
+    const Recorder* r = c_->recorder();
+    if (!layout_) return false;
+    if (!r->active()) {
+        if (liveEnd_ == 0 || !r->pendingNotes().empty()) return false;
+        liveEnd_ = 0;  // the take is done (and transcribed): back to the notes' own length
+        rebuild();
+        return true;
+    }
+    // The bars reach two past the take: where the song is and the last note heard.
+    const TempoMap& tm = c_->project().tempoMap;
+    double endS = c_->transportPositionS();
+    for (const LiveNote& n : r->liveNotes()) endS = std::max(endS, n.offsetS);
+    const Tick bar = std::max<Tick>(1, tm.timeSignature().ticksPerBar());
+    const Tick need = static_cast<Tick>(std::max(0.0, tm.secondsToTicks(endS)));
+    if (need + bar / 2 <= layout_->endTick()) return false;
+    liveEnd_ = (need / bar + 3) * bar;
+    rebuild();
+    return true;
+}
+
+QRect PageView::pillRect() const {
+    if (!c_->analysisRunning()) return {};
+    return transcribingPillRect(pillCenter()).toAlignedRect().adjusted(-3, -3, 3, 4);
+}
+
+QPointF PageView::pillCenter() const {
+    const QRect vis = visibleRegion().boundingRect();
+    const QRectF view = vis.isEmpty() ? QRectF(rect()) : QRectF(vis);
+    return QPointF(view.center().x(), view.top() + 22);
 }
 
 double PageView::pxPerMm() const { return zoomPercent_ / 100.0 * 96.0 / 25.4; }
@@ -331,8 +400,22 @@ void PageView::paintEvent(QPaintEvent* ev) {
         const QColor c = confidenceColor(n.confidence);
         return laneTint(paper_ ? c.darker(140) : c, n.sourceLane, 0.45);
     };
+    // The notes that differ between a bar and the bar it almost repeats (the tag under the mouse).
+    IdSet differs;
+    if (hoverTag_ >= 0 && static_cast<size_t>(hoverTag_) < layout_->alikeTags().size()) {
+        const auto& tag = layout_->alikeTags()[static_cast<size_t>(hoverTag_)];
+        for (size_t i : tag.differs) differs.insert(layout_->notes()[i].id);
+        for (size_t i : tag.differsInLike) differs.insert(layout_->notes()[i].id);
+    }
+    const IdSet& alike = ed_->alikeHighlight();
     st.noteHighlight = [&](const TabNote& n) {
         if (sel.count(n.id)) return pal.accent;
+        if (differs.count(n.id)) {
+            QColor c = pal.midConfidence;
+            c.setAlpha(paper_ ? 120 : 140);
+            return c;
+        }
+        if (alike.count(n.id)) return pal.accentSoft;  // Highlight Alike: the same notes elsewhere
         if (c_->highlightHard() && c_->isHard(n.id)) {
             QColor warn = pal.record;  // hard to play as written
             warn.setAlpha(paper_ ? 70 : 95);
@@ -356,29 +439,22 @@ void PageView::paintEvent(QPaintEvent* ev) {
         p.restore();
     }
 
-    // What repeats (on screen only): the first pass of a repeated passage in blue with "x3",
-    // its later passes in green with the bars they repeat ("= 5-6", "≈" when only nearly alike).
-    for (const TabLayout::RepeatMark& m : layout_->repeatMarks()) {
-        const QRectF r(toWidget(m.page, m.x0 + 0.3, m.top - 3.6), toWidget(m.page, m.x1 - 0.3, m.bottom + 1.2));
+    // Compact (on screen only): "≈ 22" over a bar that almost repeats bar 22. Hover: the notes
+    // that differ light up; click: make the two bars alike, so they fold.
+    for (size_t t = 0; t < layout_->alikeTags().size(); ++t) {
+        const QRectF r = tagRect(t);
         if (!r.intersects(ev->rect())) continue;
-        QColor c = m.source ? pal.info : pal.success;
-        if (paper_) c = c.darker(125);
+        const auto& tag = layout_->alikeTags()[t];
+        QColor c = pal.midConfidence;
+        if (paper_) c = c.darker(135);
         QColor fill = c;
-        fill.setAlpha(paper_ ? 30 : 34);
-        p.setPen(Qt::NoPen);
+        fill.setAlpha(static_cast<int>(t) == hoverTag_ ? 90 : 40);
+        p.setPen(QPen(c, 1.0));
         p.setBrush(fill);
-        p.drawRoundedRect(r, 3, 3);
-        QColor edge = c;
-        edge.setAlpha(150);
-        p.setPen(QPen(edge, 1.2));
-        p.drawLine(r.topLeft() + QPointF(2, 0), r.topRight() - QPointF(2, 0));
-        const QString bars = m.ofFirst == m.ofLast ? QString::number(m.ofFirst + 1)
-                                                   : QString("%1–%2").arg(m.ofFirst + 1).arg(m.ofLast + 1);
-        const QString label = m.source ? QString("×%1").arg(m.times)
-                                       : (m.varies ? QString::fromUtf8("≈ ") : QStringLiteral("= ")) + bars;
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2);
         p.setFont(uiFont(7.5, true));
-        p.setPen(c);
-        p.drawText(QRectF(r.left() + 3, r.top() + 1, r.width() - 6, 12), Qt::AlignLeft | Qt::AlignTop, label);
+        p.setPen(paper_ ? c.darker(130) : c.lighter(115));
+        p.drawText(r, Qt::AlignCenter, QString::fromUtf8("≈ %1").arg(tag.like + 1));
     }
 
     // Caret
@@ -417,24 +493,32 @@ void PageView::paintEvent(QPaintEvent* ev) {
         p.setBrush(pal.accent);
         p.drawPolygon(QPolygonF({{a.x() - 5, a.y() - 4}, {a.x() + 5, a.y() - 4}, {a.x(), a.y() + 3}}));
     }
-    // While recording: the notes heard so far, red outlines on their strings.
+    // While recording: the notes heard so far, red outlines on their strings. After the take
+    // they stay, faded and dashed, until it is transcribed.
     paintPositions(p, st.paper);
-    if (c_->recorder()->active()) {
+    const Recorder* rec = c_->recorder();
+    if (rec->active() || !rec->pendingNotes().empty()) {
+        const bool pending = !rec->active();
         const double s = pxPerMm();
+        p.save();
+        if (pending) p.setOpacity(0.55);
         p.setFont(uiFont(8, true));
-        for (const LiveNote& n : c_->recorder()->liveNotes()) {
+        for (const LiveNote& n : pending ? rec->pendingNotes() : rec->liveNotes()) {
             const auto pos = layout_->position(proj.tempoMap.secondsToTicks(n.onsetS), n.position.string);
             if (!pos) continue;
             const QPointF w = toWidget(pos->page, pos->x, pos->y);
             const QRectF r(w.x() - 1.4 * s, w.y() - 1.3 * s, 2.8 * s, 2.6 * s);
             if (!r.intersects(ev->rect())) continue;
             p.setBrush(st.paper);
-            p.setPen(QPen(pal.record, 1.2));
+            p.setPen(QPen(pal.record, 1.2, pending ? Qt::DashLine : Qt::SolidLine));
             p.drawRoundedRect(r, 2, 2);
             p.setPen(pal.record);
             p.drawText(r, Qt::AlignCenter, QString::number(n.position.fret));
         }
+        p.restore();
     }
+    if (c_->analysisRunning() && pillRect().intersects(ev->rect()))
+        paintTranscribingPill(p, pillCenter(), c_->analysisFraction(), c_->analysisPhaseS());
     if (drag_ == Drag::Rubber) {
         QColor fill = pal.accent;
         fill.setAlpha(40);
@@ -442,7 +526,7 @@ void PageView::paintEvent(QPaintEvent* ev) {
         p.setPen(QPen(pal.accent, 1));
         p.drawRect(rubber_);
     }
-    if (proj.notes.empty()) {
+    if (proj.notes.empty() && !rec->active() && rec->pendingNotes().empty()) {
         p.setPen(QColor(120, 120, 120));
         p.setFont(uiFont(10));
         const QRectF r = pageRect(0);
@@ -453,9 +537,45 @@ void PageView::paintEvent(QPaintEvent* ev) {
 
 // ------------------------------------------------------------------ mouse & keys
 
+QRectF PageView::tagRect(size_t tag) const {
+    const auto& t = layout_->alikeTags()[tag];
+    const QPointF anchor = toWidget(t.page, t.x, t.y);
+    const QFontMetricsF fm(uiFont(7.5, true));
+    const double w = fm.horizontalAdvance(QString::fromUtf8("≈ %1").arg(t.like + 1)) + 12, h = fm.height() + 2;
+    return QRectF(anchor.x() - w, anchor.y() - h / 2, w, h);
+}
+
+int PageView::tagAt(QPointF pos) const {
+    if (!layout_) return -1;
+    for (size_t t = 0; t < layout_->alikeTags().size(); ++t)
+        if (tagRect(t).adjusted(-2, -2, 2, 2).contains(pos)) return static_cast<int>(t);
+    return -1;
+}
+
+void PageView::showTagMenu(size_t tag, QPoint globalPos) {
+    const auto t = layout_->alikeTags()[tag];  // a copy: the edit rebuilds the layout
+    const int bar = t.bar, like = t.like;
+    QMenu m(this);
+    const QString what = t.count == 0 ? tr("only a technique or a note value differs")
+                                      : tr("%n note(s) differ", nullptr, t.count);
+    m.addSection(tr("Bar %1 almost repeats bar %2: %3").arg(bar + 1).arg(like + 1).arg(what));
+    auto make = [this](int source, int target) {
+        if (c_->edit(tr("Make bar %1 like bar %2").arg(target + 1).arg(source + 1),
+                     [&](Project& p) { makeBarLike(p, source, target); }))
+            emit hint(tr("Bar %1 is now like bar %2 - Ctrl+Z puts it back").arg(target + 1).arg(source + 1));
+    };
+    m.addAction(tr("Make Bar %1 Like Bar %2").arg(bar + 1).arg(like + 1), this, [make, bar, like] { make(like, bar); });
+    m.addAction(tr("Make Bar %1 Like Bar %2").arg(like + 1).arg(bar + 1), this, [make, bar, like] { make(bar, like); });
+    m.exec(globalPos);
+}
+
 void PageView::mousePressEvent(QMouseEvent* e) {
     setFocus();
     if (e->button() != Qt::LeftButton) return;
+    if (const int t = tagAt(e->position()); t >= 0) {
+        showTagMenu(static_cast<size_t>(t), e->globalPosition().toPoint());
+        return;
+    }
     pressPos_ = e->position();
     const bool ctrl = e->modifiers() & Qt::ControlModifier, shift = e->modifiers() & Qt::ShiftModifier;
     if (const int i = positionAt(pressPos_); i >= 0) {  // a shown position: the note moves there
@@ -489,6 +609,21 @@ void PageView::mousePressEvent(QMouseEvent* e) {
 
 void PageView::mouseMoveEvent(QMouseEvent* e) {
     if (drag_ == Drag::None) {
+        if (const int t = tagAt(e->position()); t >= 0 || hoverTag_ >= 0) {
+            if (t != hoverTag_) {
+                hoverTag_ = t;
+                update();
+            }
+            if (t >= 0) {
+                const auto& tag = layout_->alikeTags()[static_cast<size_t>(t)];
+                setCursor(Qt::PointingHandCursor);
+                setToolTip(tr("Bar %1 almost repeats bar %2 (the notes that differ light up).\n"
+                              "Click to make them alike, so Compact can fold them.")
+                               .arg(tag.bar + 1)
+                               .arg(tag.like + 1));
+                return;
+            }
+        }
         if (const int i = positionAt(e->position()); i >= 0 || hoverPosition_ >= 0) {
             if (i != hoverPosition_) {
                 hoverPosition_ = i;
@@ -592,6 +727,10 @@ void PageView::wheelEvent(QWheelEvent* e) {
 
 void PageView::focusInEvent(QFocusEvent*) { update(); }
 void PageView::leaveEvent(QEvent*) {
+    if (hoverTag_ >= 0) {
+        hoverTag_ = -1;
+        update();
+    }
     if (hover_) {
         hover_.reset();
         update();

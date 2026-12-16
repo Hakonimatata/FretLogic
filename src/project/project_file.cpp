@@ -168,10 +168,17 @@ QJsonObject projectObject(const Project& p) {
     }
     if (!p.clips.empty()) {
         QJsonArray clips;
-        for (const AudioClip& c : p.clips)
-            clips.append(QJsonObject{{"id", qs(c.id)},           {"take", qs(c.take)},     {"startS", c.startS},
-                                     {"sourceStartS", c.sourceStartS}, {"lengthS", c.lengthS}, {"lane", c.lane},
-                                     {"muted", c.muted},          {"gain", c.gain}});
+        for (const AudioClip& c : p.clips) {
+            QJsonObject co{{"id", qs(c.id)},           {"take", qs(c.take)},     {"startS", c.startS},
+                           {"sourceStartS", c.sourceStartS}, {"lengthS", c.lengthS}, {"lane", c.lane},
+                           {"muted", c.muted},          {"gain", c.gain}};
+            if (!c.warp.empty()) {
+                QJsonArray warp;
+                for (const WarpMarker& m : c.warp) warp.append(QJsonArray{m.sourceS, m.timeS});
+                co["warp"] = warp;
+            }
+            clips.append(co);
+        }
         o["clips"] = clips;
     }
     QJsonArray det, notes;
@@ -311,7 +318,13 @@ Project projectFromObject(const QJsonObject& o) {
         clip.lengthS = std::max(0.0, c.value("lengthS").toDouble());
         clip.lane = std::clamp(c.value("lane").toInt(), 0, 63);
         clip.muted = c.value("muted").toBool();
-        clip.gain = std::clamp(c.value("gain").toDouble(1.0), 0.0, 4.0);
+        clip.gain = std::clamp(c.value("gain").toDouble(1.0), 0.0, 16.0);  // as setClipGain (+24 dB)
+        for (const auto& w : c.value("warp").toArray()) {  // [sourceS, timeS], in order
+            const QJsonArray a = w.toArray();
+            const WarpMarker m{a.at(0).toDouble(), a.at(1).toDouble()};
+            const bool after = clip.warp.empty() || (m.sourceS > clip.warp.back().sourceS && m.timeS > clip.warp.back().timeS);
+            if (a.size() == 2 && m.sourceS > 0.0 && m.timeS > 0.0 && after) clip.warp.push_back(m);
+        }
         if (clip.id.empty()) fail("Clip without an id");
         p.clips.push_back(clip);
     }

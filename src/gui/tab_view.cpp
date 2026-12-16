@@ -17,6 +17,7 @@
 #include "gui/tab_editor.h"
 #include "gui/theme.h"
 #include "gui/timeline.h"
+#include "gui/transcribing.h"
 #include "gui/waveform_view.h"
 #include "tab/quantize.h"
 
@@ -45,8 +46,10 @@ TabView::TabView(Controller* controller, TimelineModel* timeline, TabEditor* edi
     connect(c_, &Controller::playbackSettingsChanged, this, qOverload<>(&QWidget::update));
     // The live notes of a take being recorded: about ten repaints a second is enough.
     connect(c_->recorder(), &Recorder::liveUpdated, this, [this, n = 0]() mutable {
-        if (++n % 3 == 0) update();
+        if (!c_->recorder()->active() || ++n % 3 == 0) update();
     });
+    followTranscribing(this, c_, tl_, [this] { return QRectF(tl_->leftMargin(), 0, width() - tl_->leftMargin(), height()); },
+                       false);
     connect(c_->recorder(), &Recorder::stateChanged, this, qOverload<>(&QWidget::update));
     connect(c_, &Controller::positionChanged, this, [this](double s) {
         // Only what changed is repainted: the strip the playhead moved over and the notes that
@@ -84,6 +87,7 @@ TabView::TabView(Controller* controller, TimelineModel* timeline, TabEditor* edi
         if (std::abs(x - lastPlayheadX_) >= 1.0) lastPlayheadX_ = x;
     });
     connect(ed_, &TabEditor::caretChanged, this, qOverload<>(&QWidget::update));
+    connect(ed_, &TabEditor::alikeChanged, this, qOverload<>(&QWidget::update));
     connect(ed_, &TabEditor::ensureVisible, this, [this](Tick t) {
         if (isVisible()) tl_->ensureVisible(c_->project().tempoMap.ticksToSeconds(static_cast<double>(t)), false);
     });
@@ -325,6 +329,10 @@ void TabView::paintEvent(QPaintEvent* ev) {
             fg = pal.onAccent;
         } else if (sounding) {
             bg = paper_ ? QColor(255, 226, 170) : pal.playingBg;
+        } else if (ed_->alikeHighlight().count(n.id)) {
+            // Highlight Alike: the same notes elsewhere, on a soft accent
+            const QColor a = pal.accent;
+            bg = QColor::fromRgbF(bg.redF() * 0.7 + a.redF() * 0.3, bg.greenF() * 0.7 + a.greenF() * 0.3, bg.blueF() * 0.7 + a.blueF() * 0.3);
         }
         p.setBrush(bg);
         p.setPen(sounding && !selected ? QPen(pal.accent, 1.2) : Qt::NoPen);
@@ -351,10 +359,15 @@ void TabView::paintEvent(QPaintEvent* ev) {
     paintPositions(p, col);
 
     // While recording: the notes heard so far, in red outlines (they become real notes when
-    // the take is analysed).
-    if (c_->recorder()->active()) {
+    // the take is analysed). After the take they stay, faded and dashed, until its
+    // transcription is done.
+    const Recorder* rec = c_->recorder();
+    if (rec->active() || !rec->pendingNotes().empty()) {
         const QRect er = ev->rect();
-        for (const LiveNote& n : c_->recorder()->liveNotes()) {
+        const bool pending = !rec->active();
+        p.save();
+        if (pending) p.setOpacity(0.55);
+        for (const LiveNote& n : pending ? rec->pendingNotes() : rec->liveNotes()) {
             const double xs = tl_->xForTime(n.onsetS), xe = tl_->xForTime(n.offsetS);
             if (xe < std::max<double>(left, er.left()) - 20 || xs > std::min<double>(width(), er.right()) + 20) continue;
             if (n.position.string < 1 || n.position.string > strings) continue;
@@ -366,11 +379,12 @@ void TabView::paintEvent(QPaintEvent* ev) {
             const double w = std::max(14.0, p.fontMetrics().horizontalAdvance(label) + 6.0);
             const QRectF r(xs - w / 2, y - 8, w, 16);
             p.setBrush(col.bg);
-            p.setPen(QPen(pal.record, 1.2));
+            p.setPen(QPen(pal.record, 1.2, pending ? Qt::DashLine : Qt::SolidLine));
             p.drawRoundedRect(r, 3, 3);
             p.setPen(pal.record);
             p.drawText(r, Qt::AlignCenter, label);
         }
+        p.restore();
     }
 
     if (hasFocus() && sel.empty()) {
@@ -391,6 +405,7 @@ void TabView::paintEvent(QPaintEvent* ev) {
         p.setPen(QPen(pal.accent, 1));
         p.drawRect(rubber_);
     }
+    paintTranscribingIn(p, *c_, *tl_, QRectF(left, 0, width() - left, height()), false);
 
     // Left gutter: tuning names + TAB clef
     p.fillRect(QRect(0, 0, left, height()), col.gutter);
@@ -674,7 +689,9 @@ void TabView::mouseMoveEvent(QMouseEvent* e) {
         return;
     }
     if (drag_ == Drag::Playhead) {
-        c_->seek(std::clamp(tl_->timeForX(e->position().x()), 0.0, c_->durationS()));
+        // The playhead snaps to the grid (Alt: free).
+        const Tick at = tickAtX(e->position().x(), !(e->modifiers() & Qt::AltModifier));
+        c_->seek(std::clamp(c_->project().tempoMap.ticksToSeconds(static_cast<double>(at)), 0.0, c_->durationS()));
         return;
     }
     if (drag_ == Drag::Rubber) {
@@ -716,7 +733,8 @@ void TabView::mouseReleaseEvent(QMouseEvent* e) {
             ed_->selectNote(toggleNote_, false, true);  // Ctrl+click toggles the note
         } else if (!c_->isPlaying()) {
             // A plain click on empty staff moves the playhead there (scrubbing).
-            c_->seek(std::max(0.0, tl_->timeForX(pressPos_.x())));
+            const Tick at = tickAtX(pressPos_.x(), !(e->modifiers() & Qt::AltModifier));  // on the grid; Alt: free
+            c_->seek(std::max(0.0, c_->project().tempoMap.ticksToSeconds(static_cast<double>(at))));
         }
     }
     drag_ = Drag::None;

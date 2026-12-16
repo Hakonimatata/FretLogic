@@ -7,16 +7,19 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QStyle>
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <QWidgetAction>
 
 #include "gui/controller.h"
 #include "gui/icons.h"
 #include "gui/inspector.h"
+#include "gui/layout_panel.h"
 #include "gui/motion.h"
 #include "gui/page_view.h"
 #include "gui/piano_roll.h"
@@ -126,53 +129,29 @@ TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWid
     layoutButton->setToolTip(tr("Page layout: show or condense repeats, bars per row, note values.\n"
                                 "The PDF export uses the same choices."));
     auto* layoutMenu = new QMenu(layoutButton);
+    // A panel, not menu items: it stays open while you choose, and the page changes behind it.
+    auto* layoutPanel = new LayoutPanel;
+    auto* layoutAction = new QWidgetAction(layoutMenu);
+    layoutAction->setDefaultWidget(layoutPanel);
+    layoutMenu->addAction(layoutAction);
     layoutButton->setMenu(layoutMenu);
-    connect(layoutMenu, &QMenu::aboutToShow, this, [this, layoutMenu] {
-        layoutMenu->clear();
-        const PageLayoutSettings ls = PageLayoutSettings::load();
-        auto change = [this](auto fn) {
-            PageLayoutSettings l = PageLayoutSettings::load();
-            fn(l);
-            l.save();
-            page_->relayout();
-        };
-        layoutMenu->addSection(tr("Repeats"));
-        QAction* mark = layoutMenu->addAction(tr("Show What Repeats"), this,
-                                              [change](bool on) { change([on](PageLayoutSettings& l) { l.markRepeats = on; }); });
-        mark->setCheckable(true);
-        mark->setChecked(ls.markRepeats);
-        mark->setEnabled(!ls.condenseRepeats);
-        mark->setToolTip(tr("Blue: a passage that is played again (x2, x3); green: a bar that repeats an earlier one (= 5)"));
-        QAction* condense = layoutMenu->addAction(
-            tr("Write Repeats Once (Repeat Signs)"), this,
-            [change](bool on) { change([on](PageLayoutSettings& l) { l.condenseRepeats = on; }); });
-        condense->setCheckable(true);
-        condense->setChecked(ls.condenseRepeats);
-        condense->setToolTip(tr("Repeated bars are written once between |: and :|; the playhead goes back to the repeat sign"));
-        auto* tolGroup = new QActionGroup(layoutMenu);
-        const QString tolNames[3] = {tr("Only Exactly Alike Bars"), tr("Also 1 Note Different"), tr("Also Up to 2 Notes Different")};
-        for (int t = 0; t < 3; ++t) {
-            QAction* a = layoutMenu->addAction(tolNames[t], this,
-                                               [change, t] { change([t](PageLayoutSettings& l) { l.repeatTolerance = t; }); });
-            a->setCheckable(true);
-            a->setChecked(ls.repeatTolerance == t);
-            tolGroup->addAction(a);
-        }
-        layoutMenu->addSection(tr("Bars per Row"));
-        auto* rowGroup = new QActionGroup(layoutMenu);
-        for (int n : {0, 2, 3, 4, 5, 6, 8}) {
-            QAction* a = layoutMenu->addAction(n == 0 ? tr("Flowing (as many as fit)") : tr("%1 Bars").arg(n), this,
-                                               [change, n] { change([n](PageLayoutSettings& l) { l.barsPerRow = n; }); });
-            a->setCheckable(true);
-            a->setChecked(ls.barsPerRow == n);
-            rowGroup->addAction(a);
-        }
-        layoutMenu->addSection(tr("Notes"));
-        QAction* rhythm = layoutMenu->addAction(tr("Show Note Values (Rhythm)"), this,
-                                                [change](bool on) { change([on](PageLayoutSettings& l) { l.rhythm = on; }); });
-        rhythm->setCheckable(true);
-        rhythm->setChecked(ls.rhythm);
-        rhythm->setToolTip(tr("Stems, beams and rests under the tab; off: only the fret numbers"));
+    connect(layoutMenu, &QMenu::aboutToShow, layoutPanel, &LayoutPanel::sync);
+    connect(layoutPanel, &LayoutPanel::changed, this, &TabPane::layoutChanged);
+    // Compact: one button folds the repeats (tab/repeats.h); the PDF export prints the same.
+    compactAct_ = bar_->addAction(tr("Compact"));
+    setIcon(compactAct_, "compact");
+    compactAct_->setCheckable(true);
+    compactAct_->setChecked(PageLayoutSettings::load().condenseRepeats);
+    compactAct_->setToolTip(tr("Compact: passages played again are written once between repeat signs, the longest first.\n"
+                               "A bar that almost repeats gets a ≈ tag: click it to make the two bars alike."));
+    if (auto* b = qobject_cast<QToolButton*>(bar_->widgetForAction(compactAct_))) b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    connect(compactAct_, &QAction::toggled, this, [this](bool on) {
+        PageLayoutSettings l = PageLayoutSettings::load();
+        if (l.condenseRepeats == on) return;
+        l.condenseRepeats = on;
+        l.save();
+        page_->relayout();
+        emit hint(on ? page_->compactSummary() : tr("Compact off: every bar is written out"));
     });
     layoutAct_ = bar_->addWidget(layoutButton);
     // Piano roll snapping
@@ -243,6 +222,9 @@ TabPane::TabPane(Controller* c, TimelineModel* timeline, QWidget* parent) : QWid
     // Quick legato (FL Studio's Ctrl+L): the selected notes only (Description.md "Runde 14").
     noteAct("legato", tr("Quick legato"), tr("Quick legato: each selected note lasts until the next one starts (Ctrl+L)"),
             [this] { editor_->legato(); });
+    noteAct("alike", tr("Select alike"),
+            tr("Select alike: every bar with these notes at the same place in the bar joins the selection (Ctrl+Shift+A)"),
+            [this] { editor_->selectAlike(); });
     noteActs_.append(bar_->addSeparator());
     noteAct("lock", tr("Lock position"), tr("Lock string/fret so re-optimizing keeps it (L)"), [this] { editor_->toggleLock(); });
     noteAct("delete", tr("Delete"), tr("Delete the selected notes (Del)"), [this] { editor_->deleteSelection(); });
@@ -290,6 +272,7 @@ void TabPane::setView(View v) {
     pageAct_->setChecked(page);
     rollAct_->setChecked(v == PianoRoll);
     layoutAct_->setVisible(page);
+    compactAct_->setVisible(page);
     zoomLabelAct_->setVisible(page);
     zoomOutAct_->setToolTip(page ? tr("Smaller page (Ctrl+-)") : tr("Zoom out the time axis (Ctrl+-, or Ctrl+wheel)"));
     zoomInAct_->setToolTip(page ? tr("Larger page (Ctrl++)") : tr("Zoom in the time axis (Ctrl++, or Ctrl+wheel)"));
@@ -311,6 +294,12 @@ void TabPane::setView(View v) {
                                   "draw a longer note or copy one - the tab finds the string and fret")
                              : tr("Click a string and type a fret number - Esc clears the selection"));
     emit pageModeChanged(page);
+}
+
+void TabPane::layoutChanged() {
+    const QSignalBlocker block(compactAct_);
+    compactAct_->setChecked(PageLayoutSettings::load().condenseRepeats);
+    page_->relayout();
 }
 
 void TabPane::setFollowPlayhead(bool on) { page_->setFollowPlayhead(on); }

@@ -24,6 +24,9 @@
 #include "gui/recorder.h"
 #include "gui/theme.h"
 #include "gui/timeline.h"
+#include "gui/transcribing.h"
+#include "app/warp.h"
+#include "core/warp.h"
 
 namespace fl::ui {
 
@@ -124,6 +127,9 @@ WaveformView::WaveformView(Controller* controller, TimelineModel* timeline, QWid
     connect(c_, &Controller::projectChanged, this, &WaveformView::updateExtraRow);
     lastLaneCount_ = c_->laneCount();
     extraT_ = extraTarget_ = recordsNewLane() ? 2.0 : 0.0;
+    followTranscribing(
+        this, c_, tl_, [this] { return QRectF(tl_->leftMargin(), kRulerH, width() - tl_->leftMargin(), height() - kRulerH); },
+        true);
     connect(c_->recorder(), &Recorder::liveUpdated, this, [this] {
         // Only the growing take (and where it was last time) is repainted, 30 times a second.
         const QRect now = liveTakeRect();
@@ -144,6 +150,10 @@ WaveformView::WaveformView(Controller* controller, TimelineModel* timeline, QWid
 
 void WaveformView::resizeEvent(QResizeEvent*) { tl_->setViewWidth(width()); }
 
+QSize WaveformView::minimumSizeHint() const {
+    return {200, std::max(90, kRulerH + std::min(5, c_->laneCount()) * 24 + 4)};
+}
+
 int WaveformView::lanesShown() const { return c_->laneCount() + (extraRowH() > 0.5 ? 1 : 0); }
 
 double WaveformView::extraRowH() const {
@@ -157,6 +167,7 @@ double WaveformView::rowHeight(int lane) const { return lane >= c_->laneCount() 
 void WaveformView::updateExtraRow() {
     const int lanes = c_->laneCount();
     const bool laneAdded = lanes > lastLaneCount_;
+    if (lanes != lastLaneCount_) updateGeometry();  // the minimum height follows the lanes
     lastLaneCount_ = lanes;
     const double target = recordsNewLane() ? 2.0 : clipDrag_ == ClipDrag::Move && clipMoved_ ? (overNewRow_ ? 2.0 : 1.0) : 0.0;
     if (laneAdded && target == 0.0 && extraT_ > 1.5) {
@@ -201,7 +212,20 @@ bool WaveformView::recordsNewLane() const {
 QPointF WaveformView::armCenter(int lane) const {
     const double top = laneTop(lane), h = rowHeight(lane);
     const double left = tl_->leftMargin();
-    return h >= 34 ? QPointF(left / 2.0, top + h - 9.0) : QPointF(left - 8.0, top + h / 2.0);
+    return h >= 34 ? QPointF(left / 2.0 + 9.0, top + h - 9.0) : QPointF(left - 8.0, top + h / 2.0);
+}
+
+QPointF WaveformView::muteCenter(int lane) const {
+    const double top = laneTop(lane), h = rowHeight(lane);
+    const double left = tl_->leftMargin();
+    return h >= 34 ? QPointF(left / 2.0 - 9.0, top + h - 9.0) : QPointF(9.0, top + h / 2.0);
+}
+
+int WaveformView::muteSwitchAt(QPointF pos) const {
+    if (pos.x() >= tl_->leftMargin() || pos.y() < kRulerH) return -1;
+    const int lane = laneAt(pos.y());
+    if (lane < 0 || lane >= c_->laneCount() || rowHeight(lane) < 20) return -1;
+    return QLineF(pos, muteCenter(lane)).length() <= 7.0 ? lane : -1;
 }
 
 double WaveformView::laneHeight() const {
@@ -285,8 +309,27 @@ void WaveformView::paintClip(QPainter& p, const AudioClip& c, const QRect& dirty
     if (xb <= xa) return;
     const int n = xb - xa + 1;
     std::vector<float> mins, maxs;
-    const double srcT0 = c.sourceStartS + (tl_->timeForX(xa) - c.startS);
-    peaks->columns(srcT0, 1.0 / tl_->pixelsPerSecond(), n, mins, maxs);
+    if (c.warp.empty()) {
+        const double srcT0 = c.sourceStartS + (tl_->timeForX(xa) - c.startS);
+        peaks->columns(srcT0, 1.0 / tl_->pixelsPerSecond(), n, mins, maxs);
+    } else {
+        // Warped (core/warp.h): each straight piece of the map reads its audio at its own pace.
+        mins.assign(static_cast<size_t>(n), 0.f);
+        maxs.assign(static_cast<size_t>(n), 0.f);
+        std::vector<float> mi, ma;
+        for (const WarpSegment& seg : warpSegments(c)) {
+            const int sa = std::max(xa, static_cast<int>(std::ceil(tl_->xForTime(c.startS + seg.timeFrom))));
+            const int sb = std::min(xb, static_cast<int>(std::ceil(tl_->xForTime(c.startS + seg.timeTo))) - 1);
+            if (sb < sa) continue;
+            const double t = tl_->timeForX(sa) - c.startS;
+            const double src = c.sourceStartS + seg.srcFrom + (t - seg.timeFrom) * seg.speed();
+            peaks->columns(src, seg.speed() / tl_->pixelsPerSecond(), sb - sa + 1, mi, ma);
+            for (int i = 0; i <= sb - sa && i < static_cast<int>(mi.size()); ++i) {
+                mins[static_cast<size_t>(sa - xa + i)] = mi[static_cast<size_t>(i)];
+                maxs[static_cast<size_t>(sa - xa + i)] = ma[static_cast<size_t>(i)];
+            }
+        }
+    }
     const double mid = 0.5 * (top + bottom), half = 0.46 * (bottom - top);
     const int playX = static_cast<int>(tl_->xForTime(c_->positionS()));
     const float g = norm * static_cast<float>(c.gain * lane.gain);
@@ -304,6 +347,84 @@ void WaveformView::paintClip(QPainter& p, const AudioClip& c, const QRect& dirty
         p.setPen(muted ? pal.textFaint : (x < playX ? played : ahead));
         p.drawLine(QPointF(x + 0.5, y0), QPointF(x + 0.5, std::max(y1, y0 + 1)));
     }
+    paintWarpMarkers(p, c, r, top, dragged);
+}
+
+void WaveformView::paintWarpMarkers(QPainter& p, const AudioClip& c, const QRectF& r, double bodyTop, bool dragged) {
+    if (c.warp.empty()) return;
+    const Palette& pal = colors();
+    const bool active = dragged && clipDrag_ == ClipDrag::Warp;
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    for (size_t i = 0; i < c.warp.size(); ++i) {
+        const WarpMarker& m = c.warp[i];
+        if (m.timeS >= c.lengthS) break;  // past the clip's end: kept for the map, not shown
+        const double x = std::round(tl_->xForTime(c.startS + m.timeS)) + 0.5;
+        if (x < tl_->leftMargin() || x > width()) continue;
+        const bool held = active && static_cast<int>(i) == warpIndex_;
+        const bool hot = held || (c.id == hoverWarp_.first && static_cast<int>(i) == hoverWarp_.second);
+        QColor line = pal.accent;
+        line.setAlpha(held ? 255 : hot ? 220 : 150);
+        p.setPen(QPen(line, held ? 1.6 : 1.1));
+        p.drawLine(QPointF(x, bodyTop), QPointF(x, r.bottom() - 1));
+        // The handle: a small flag hanging from the header.
+        p.setPen(Qt::NoPen);
+        p.setBrush(line);
+        const double w = hot ? 5.0 : 4.0;
+        p.drawPolygon(QPolygonF({{x - w, bodyTop}, {x + w, bodyTop}, {x, bodyTop + 1.6 * w}}));
+    }
+    if (active && warpIndex_ >= 0 && warpIndex_ < static_cast<int>(c.warp.size())) {
+        // While dragging: how fast the audio on each side plays now.
+        const std::vector<WarpSegment> segs = warpSegments(c);
+        const double tx = c.warp[static_cast<size_t>(warpIndex_)].timeS;
+        const WarpSegment* left = nullptr;
+        const WarpSegment* right = nullptr;
+        for (const WarpSegment& s : segs) {
+            if (std::abs(s.timeTo - tx) < 1e-9) left = &s;
+            if (std::abs(s.timeFrom - tx) < 1e-9) right = &s;
+        }
+        const double x = tl_->xForTime(c.startS + tx);
+        p.setFont(uiFont(7.0, true));
+        auto pill = [&](const WarpSegment* s, bool onLeft) {
+            if (!s) return;
+            const QString text = QString("%1 %").arg(std::lround(100.0 * s->speed()));
+            const double tw = p.fontMetrics().horizontalAdvance(text) + 8;
+            const QRectF box(onLeft ? x - tw - 6 : x + 6, r.bottom() - 16, tw, 13);
+            p.setPen(Qt::NoPen);
+            p.setBrush(pal.raised);
+            p.drawRoundedRect(box, 3, 3);
+            p.setPen(pal.text);
+            p.drawText(box, Qt::AlignCenter, text);
+        };
+        pill(left, true);
+        pill(right, false);
+    }
+    p.restore();
+}
+
+int WaveformView::warpMarkerAt(const AudioClip& c, QPointF pos) const {
+    const QRectF r = clipRect(c);
+    if (pos.y() < r.top() || pos.y() > r.bottom()) return -1;
+    int best = -1;
+    double bestD = 6.0;
+    for (size_t i = 0; i < c.warp.size() && c.warp[i].timeS < c.lengthS; ++i) {
+        const double d = std::abs(tl_->xForTime(c.startS + c.warp[i].timeS) - pos.x());
+        if (d < bestD) {
+            bestD = d;
+            best = static_cast<int>(i);
+        }
+    }
+    return best;
+}
+
+void WaveformView::mouseDoubleClickEvent(QMouseEvent* e) {
+    // A double-click in a clip's audio: a warp marker there, or (on a marker) away with it.
+    if (e->button() != Qt::LeftButton || c_->recorder()->active()) return;
+    const Hit h = hitTest(e->position());
+    if (!h.clip || h.part != Part::Body) return QWidget::mouseDoubleClickEvent(e);
+    scrubbing_ = false;
+    if (const int i = warpMarkerAt(*h.clip, e->position()); i >= 0) c_->removeWarpMarker(h.clip->id, i);
+    else c_->addWarpMarker(h.clip->id, tl_->timeForX(e->position().x()));
 }
 
 QRect WaveformView::liveTakeRect() const {
@@ -325,7 +446,7 @@ void WaveformView::paintLiveTake(QPainter& p, const QRect& dirty) {
     const double x1 = tl_->xForTime(r->takeStartS() + len);
     const double top = laneTop(r->liveLane()) + 1, h = rowHeight(r->liveLane()) - 2;
     const double headerH = h >= 38 ? 14 : 10;
-    const bool counting = r->state() == Recorder::State::CountIn || len <= 0.0;
+    const bool counting = r->state() == Recorder::State::CountIn || (len <= 0.0 && r->pass() == 0);
     const QRectF body(x0, top, std::max(2.0, x1 - x0), h);
     p.save();
     QColor fill = pal.record;
@@ -344,7 +465,9 @@ void WaveformView::paintLiveTake(QPainter& p, const QRect& dirty) {
     p.setPen(pal.text);
     p.setFont(uiFont(7.0, true));
     p.drawText(hr.adjusted(4, 0, -2, 0), Qt::AlignVCenter | Qt::AlignLeft,
-               counting ? tr("Count-in…") : tr("Recording  %1 s").arg(len, 0, 'f', 1));
+               counting               ? tr("Count-in…")
+               : r->loopPassS() > 0.0 ? tr("Pass %1  %2 s").arg(r->pass() + 1).arg(len, 0, 'f', 1)
+                                      : tr("Recording  %1 s").arg(len, 0, 'f', 1));
     // The waveform so far: the min and max of the blocks under each pixel column.
     const auto& mins = r->liveMins();
     const auto& maxs = r->liveMaxs();
@@ -482,6 +605,7 @@ void WaveformView::paintEvent(QPaintEvent* ev) {
         p.drawLine(QPointF(x1, kRulerH), QPointF(x1, height()));
     }
     paintLiveTake(p, ev->rect());
+    paintTranscribingIn(p, *c_, *tl_, QRectF(left, kRulerH, width() - left, height() - kRulerH), true);
     // Left gutter with lane names
     p.fillRect(QRect(0, kRulerH, left, wave.height()), pal.panel);
     p.setFont(uiFont(7.5, true));
@@ -489,6 +613,8 @@ void WaveformView::paintEvent(QPaintEvent* ev) {
     for (int l = 0; l < lanes; ++l) {
         const QRectF lr(0, laneTop(l), left, rowHeight(l));
         if (lr.height() < 20) continue;  // the thin "+" bar has no gutter of its own
+        // The selected lane's gutter is raised (under its switches, not over them).
+        if (l == selLane && l < c_->laneCount()) p.fillRect(lr.adjusted(0, 1, -1, 0), pal.raised);
         // Record arm: a ring in each lane's gutter, filled red where the next take goes.
         {
             const Recorder* rec = c_->recorder();
@@ -508,8 +634,32 @@ void WaveformView::paintEvent(QPaintEvent* ev) {
             continue;
         }
         // Lane colour stripe, name, and M / REF badges (click: select, right-click: menu).
-        const LaneSettings ls = c_->laneSettings(l);
-        if (l == selLane) p.fillRect(lr.adjusted(0, 1, -1, 0), pal.raised);
+        LaneSettings ls = c_->laneSettings(l);
+        if (muteDrag_ && muteLanes_.count(l)) ls.muted = *muteDrag_;  // the drag shows what it will do
+        // The mute switch (FL Studio's green light): lit while the lane is heard.
+        {
+            p.save();
+            p.setRenderHint(QPainter::Antialiasing);
+            const QPointF mc = muteCenter(l);
+            if (ls.muted) {  // an unlit light: a dark dot, not a ring (the ring is record arm)
+                p.setPen(QPen(pal.window, 1.0));
+                p.setBrush(pal.borderHover);
+                p.drawEllipse(mc, 3.6, 3.6);
+            } else {
+                QColor glow = pal.success;
+                glow.setAlpha(60);
+                p.setPen(Qt::NoPen);
+                p.setBrush(glow);
+                p.drawEllipse(mc, 6.0, 6.0);
+                QRadialGradient g(mc - QPointF(1.2, 1.2), 4.5);
+                g.setColorAt(0, pal.success.lighter(150));
+                g.setColorAt(1, pal.success);
+                p.setBrush(g);
+                p.setPen(QPen(pal.success.darker(130), 0.8));
+                p.drawEllipse(mc, 3.8, 3.8);
+            }
+            p.restore();
+        }
         QColor stripe = laneColor(l);
         if (ls.muted) stripe.setAlpha(70);
         p.fillRect(QRectF(0, lr.top() + 2, 3, lr.height() - 3), stripe);
@@ -518,7 +668,7 @@ void WaveformView::paintEvent(QPaintEvent* ev) {
                                              : p.fontMetrics().elidedText(QString::fromStdString(ls.name),
                                                                           Qt::ElideRight, left - 8);
         const bool roomy = lr.height() >= 34;
-        p.drawText(roomy ? QRectF(4, lr.top() + 3, left - 6, 12) : lr.adjusted(4, 0, -14, 0),
+        p.drawText(roomy ? QRectF(4, lr.top() + 3, left - 6, 12) : lr.adjusted(16, 0, -14, 0),
                    roomy ? (Qt::AlignHCenter | Qt::AlignTop) : Qt::AlignCenter, name);
         if (roomy && (ls.muted || ls.reference || std::abs(ls.gain - 1.0) > 1e-3)) {
             p.setFont(uiFont(6.5, true));
@@ -598,6 +748,20 @@ int WaveformView::flagAt(QPointF pos) const {
 
 void WaveformView::mousePressEvent(QMouseEvent* e) {
     if (e->position().x() < tl_->leftMargin()) {
+        // The mute switch: click mutes or unmutes, drag over others to set them the same;
+        // Ctrl+click solos (as does a right-click, in the menu event).
+        if (e->button() == Qt::LeftButton) {
+            if (const int lane = muteSwitchAt(e->position()); lane >= 0) {
+                if (e->modifiers() & Qt::ControlModifier) {
+                    c_->soloLane(lane);
+                    return;
+                }
+                muteDrag_ = !c_->laneSettings(lane).muted;
+                muteLanes_ = {lane};
+                update();
+                return;
+            }
+        }
         // The lane gutter: a click selects the lane (Analyze then listens to that lane).
         if (e->button() == Qt::LeftButton && e->position().y() >= kRulerH) {
             const int lane = laneAt(e->position().y());
@@ -644,10 +808,25 @@ void WaveformView::mousePressEvent(QMouseEvent* e) {
             return;
         }
     }
+    // A warp marker wins over the playhead (a double-click that added it put the playhead there).
+    if (!(e->modifiers() & Qt::ShiftModifier))
+        if (const Hit wh = hitTest(e->position()); wh.clip && wh.part == Part::Body)
+            if (const int i = warpMarkerAt(*wh.clip, e->position()); i >= 0) {  // drag a warp marker
+                c_->selectClip(wh.clip->id);
+                clipDrag_ = ClipDrag::Warp;
+                warpIndex_ = i;
+                dragOrigin_ = dragPreview_ = *wh.clip;
+                dragGrabT_ = tl_->timeForX(e->position().x());
+                clipMoved_ = false;
+                setCursor(Qt::SizeHorCursor);
+                return;
+            }
     // Grab the playhead (or click/drag in the ruler) to scrub.
+    // The playhead snaps to the grid (Alt: free), as the loop range and flags do.
+    const bool snapOn = !(e->modifiers() & Qt::AltModifier);
     if (nearPlayhead(e->position().x()) || e->position().y() < kRulerH) {
         scrubbing_ = true;
-        c_->seek(std::min(t, c_->durationS()));
+        c_->seek(std::min(snap(t, snapOn), c_->durationS()));
         setCursor(Qt::SizeHorCursor);
         return;
     }
@@ -663,13 +842,20 @@ void WaveformView::mousePressEvent(QMouseEvent* e) {
     }
     // Left button elsewhere only scrubs.
     scrubbing_ = true;
-    c_->seek(std::min(t, c_->durationS()));
+    c_->seek(std::min(snap(t, snapOn), c_->durationS()));
     setCursor(Qt::SizeHorCursor);
 }
 
 void WaveformView::mouseMoveEvent(QMouseEvent* e) {
     if (panning_) {
         tl_->setScroll(panScrollS_ - (e->position().x() - panX_) / tl_->pixelsPerSecond());
+        return;
+    }
+    if (muteDrag_) {
+        if (e->position().y() >= kRulerH) {
+            const int lane = laneAt(e->position().y());
+            if (lane >= 0 && lane < c_->laneCount() && muteLanes_.insert(lane).second) update();
+        }
         return;
     }
     if (flagDrag_) {
@@ -688,7 +874,8 @@ void WaveformView::mouseMoveEvent(QMouseEvent* e) {
         return;
     }
     if (scrubbing_) {
-        const double t = std::clamp(tl_->timeForX(e->position().x()), 0.0, c_->durationS());
+        const double t = std::clamp(snap(std::max(0.0, tl_->timeForX(e->position().x())), !(e->modifiers() & Qt::AltModifier)),
+                                    0.0, c_->durationS());
         c_->seek(t);
         // Keep the playhead in view while dragging past the edges.
         if (e->position().x() > width() - 10) tl_->setScroll(tl_->scrollS() + 8 / tl_->pixelsPerSecond());
@@ -707,6 +894,14 @@ void WaveformView::mouseMoveEvent(QMouseEvent* e) {
         const double offset = c.startS - c.sourceStartS;  // timeline time of the source's start
         const double srcEnd = src ? offset + src->durationS() : c.endS();
         // Clips never overlap on a lane: they stop flush against the neighbour (app/clips.h).
+        if (clipDrag_ == ClipDrag::Warp) {
+            // The marker follows the mouse (on the grid; Alt: free), within its neighbours.
+            const double grab = dragOrigin_.startS + dragOrigin_.warp[static_cast<size_t>(warpIndex_)].timeS;
+            c = warpedPreview(dragOrigin_, warpIndex_, snap(grab + (t - dragGrabT_), snapOn));
+            dragPreview_ = c;
+            update(clipRect(c).toAlignedRect().adjusted(-4, -4, 4, 4));
+            return;
+        }
         if (clipDrag_ == ClipDrag::Move) {
             c.lane = std::clamp(laneAt(e->position().y()), 0, c_->laneCount());
             const bool over = c.lane >= c_->laneCount();
@@ -738,6 +933,15 @@ void WaveformView::mouseMoveEvent(QMouseEvent* e) {
                                 : tr("Drag to move the end of the loop range (Alt: no snapping)"));
             return;
         }
+        if (const int lane = muteSwitchAt(e->position()); lane >= 0) {
+            setCursor(Qt::PointingHandCursor);
+            setToolTip(c_->laneSettings(lane).muted
+                           ? tr("Muted - click to hear the lane again (drag over other lanes to set them too).\n"
+                                "Right-click or Ctrl+click: solo, only this lane heard")
+                           : tr("Heard - click to mute the lane (drag over other lanes to mute them too).\n"
+                                "Right-click or Ctrl+click: solo, only this lane heard (again: every lane)"));
+            return;
+        }
         if (e->position().x() < tl_->leftMargin() && e->position().y() >= kRulerH) {
             const int lane = laneAt(e->position().y());
             const bool ring = QLineF(e->position(), armCenter(lane)).length() <= 7.0 || lane >= c_->laneCount();
@@ -753,19 +957,32 @@ void WaveformView::mouseMoveEvent(QMouseEvent* e) {
                                       "Shift+1 plays from here.")
                                  : tr("Flag %1 - drag to move it (Alt: no snapping), click to go there.\n"
                                       "Shift+%1 plays from here. Right-click: rename or delete.").arg(flag));
-        } else if (nearPlayhead(e->position().x()) && e->position().x() >= tl_->leftMargin()) {
+        } else if (nearPlayhead(e->position().x()) && e->position().x() >= tl_->leftMargin() &&
+                   [this, e] {  // a warp marker under the mouse wins (as on press)
+                       const Hit wh = hitTest(e->position());
+                       return !(wh.clip && wh.part == Part::Body && warpMarkerAt(*wh.clip, e->position()) >= 0);
+                   }()) {
             setCursor(Qt::SizeHorCursor);
         } else if (e->position().y() < kRulerH) {
             setCursor(Qt::PointingHandCursor);
             setToolTip({});
         } else {
             const Hit h = hitTest(e->position());
-            if (h.part == Part::LeftEdge || h.part == Part::RightEdge) setCursor(Qt::SizeHorCursor);
+            const int warp = h.clip && h.part == Part::Body ? warpMarkerAt(*h.clip, e->position()) : -1;
+            const std::pair<std::string, int> hover{warp >= 0 ? h.clip->id : std::string(), warp};
+            if (hover != hoverWarp_) {
+                hoverWarp_ = hover;
+                update();
+            }
+            if (warp >= 0 || h.part == Part::LeftEdge || h.part == Part::RightEdge) setCursor(Qt::SizeHorCursor);
             else if (h.part == Part::Header) setCursor(Qt::OpenHandCursor);
             else setCursor(Qt::ArrowCursor);
-            setToolTip(h.part == Part::Header ? tr("Drag to move the clip (Alt: no snapping), also to another lane")
+            setToolTip(warp >= 0 ? tr("Drag the warp marker: the audio on each side stretches or squeezes (Alt: off the grid).\n"
+                                      "Double-click to remove it.")
+                       : h.part == Part::Header ? tr("Drag to move the clip (Alt: no snapping), also to another lane")
                        : h.part == Part::LeftEdge || h.part == Part::RightEdge ? tr("Drag to trim the clip")
-                                                                                : QString());
+                       : h.part == Part::Body ? tr("Double-click to add a warp marker (to fix the timing)")
+                                              : QString());
         }
         return;
     }
@@ -804,6 +1021,15 @@ void WaveformView::mouseReleaseEvent(QMouseEvent* e) {
         setCursor(Qt::ArrowCursor);
         return;
     }
+    if (e->button() == Qt::LeftButton && muteDrag_) {
+        const bool muted = *muteDrag_;
+        const std::vector<int> lanes(muteLanes_.begin(), muteLanes_.end());
+        muteDrag_.reset();
+        muteLanes_.clear();
+        c_->setLanesMuted(lanes, muted);
+        update();
+        return;
+    }
     if (e->button() == Qt::LeftButton && flagDrag_) {
         const auto [flag, t] = *flagDrag_;
         const double dur = c_->durationS();
@@ -836,6 +1062,9 @@ void WaveformView::mouseReleaseEvent(QMouseEvent* e) {
         setCursor(Qt::ArrowCursor);
         if (clipMoved_ && !(dragPreview_ == dragOrigin_)) {
             if (d == ClipDrag::Move) c_->moveClip(dragOrigin_.id, dragPreview_.startS, dragPreview_.lane);
+            else if (d == ClipDrag::Warp)
+                c_->moveWarpMarker(dragOrigin_.id, warpIndex_,
+                                   dragPreview_.startS + dragPreview_.warp[static_cast<size_t>(warpIndex_)].timeS);
             else c_->trimClip(dragOrigin_.id, dragPreview_.startS, dragPreview_.endS());
         } else if (!clipMoved_) {
             c_->seek(std::clamp(dragGrabT_, 0.0, c_->durationS()));
@@ -864,6 +1093,10 @@ void WaveformView::wheelEvent(QWheelEvent* e) {
 void WaveformView::contextMenuEvent(QContextMenuEvent* e) {
     if (suppressMenu_ || dragging_) {
         suppressMenu_ = false;
+        return;
+    }
+    if (const int lane = muteSwitchAt(e->pos()); lane >= 0) {  // right-click the switch: solo
+        c_->soloLane(lane);
         return;
     }
     QMenu m(this);
@@ -923,6 +1156,25 @@ void WaveformView::contextMenuEvent(QContextMenuEvent* e) {
         });
         anLoop->setEnabled(canAnalyze && loop && loop->first < clip.endS() && loop->second > clip.startS);
         m.addSeparator();
+        {
+            // Warp markers: fix the take's timing by stretching parts of it.
+            QMenu* warp = m.addMenu(tr("&Warp"));
+            setIcon(warp->menuAction(), "warp");
+            const int at = warpMarkerAt(clip, e->pos());
+            const double tt = tl_->timeForX(e->pos().x());
+            QAction* add = warp->addAction(tr("&Add Warp Marker Here\tDouble-click"), this,
+                                           [this, clip, tt] { c_->addWarpMarker(clip.id, tt); });
+            add->setEnabled(at < 0 && tt > clip.startS && tt < clip.endS());
+            QAction* rm = warp->addAction(tr("&Remove This Marker\tDouble-click"), this,
+                                          [this, clip, at] { c_->removeWarpMarker(clip.id, at); });
+            rm->setEnabled(at >= 0);
+            QAction* clr = warp->addAction(tr("&Clear Warp Markers"), this, [this, clip] { c_->clearWarp(clip.id); });
+            clr->setEnabled(!clip.warp.empty());
+            warp->addSeparator();
+            QAction* help = warp->addAction(tr("Put markers on three notes, drag the middle one:\n"
+                                               "one side is squeezed, the other stretched (pitch kept)."));
+            help->setEnabled(false);
+        }
         QAction* split = m.addAction(tr("Split at Playhead\tS"), this, [this] { c_->splitClips(); });
         split->setEnabled(c_->positionS() > clip.startS && c_->positionS() < clip.endS());
         m.addAction(clip.muted ? tr("Unmute Clip\tM") : tr("Mute Clip\tM"), this,
@@ -958,9 +1210,17 @@ void WaveformView::contextMenuEvent(QContextMenuEvent* e) {
         }
         gainMenu->addAction(tr("&Normalize (Loudest Peak at -1 dB)"), this, [this, clip] { c_->normalizeClip(clip.id); });
         gainMenu->addAction(tr("&Reset to 0 dB"), this, [this, clip] { c_->setClipGain(clip.id, 1.0); });
+        m.addAction(tr("&Copy Clip\tCtrl+C"), this, [this, clip] { c_->copyClip(clip.id); });
+        m.addAction(tr("Cu&t Clip\tCtrl+X"), this, [this, clip] { c_->cutClip(clip.id); });
+        m.addAction(tr("&Duplicate Clip\tCtrl+D"), this, [this, clip] { c_->duplicateClip(clip.id); });
         m.addAction(tr("Delete Clip\tDel"), this, [this, clip] { c_->deleteClip(clip.id); });
         laneMenu(*m.addMenu(tr("La&ne: %1").arg(c_->laneName(clip.lane))), clip.lane);
         m.addSeparator();
+    }
+    if (c_->canPasteClip() && e->pos().y() >= kRulerH) {
+        // The copied clip here, on this lane (or after what is in the way).
+        const int lane = std::min(laneAt(e->pos().y()), c_->laneCount());
+        m.addAction(tr("&Paste Clip Here\tCtrl+V"), this, [this, t, lane] { c_->pasteClip(t, lane); });
     }
     m.addAction(tr("Play from here"), this, [this, t] {
         c_->seek(t);
@@ -998,6 +1258,10 @@ void WaveformView::laneMenu(QMenu& m, int lane) {
     QAction* mute = m.addAction(tr("&Mute Lane"), this, [this, lane, s] { c_->setLaneMuted(lane, !s.muted); });
     mute->setCheckable(true);
     mute->setChecked(s.muted);
+    QAction* solo = m.addAction(tr("&Solo Lane"), this, [this, lane] { c_->soloLane(lane); });
+    solo->setCheckable(true);
+    solo->setChecked(laneSoloed(c_->project(), lane));
+    solo->setEnabled(c_->laneCount() > 1);
     QAction* ref = m.addAction(tr("&Reference Only"), this, [this, lane, s] { c_->setLaneReference(lane, !s.reference); });
     ref->setCheckable(true);
     ref->setChecked(s.reference);

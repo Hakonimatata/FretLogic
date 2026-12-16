@@ -76,6 +76,16 @@ public:
     const std::string& positionsNote() const { return choicesNote_; }
     void choosePosition(const FretPosition& pos);
 
+    // Select Alike (Ctrl+Shift+A): every bar with the same notes at the same place in the bar
+    // joins the selection (app/alike.h). Edits then go to all of them; a fret typed on one note
+    // and Ctrl+Up/Down change the same note in each place.
+    void selectAlike();
+    // Highlight Alike (off by default): while notes are selected, the other places with the
+    // same notes get a soft outline in the tab, without selecting them.
+    bool showAlike() const { return showAlike_; }
+    void setShowAlike(bool on);
+    const IdSet& alikeHighlight() const { return alikeShown_; }  // empty unless shown
+
     // Returns true when the key was handled.
     bool handleKey(QKeyEvent* e);
     // Alt+wheel over a note (FL Studio): changes its velocity, or the selection's when the
@@ -89,9 +99,14 @@ signals:
     void ensureVisible(Tick t);
     void hint(const QString& text);
     void positionsChanged();  // shown, hidden, or other choices (another note, an edit)
+    void alikeChanged();      // other notes to outline (Highlight Alike)
 
 private:
     void updateChoices();
+    void refreshAlike(bool announce);
+    // The notes an edit of the primary note goes to: its part in every alike place after
+    // Select Alike, else just the primary note.
+    std::vector<std::string> primaryRole() const;
     void rememberLength();  // the selected note's length becomes the length of new notes
     void scaleLength(const QString& label, double factor);
     Controller* c_;
@@ -103,6 +118,9 @@ private:
     bool showPositions_ = false;
     std::vector<PositionChoice> choices_;
     std::string choicesNote_;
+    std::vector<std::vector<std::string>> alikeGroups_;  // after Select Alike, while that selection lasts
+    bool showAlike_ = false;
+    IdSet alikeShown_;
 };
 
 }  // namespace fl::ui

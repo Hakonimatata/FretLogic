@@ -101,9 +101,10 @@ bool Transport::countingIn() const {
     return playing_ && countIn_ != nullptr;
 }
 
-void Transport::setFreeRun(bool on) {
+void Transport::setFreeRun(bool on, bool keepLoop) {
     std::lock_guard lock(mutex_);
     freeRun_ = on;
+    freeLoop_ = on && keepLoop;
 }
 
 void Transport::pause() {
@@ -232,7 +233,7 @@ void Transport::render(float* out, size_t frames) {
     for (const auto& [name, t] : tracks_) active.push_back(&t);
     // Free run (recording): the position keeps going past the end of the material.
     const size_t length = freeRun_ ? std::numeric_limits<size_t>::max() / 4 : lengthLocked();
-    const auto loop = loopEnabled_ && !freeRun_ ? loop_ : std::nullopt;
+    const auto loop = loopEnabled_ && (!freeRun_ || freeLoop_) ? loop_ : std::nullopt;
     size_t pos = position_;
     while (written < frames) {
         const size_t segEnd = (loop && pos >= loop->first && pos < loop->second) ? loop->second : length;

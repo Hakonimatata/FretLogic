@@ -3,6 +3,7 @@
 // playback, background jobs) and exposes it to the widgets via signals.
 // Widgets never mutate the Project directly; every change goes through edit().
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QStringList>
 #include <QTimer>
@@ -88,6 +89,12 @@ public:
 
     // ---- analysis
     bool analysisRunning() const { return analysisRunning_; }
+    // While an analysis runs: the song span it listens to, how far it is (0 ... 1) and the
+    // seconds since it began (0 with View > Animations off), for the "Transcribing" band
+    // (gui/transcribing.h). analysisAnimated() asks the views to repaint it, 25 times a second.
+    std::pair<double, double> analysisSpan() const { return analysisSpan_; }
+    double analysisFraction() const { return analysisFraction_; }
+    double analysisPhaseS() const;
     // scope: what to listen to (app/clips.h). Mix = every lane except muted and reference-only
     // ones. A clip or lane analysis replaces only the notes that lane gave before, and its
     // notes are tagged with the lane (tinted in the editors). range limits it further.
@@ -135,6 +142,8 @@ public:
     QString laneName(int lane) const;
     void setLaneGain(int lane, double gain);
     void setLaneMuted(int lane, bool muted);
+    void setLanesMuted(const std::vector<int>& lanes, bool muted);  // one undo step
+    void soloLane(int lane);  // only this lane heard; again: every lane heard (app/clips.h)
     void setLaneReference(int lane, bool reference);
     void renameLane(int lane, const QString& name);
     // Adds an audio file on a new lane at 0 s (loaded in the background). With reference, the
@@ -143,12 +152,28 @@ public:
     void selectClip(const std::string& id);
     void splitClips();  // at the playhead: the selected clip, or every clip there
     void deleteClip(const std::string& id);
+    // Audio clips on the clipboard (Ctrl+C / X / V / D in the timeline; app/clips.h). The
+    // note clipboard is separate; lastCopyWasClip() says which of the two Ctrl+V pastes
+    // when the waveform does not have the focus.
+    void copyClip(const std::string& id);
+    void cutClip(const std::string& id);
+    void pasteClip(double atS, int lane);  // at the first free place from atS on the lane
+    void duplicateClip(const std::string& id);
+    bool canPasteClip() const { return clipClipboard_.has_value(); }
+    bool lastCopyWasClip() const { return lastCopyWasClip_ && clipClipboard_.has_value(); }
+    int clipClipboardLane() const { return clipClipboard_ ? clipClipboard_->lane : 0; }
     void setClipMuted(const std::string& id, bool muted);
     void setClipGain(const std::string& id, double gain);  // linear, 0 ... 16 (+24 dB)
     // Gain that brings the clip's loudest sample to -1 dBFS (a quiet take made usable).
     void normalizeClip(const std::string& id);
     void moveClip(const std::string& id, double startS, int lane);
     void trimClip(const std::string& id, double startS, double endS);
+    // Warp markers (app/warp.h): fix a take's timing by stretching parts of it. Each is one
+    // undo step; the notes transcribed from the clip's lane follow.
+    void addWarpMarker(const std::string& clipId, double atS);
+    void moveWarpMarker(const std::string& clipId, int index, double toS);
+    void removeWarpMarker(const std::string& clipId, int index);
+    void clearWarp(const std::string& clipId);
     void cutLoopRange();  // removes the audio in the loop range from every lane
     // A recorded take at startS (Layer: a new lane; Overwrite: replaces lane 0 there).
     // analyze = re-analyse the take's range once it is mixed in.
@@ -156,14 +181,17 @@ public:
     // A take recorded in the timeline (gui/recorder.h), already in memory and saved at path:
     // a clip at startS on `lane`, replacing what the lane has there (a lane past the last
     // one is a new lane). analyze = transcribe that clip once it is mixed in. One undo step.
+    // passS > 0: recorded round a loop of that length, one clip per pass (addLoopTakeClips);
+    // the heard pass is the one transcribed.
     void addRecordedTake(std::shared_ptr<const AudioData> data, const QString& path, double startS, int lane,
-                         bool analyze);
+                         bool analyze, double passS = 0.0);
 
     // ---- recording into the timeline (gui/recorder.h)
     Recorder* recorder() const { return recorder_.get(); }
     // The transport for a take at startS: the count-in clicks first, then on from startS
     // past the end of the song; hearSong = false keeps the recording and the tab silent.
-    void beginRecordingPlayback(double startS, std::shared_ptr<const TrackBuffer> countIn, bool hearSong);
+    void beginRecordingPlayback(double startS, std::shared_ptr<const TrackBuffer> countIn, bool hearSong,
+                                bool loop = false);
     void endRecordingPlayback(double returnToS);
     double transportPositionS() const;  // where the transport is (not latency-compensated)
     bool countingIn() const { return transport_->countingIn(); }
@@ -314,6 +342,7 @@ signals:
     void analysisStarted();
     void analysisProgress(double fraction);
     void analysisFinished(bool ok, const QString& message);
+    void analysisAnimated();
     void busyChanged(const QString& what);  // empty = idle
     void status(const QString& message, int timeoutMs = 4000);
     void errorOccurred(const QString& title, const QString& message);
@@ -324,6 +353,9 @@ signals:
     void highlightChanged();
     void instrumentSuggestionChanged();
     void clipSelectionChanged();
+    void clipboardChanged();
+    // New audio was opened or imported (not a re-mix after an edit): the views fit it once.
+    void audioLoaded();  // notes or a clip copied (Paste may now be enabled)
 
 private:
     void resetSession(Project p, std::optional<std::filesystem::path> file);
@@ -390,6 +422,9 @@ private:
     IdSet selection_;
     std::string primary_;
     std::vector<TabNote> clipboard_;
+    std::optional<AudioClip> clipClipboard_;
+    bool lastCopyWasClip_ = false;
+    bool fitPending_ = false;  // the next audio buffers are new audio: emit audioLoaded()
 
     AudioOutput output_;
     std::unique_ptr<Transport> transport_;
@@ -469,6 +504,10 @@ private:
     std::unique_ptr<GuitarModel> guitarModel_;
     std::atomic<bool> analysisCancel_{false};
     bool analysisRunning_ = false;
+    std::pair<double, double> analysisSpan_{0.0, 0.0};
+    double analysisFraction_ = 0.0;
+    QElapsedTimer analysisClock_;
+    QTimer analysisAnim_;
 
     AutosaveStore autosave_;
     QTimer autosaveTimer_;

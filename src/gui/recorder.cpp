@@ -56,6 +56,15 @@ Recorder::Recorder(Controller* c) : c_(c), input_(std::make_unique<AudioInput>()
     gain_ = static_cast<float>(std::pow(10.0, boostDb_ / 20.0));
     timer_.setInterval(33);
     connect(&timer_, &QTimer::timeout, this, &Recorder::tick);
+    // The faded notes of a take wait for its transcription: they go when it is done, or
+    // when none began (analysis off, the take too short, an error).
+    pendingTimer_.setSingleShot(true);
+    pendingTimer_.setInterval(10000);
+    connect(&pendingTimer_, &QTimer::timeout, this, [this] {
+        if (!c_->analysisRunning()) clearPending();
+    });
+    connect(c_, &Controller::analysisStarted, this, [this] { pendingTimer_.stop(); });
+    connect(c_, &Controller::analysisFinished, this, [this] { clearPending(); });
 }
 
 Recorder::~Recorder() {
@@ -198,10 +207,24 @@ void Recorder::start() {
         emit c_->errorOccurred(tr("Record"), QString::fromStdString(input_->error()));
         return;
     }
+    clearPending();
     simulated_.clear();
     rate_ = input_->sampleRate();
     lane_ = targetLane();
-    startS_ = std::max(0.0, c_->positionS());
+    // A marked range (the loop range) is where the take goes: it starts at the range. With
+    // the loop on, the range plays over and over and every pass becomes a clip on a lane of
+    // its own; with the loop off, the take ends at the end of the range.
+    passS_ = 0.0;
+    endS_ = -1.0;
+    stoppedAtEnd_ = false;
+    const auto range = c_->loopRange();
+    if (range && range->second - std::max(0.0, range->first) >= 1.0) {
+        startS_ = std::max(0.0, range->first);
+        if (c_->loopEnabled()) passS_ = range->second - startS_;
+        else endS_ = range->second;
+    } else {
+        startS_ = std::max(0.0, c_->positionS());
+    }
     readPos_ = 0;
     take_.clear();
     mins_.clear();
@@ -241,12 +264,13 @@ void Recorder::start() {
         const int perBar = std::max(1, static_cast<int>(ts.ticksPerBar() / std::max<Tick>(1, ts.ticksPerBeat())));
         clicks = countInClicks(countInBars_ * perBar, perBar, beatS, c_->outputRate());
     }
-    c_->beginRecordingPlayback(startS_, clicks, playAlong_);
+    c_->beginRecordingPlayback(startS_, clicks, playAlong_, passS_ > 0.0);
     state_ = clicks ? State::CountIn : State::Recording;
     timer_.start();
     emit stateChanged();
-    emit c_->status(clicks ? tr("Count-in… then recording onto %1 (the record button or Space stops, Esc discards)").arg(targetText())
-                           : tr("Recording onto %1 (the record button or Space stops, Esc discards)").arg(targetText()),
+    const QString where = passS_ > 0.0 ? tr("the loop, one lane per pass") : targetText();
+    emit c_->status(clicks ? tr("Count-in… then recording onto %1 (the record button or Space stops, Esc discards)").arg(where)
+                           : tr("Recording onto %1 (the record button or Space stops, Esc discards)").arg(where),
                     6000);
 }
 
@@ -312,7 +336,8 @@ void Recorder::tick() {
         state_ = State::Recording;
         emit stateChanged();
     }
-    if (state_ == State::Recording && c_->isPlaying() && offsetEstimates_.size() < 15 && rate_ > 0) {
+    if (state_ == State::Recording && c_->isPlaying() && offsetEstimates_.size() < 15 && rate_ > 0 &&
+        (passS_ <= 0.0 || c_->transportPositionS() >= startS_)) {
         // The input second at which the player heard the take start: the input we have now,
         // plus what the input device still holds, plus what the output had not played yet,
         // minus how far the song has run since the start.
@@ -325,33 +350,61 @@ void Recorder::tick() {
         }
     }
     emit liveUpdated();
+    // Without the loop, a take in a marked range ends with the range.
+    if (state_ == State::Recording && endS_ > startS_ && offsetS_ >= 0 && totalLengthS() >= endS_ - startS_) {
+        stoppedAtEnd_ = true;
+        stop(true);
+    }
 }
 
-double Recorder::takeLengthS() const {
+double Recorder::totalLengthS() const {
     if (rate_ <= 0 || offsetS_ < 0) return 0.0;
     return std::max(0.0, static_cast<double>(take_.size()) / rate_ - offsetS_);
 }
 
-size_t Recorder::liveFirstBlock() const {
-    if (offsetS_ < 0 || rate_ <= 0) return mins_.size();
-    return static_cast<size_t>(std::lround(offsetS_ * rate_ / static_cast<double>(blockSize())));
+int Recorder::pass() const {
+    if (passS_ <= 0.0) return 0;
+    return static_cast<int>(std::floor(totalLengthS() / passS_));
 }
 
-std::vector<LiveNote> Recorder::liveNotes() const {
+double Recorder::takeLengthS() const {
+    const double total = totalLengthS();
+    return passS_ > 0.0 ? total - pass() * passS_ : total;
+}
+
+size_t Recorder::liveFirstBlock() const {
+    if (offsetS_ < 0 || rate_ <= 0) return mins_.size();
+    return static_cast<size_t>(std::lround((offsetS_ + pass() * passS_) * rate_ / static_cast<double>(blockSize())));
+}
+
+std::vector<LiveNote> Recorder::notesOfPass(double offset, double passFrom) const {
     std::vector<LiveNote> out;
-    if (offsetS_ < 0) return out;
     {
         std::lock_guard lock(notesMutex_);
         out = liveNotes_;
     }
     std::vector<LiveNote> song;
     for (LiveNote n : out) {
-        if (n.offsetS < offsetS_) continue;  // played during the count-in
-        n.onsetS = startS_ + std::max(0.0, n.onsetS - offsetS_);
-        n.offsetS = startS_ + (n.offsetS - offsetS_);
+        if (n.offsetS < offset + passFrom) continue;  // played during the count-in or an earlier pass
+        if (passS_ > 0.0 && n.onsetS >= offset + passFrom + passS_) continue;  // a later pass
+        n.onsetS = startS_ + std::max(0.0, n.onsetS - offset - passFrom);
+        n.offsetS = startS_ + (n.offsetS - offset - passFrom);
         song.push_back(n);
     }
     return song;
+}
+
+std::vector<LiveNote> Recorder::liveNotes() const {
+    if (offsetS_ < 0) return {};
+    // Round a loop, the notes of the pass being played (the earlier passes are under it).
+    return notesOfPass(offsetS_, passS_ > 0.0 ? pass() * passS_ : 0.0);
+}
+
+void Recorder::clearPending() {
+    pendingTimer_.stop();
+    if (pending_.empty()) return;
+    pending_.clear();
+    emit liveUpdated();
 }
 
 QString Recorder::liveError() const {
@@ -372,6 +425,21 @@ void Recorder::stop(bool keep) {
     if (offset < 0 && rate_ > 0)  // stopped before the first estimate: from where the song is now
         offset = std::max(0.0, static_cast<double>(take_.size()) / rate_ - (c_->transportPositionS() - startS_));
     c_->endRecordingPlayback(startS_);
+    // The live notes stay, faded, until the take's transcription replaces them: the pass
+    // that is heard (the last full one, round a loop).
+    pending_.clear();
+    if (keep && !countedInOnly && analyzeAfter_ && rate_ > 0) {
+        double passFrom = 0.0;
+        if (passS_ > 0.0) {
+            const double total = std::max(0.0, static_cast<double>(take_.size()) / rate_ - offset);
+            const int full = static_cast<int>(std::floor(total / passS_ + 1e-9));
+            passFrom = std::max(0, full - 1) * passS_;
+        }
+        pending_ = notesOfPass(offset, passFrom);
+        if (endS_ > startS_)
+            pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [this](const LiveNote& n) { return n.onsetS >= endS_; }),
+                           pending_.end());
+    }
     state_ = State::Idle;
     {
         std::lock_guard lock(notesMutex_);
@@ -381,7 +449,10 @@ void Recorder::stop(bool keep) {
     std::vector<float> samples;
     if (keep && !countedInOnly && rate_ > 0) {
         const size_t first = std::min(take_.size(), static_cast<size_t>(std::lround(offset * rate_)));
-        samples.assign(take_.begin() + static_cast<long>(first), take_.end());
+        size_t last = take_.size();
+        if (endS_ > startS_)  // a marked range: not past its end
+            last = std::min(last, first + static_cast<size_t>(std::lround((endS_ - startS_) * rate_)));
+        samples.assign(take_.begin() + static_cast<long>(first), take_.begin() + static_cast<long>(last));
     }
     take_.clear();
     take_.shrink_to_fit();
@@ -395,6 +466,7 @@ void Recorder::stop(bool keep) {
         return;
     }
     if (samples.size() < static_cast<size_t>(rate_ * 0.3)) {
+        clearPending();
         emit c_->status(tr("The take was too short to keep"), 4000);
         return;
     }
@@ -404,6 +476,7 @@ void Recorder::stop(bool keep) {
     try {
         writeWav16(std::filesystem::path(path.toStdWString()), samples, 1, rate_);
     } catch (const std::exception& e) {
+        clearPending();
         emit c_->errorOccurred(tr("Record"), tr("Could not save the take: %1").arg(e.what()));
         return;
     }
@@ -411,7 +484,9 @@ void Recorder::stop(bool keep) {
     data->sampleRate = rate_;
     data->channels = 1;
     data->interleaved = std::move(samples);
-    c_->addRecordedTake(data, path, startS_, lane_, analyzeAfter_);
+    if (!pending_.empty()) pendingTimer_.start();  // a safety: cleared when the transcription is done
+    c_->addRecordedTake(data, path, startS_, lane_, analyzeAfter_, passS_);
+    if (stoppedAtEnd_) emit c_->status(tr("Recording stopped at the end of the marked range (turn the loop on to record pass after pass)"), 6000);
 }
 
 }  // namespace fl::ui

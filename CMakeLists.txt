@@ -60,6 +60,7 @@ add_library(fl_engine STATIC
     src/core/timing.cpp
     src/core/ids.cpp
     src/core/project.cpp
+    src/core/warp.cpp
     src/dsp/resample.cpp
     src/dsp/peaks.cpp
     src/dsp/onset.cpp
@@ -101,8 +102,10 @@ add_library(fl_engine STATIC
     src/audio_io/audio_input.cpp
     src/app/edit_history.cpp
     src/app/editing.cpp
+    src/app/alike.cpp
     src/app/midi_import.cpp
     src/app/clips.cpp
+    src/app/warp.cpp
     src/app/flags.cpp)
 target_include_directories(fl_engine PUBLIC src)
 target_link_libraries(fl_engine PUBLIC fl_thirdparty onnxruntime)
@@ -147,6 +150,7 @@ qt_add_executable(FretLogic WIN32
     src/gui/panels.cpp
     src/gui/project_bar.cpp
     src/gui/inspector.cpp
+    src/gui/layout_panel.cpp
     src/gui/transport_bar.cpp
     src/gui/sound_panel.cpp
     src/gui/sound_overlay.cpp
@@ -154,6 +158,7 @@ qt_add_executable(FretLogic WIN32
     src/gui/knob.cpp
     src/gui/sound_views.cpp
     src/gui/recorder.cpp
+    src/gui/transcribing.cpp
     src/gui/midi_import_dialog.cpp
     src/gui/controller.cpp
     src/gui/main_window.cpp
@@ -165,16 +170,22 @@ if(WIN32)
 endif()
 
 # Regenerates resources/fretlogic.ico from the vector logo (run manually: cmake --build build --target icon).
-add_executable(fl_make_icon EXCLUDE_FROM_ALL tools/make_icon.cpp src/gui/icons.cpp src/gui/theme.cpp src/gui/palette.cpp)
+add_executable(fl_make_icon EXCLUDE_FROM_ALL tools/make_icon.cpp src/gui/icons.cpp src/gui/theme.cpp src/gui/palette.cpp src/gui/motion.cpp)
 target_include_directories(fl_make_icon PRIVATE src)
 target_link_libraries(fl_make_icon PRIVATE Qt6::Widgets)
+if(WIN32)
+    target_link_libraries(fl_make_icon PRIVATE dwmapi)
+endif()
 add_custom_target(icon
     COMMAND fl_make_icon "${CMAKE_SOURCE_DIR}/resources/fretlogic.ico" "${CMAKE_SOURCE_DIR}/resources/fretlogic.png"
     DEPENDS fl_make_icon)
 # Regenerates the installer artwork in resources/installer/ (cmake --build build --target installer_art).
-add_executable(fl_make_installer_art EXCLUDE_FROM_ALL tools/make_installer_art.cpp src/gui/icons.cpp src/gui/theme.cpp src/gui/palette.cpp)
+add_executable(fl_make_installer_art EXCLUDE_FROM_ALL tools/make_installer_art.cpp src/gui/icons.cpp src/gui/theme.cpp src/gui/palette.cpp src/gui/motion.cpp)
 target_include_directories(fl_make_installer_art PRIVATE src)
 target_link_libraries(fl_make_installer_art PRIVATE Qt6::Widgets)
+if(WIN32)
+    target_link_libraries(fl_make_installer_art PRIVATE dwmapi)
+endif()
 add_custom_target(installer_art
     COMMAND fl_make_installer_art "${CMAKE_SOURCE_DIR}/resources/installer"
     DEPENDS fl_make_installer_art)
@@ -268,6 +279,8 @@ if(FRETLOGIC_BUILD_TESTS)
     tests/test_round19.cpp
     tests/test_accent.cpp
     tests/test_round20.cpp
+    tests/test_compact.cpp
+    tests/test_round21.cpp
     src/gui/palette.cpp)
     target_link_libraries(fl_tests PRIVATE fl_io catch2_main)
     target_include_directories(fl_tests PRIVATE tests)

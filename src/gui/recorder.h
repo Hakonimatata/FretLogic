@@ -75,9 +75,14 @@ public:
     // The record menu shows the input level while it is open.
     void setMonitoring(bool on);
 
-    // While recording: the take so far, in song time.
+    // While recording: the take so far, in song time. Round a loop (loopPassS() > 0), the
+    // length and the blocks are those of the pass being played (pass(), from 0).
     double takeStartS() const { return startS_; }
     double takeLengthS() const;
+    double loopPassS() const { return passS_; }
+    int pass() const;
+    // Where the take ends by itself (a marked range with the loop off); -1: when stopped.
+    double takeEndS() const { return endS_; }
     int liveLane() const { return lane_; }
     // Min and max of the take (boost applied) per block of blockS() seconds.
     const std::vector<float>& liveMins() const { return mins_; }
@@ -86,6 +91,9 @@ public:
     // Blocks before the take's start (the count-in and the input's head start).
     size_t liveFirstBlock() const;
     std::vector<LiveNote> liveNotes() const;  // onsets and offsets in song seconds
+    // After a take: its live notes, shown faded while the take is transcribed (empty again
+    // when the transcription is done). Song seconds.
+    const std::vector<LiveNote>& pendingNotes() const { return pending_; }
     QString liveError() const;
 
     // Developer: the next take records these samples instead of a device (smoke tests).
@@ -103,6 +111,10 @@ private:
     void stopLive();
     size_t blockSize() const { return static_cast<size_t>(std::max(1, rate_ / 200)); }  // 5 ms
     void appendTake(const std::vector<float>& raw);
+    double totalLengthS() const;  // the whole take after the count-in
+    // The live notes of the pass from passFrom (take seconds after the count-in), in song time.
+    std::vector<LiveNote> notesOfPass(double offset, double passFrom) const;
+    void clearPending();
     bool openInput();
 
     Controller* c_;
@@ -123,6 +135,9 @@ private:
 
     // the take
     double startS_ = 0.0;     // song time of the take's first sample
+    double passS_ = 0.0;      // > 0: recorded round a loop of this length
+    double endS_ = -1.0;      // >= 0: the take stops here (a marked range, loop off)
+    bool stoppedAtEnd_ = false;
     int lane_ = 0;            // where it goes
     int rate_ = 0;
     size_t readPos_ = 0;      // input samples read into take_
@@ -144,6 +159,8 @@ private:
     mutable std::mutex notesMutex_;
     std::vector<LiveNote> liveNotes_;  // take time (from the input's start)
     std::string liveError_;
+    std::vector<LiveNote> pending_;  // song time
+    QTimer pendingTimer_;
 };
 
 }  // namespace fl::ui

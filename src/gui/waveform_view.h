@@ -4,6 +4,7 @@
 class QMenu;
 class QVariantAnimation;
 #include <optional>
+#include <set>
 
 #include "core/project.h"
 
@@ -23,20 +24,30 @@ class TimelineModel;
 //     for a new one; snaps to the grid, Alt = free). Clips never overlap on a lane: a
 //     clip stops flush against its neighbour, or jumps past it once dragged far enough
 //   clip edges: drag to trim (up to the neighbouring clip)
+//   clip audio: double-click to add a warp marker (on a marker: remove it); drag a marker
+//     to stretch the audio on each side (app/warp.h; snaps to the grid, Alt = free)
 //   left button elsewhere: click or drag to seek and scrub (and select the clip)
 //   right button: drag to mark a range (the loop range); a click opens the menu
 //   middle button: drag to pan
+//   lane gutter: the green switch mutes the lane (drag over several to set them all, as in
+//     FL Studio); right-click or Ctrl+click it to solo the lane (again: every lane heard);
+//     the ring arms the lane for recording; a click elsewhere selects the lane
 //   S = split at the playhead, Del = delete the selected clip, M = mute it,
+//   Ctrl+C / X / V / D = copy, cut, paste (at the playhead) and duplicate the selected clip,
 //   Esc = clear the loop range, Ctrl+wheel = zoom, wheel = scroll.
 class WaveformView : public QWidget {
     Q_OBJECT
 public:
     WaveformView(Controller* controller, TimelineModel* timeline, QWidget* parent = nullptr);
     QSize sizeHint() const override { return {800, 150}; }
-    QSize minimumSizeHint() const override { return {200, 90}; }
+    // Tall enough for every lane at its smallest (up to five), so a new lane (a loop pass)
+    // is not below the panel's edge.
+    QSize minimumSizeHint() const override;
     QPointF armCenter(int lane) const;  // the record-arm ring in the lane gutter
+    QPointF muteCenter(int lane) const;  // the lane's mute switch (green while heard)
     double extraRowHeight() const { return extraRowH(); }  // the "+" row under the lanes (smoke tests)
     double laneRowHeight() const { return laneHeight(); }
+    QRectF clipBox(const AudioClip& c) const { return clipRect(c); }  // smoke tests
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -44,6 +55,7 @@ protected:
     void mousePressEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
     void mouseReleaseEvent(QMouseEvent*) override;
+    void mouseDoubleClickEvent(QMouseEvent*) override;
     void wheelEvent(QWheelEvent*) override;
     void contextMenuEvent(QContextMenuEvent*) override;
     void laneMenu(QMenu& m, int lane);  // analyse, mute, reference only, rename
@@ -55,7 +67,7 @@ private:
         std::optional<AudioClip> clip;
         Part part = Part::None;
     };
-    enum class ClipDrag { None, Move, TrimLeft, TrimRight };
+    enum class ClipDrag { None, Move, TrimLeft, TrimRight, Warp };
 
     double snap(double t, bool force) const;
     bool nearPlayhead(double x) const;
@@ -83,6 +95,12 @@ private:
     QRectF clipRect(const AudioClip& c) const;
     Hit hitTest(QPointF pos) const;
     void paintClip(QPainter& p, const AudioClip& c, const QRect& dirty, float norm, bool dragged);
+    // Warp markers (app/warp.h): the lines and handles in a clip; while one is dragged, the
+    // speed of the audio on each side.
+    void paintWarpMarkers(QPainter& p, const AudioClip& c, const QRectF& r, double bodyTop, bool dragged);
+    int warpMarkerAt(const AudioClip& c, QPointF pos) const;  // -1: none within reach
+    int warpIndex_ = -1;                                       // the marker being dragged
+    std::pair<std::string, int> hoverWarp_{std::string(), -1};  // clip id and marker under the mouse
 
     Controller* c_;
     TimelineModel* tl_;
@@ -102,6 +120,11 @@ private:
     std::optional<std::pair<int, double>> flagDrag_;
     double flagGrabX_ = 0.0;
     int flagAt(QPointF pos) const;  // the flag whose tag is under pos; 0 = none
+    // The mute switches: a press sets the state, dragging over other lanes' switches gives
+    // them the same; one edit on release.
+    int muteSwitchAt(QPointF pos) const;  // the lane whose switch is under pos; -1 = none
+    std::optional<bool> muteDrag_;
+    std::set<int> muteLanes_;
 };
 
 // Shared painting helper: beat/bar grid lines and bar numbers for a time-proportional view.

@@ -307,6 +307,13 @@ QToolButton#fxChip:checked { background: @raised@; color: @text@; border-color: 
 QToolButton#fxChip[fxOn="true"] { color: @accent@; font-weight: 700; }
 QToolButton#fxChip[fxOn="true"]:checked { border-color: @accent115@; }
 QToolButton#layoutButton::menu-indicator, QToolButton#exportButton::menu-indicator { image: none; width: 0px; }
+/* A row of joined choices (bars per row in the Layout panel): the chosen one in the accent */
+QToolButton#segment { color: @muted@; background: @window@; border: 1px solid @strong@; border-radius: 0px; padding: 4px 10px; }
+QToolButton#segment[edge="mid"], QToolButton#segment[edge="last"] { border-left: none; }
+QToolButton#segment[edge="first"] { border-top-left-radius: 6px; border-bottom-left-radius: 6px; }
+QToolButton#segment[edge="last"] { border-top-right-radius: 6px; border-bottom-right-radius: 6px; }
+QToolButton#segment:hover { color: @text@; background: @hover@; }
+QToolButton#segment:checked { color: @accent@; background: @accent36@; font-weight: 600; }
 QSplitter#editorSplit::handle { background: @strong@; border-top: 2px solid @window@; border-bottom: 2px solid @window@; }
 QSplitter#editorSplit::handle:hover { background: @accent@; }
 QFrame#vline { background: @border@; border: none; }

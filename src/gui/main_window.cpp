@@ -43,6 +43,7 @@
 #include "export/tab_layout.h"
 #include "gui/controller.h"
 #include "gui/icons.h"
+#include "gui/layout_panel.h"
 #include "gui/motion.h"
 #include "gui/midi_import_dialog.h"
 #include "gui/panels.h"
@@ -236,11 +237,15 @@ MainWindow::MainWindow(Controller* controller, QWidget* parent) : QMainWindow(pa
     });
     connect(c_, &Controller::audioChanged, this, [this] {
         timeline_->setDuration(c_->durationS());
-        if (c_->hasAudio()) timeline_->fitAll();
         updateActions();
+    });
+    connect(c_, &Controller::audioLoaded, this, [this] {  // new audio only, not a re-mix
+        timeline_->setDuration(c_->durationS());
+        timeline_->fitAll();
     });
     connect(c_, &Controller::selectionChanged, this, &MainWindow::updateActions);
     connect(c_, &Controller::clipSelectionChanged, this, &MainWindow::updateActions);
+    connect(c_, &Controller::clipboardChanged, this, &MainWindow::updateActions);
     connect(c_, &Controller::dirtyChanged, this, &MainWindow::updateTitle);
     connect(c_, &Controller::fileChanged, this, &MainWindow::updateTitle);
     connect(c_, &Controller::recentFilesChanged, this, &MainWindow::rebuildRecentMenu);
@@ -353,11 +358,26 @@ void MainWindow::buildActions() {
     undoAct_ = act(tr("&Undo"), "undo", QKeySequence::Undo, [this] { c_->undo(); });
     redoAct_ = act(tr("&Redo"), "redo", QKeySequence(Qt::CTRL | Qt::Key_Y), [this] { c_->redo(); });
     redoAct_->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Y), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z)});
-    cutAct_ = act(tr("Cu&t"), "", QKeySequence::Cut, [this] { pane_->editor()->cut(); });
-    copyAct_ = act(tr("&Copy"), "", QKeySequence::Copy, [this] { c_->copySelection(); });
-    pasteAct_ = act(tr("&Paste"), "", QKeySequence::Paste, [this] { pane_->paste(); });
-    duplicateAct_ = act(tr("D&uplicate"), "", QKeySequence(Qt::CTRL | Qt::Key_D),
-                        [this] { pane_->editor()->duplicateSelection(); });
+    // Cut, copy, paste and duplicate act on the selected audio clip when the waveform has the
+    // focus (or no notes are selected), else on the notes.
+    cutAct_ = act(tr("Cu&t"), "", QKeySequence::Cut, [this] {
+        if (clipTarget()) c_->cutClip(c_->selectedClip());
+        else pane_->editor()->cut();
+    });
+    copyAct_ = act(tr("&Copy"), "", QKeySequence::Copy, [this] {
+        if (clipTarget()) c_->copyClip(c_->selectedClip());
+        else c_->copySelection();
+    });
+    pasteAct_ = act(tr("&Paste"), "", QKeySequence::Paste, [this] {
+        // A clip goes to the playhead on the selected lane (else the lane it was copied from).
+        if (c_->canPasteClip() && (waveform_->hasFocus() || c_->lastCopyWasClip() || !c_->canPaste()))
+            c_->pasteClip(c_->positionS(), c_->selectedLane() >= 0 ? c_->selectedLane() : c_->clipClipboardLane());
+        else pane_->paste();
+    });
+    duplicateAct_ = act(tr("D&uplicate"), "", QKeySequence(Qt::CTRL | Qt::Key_D), [this] {
+        if (clipTarget()) c_->duplicateClip(c_->selectedClip());
+        else pane_->editor()->duplicateSelection();
+    });
     duplicateAct_->setToolTip(tr("Copy the selected notes to right after themselves (Ctrl+D)"));
     deleteAct_ = act(tr("&Delete Notes"), "", QKeySequence(), [this] { pane_->editor()->deleteSelection(); });
     selectAllAct_ = act(tr("Select &All"), "", QKeySequence::SelectAll, [this] { pane_->editor()->selectAll(); });
@@ -366,6 +386,14 @@ void MainWindow::buildActions() {
     legatoAct_ = act(tr("Quick &Legato"), "legato", QKeySequence(Qt::CTRL | Qt::Key_L), [this] { pane_->editor()->legato(); });
     legatoAct_->setToolTip(tr("Each selected note lasts until the next one starts (as in FL Studio)"));
     lockAct_ = act(tr("&Lock/Unlock Position\tL"), "lock", QKeySequence(), [this] { pane_->editor()->toggleLock(); });
+    selectAlikeAct_ = act(tr("Select Ali&ke"), "alike", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A),
+                          [this] { pane_->editor()->selectAlike(); });
+    selectAlikeAct_->setToolTip(tr("Every bar with the selected notes at the same place in the bar joins the selection"));
+    highlightAlikeAct_ = act(tr("&Highlight Alike"), "", QKeySequence(), [this] {
+        pane_->editor()->setShowAlike(highlightAlikeAct_->isChecked());
+    });
+    highlightAlikeAct_->setCheckable(true);
+    highlightAlikeAct_->setToolTip(tr("While notes are selected, the same notes at the same place in other bars are outlined"));
 
     analyzeAct_ = act(tr("&Analyze Recording"), "analyze", QKeySequence(Qt::CTRL | Qt::Key_R), [this] { c_->analyze(); });
     analyzeLoopAct_ = act(tr("Analyze &Selection"), "", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_R),
@@ -453,6 +481,10 @@ void MainWindow::buildMenus() {
     edit->addAction(mergeAct_);
     edit->addAction(legatoAct_);
     edit->addAction(lockAct_);
+    edit->addSeparator();
+    edit->addAction(selectAlikeAct_);
+    edit->addAction(highlightAlikeAct_);
+    connect(edit, &QMenu::aboutToShow, this, [this] { highlightAlikeAct_->setChecked(pane_->editor()->showAlike()); });
     edit->addSeparator();
     QAction* selectHard = edit->addAction(tr("Select &Hard-to-Play Notes"), this, [this] {
         const std::vector<std::string> ids = c_->hardNotes();
@@ -675,15 +707,21 @@ void MainWindow::updateTitle() {
     setWindowModified(c_->isDirty());
 }
 
+bool MainWindow::clipTarget() const {
+    return !c_->selectedClip().empty() && (waveform_->hasFocus() || c_->selection().empty());
+}
+
 void MainWindow::updateActions() {
     const bool sel = !c_->selection().empty();
     undoAct_->setEnabled(c_->canUndo());
     undoAct_->setText(c_->canUndo() ? tr("&Undo %1").arg(c_->undoText()) : tr("&Undo"));
     redoAct_->setEnabled(c_->canRedo());
     redoAct_->setText(c_->canRedo() ? tr("&Redo %1").arg(c_->redoText()) : tr("&Redo"));
-    for (QAction* a : {cutAct_, copyAct_, deleteAct_, splitAct_, lockAct_, duplicateAct_}) a->setEnabled(sel);
+    for (QAction* a : {deleteAct_, splitAct_, lockAct_}) a->setEnabled(sel);
+    const bool clip = !c_->selectedClip().empty();
+    for (QAction* a : {cutAct_, copyAct_, duplicateAct_}) a->setEnabled(sel || clip);
     mergeAct_->setEnabled(c_->selection().size() >= 2);
-    pasteAct_->setEnabled(c_->canPaste());
+    pasteAct_->setEnabled(c_->canPaste() || c_->canPasteClip());
     const bool running = c_->analysisRunning();
     analyzeAct_->setEnabled(c_->hasAudio() && !running);
     recordAct_->setEnabled(!running);
@@ -893,27 +931,27 @@ void MainWindow::exportPdf() {
     row->addStretch(1);
     v->addWidget(all);
     v->addLayout(row);
-    // Repeats: bars that print alike are written once between |: :| (tab/repeats.h).
-    auto* condense = new QCheckBox(tr("Write repeated bars once, with repeat signs"));
-    condense->setToolTip(tr("Bars that repeat in a row are written once between |: and :| (\"3x\" for more\n"
-                            "passes); a passage that comes back with another last bar gets 1. and 2. endings."));
+    // Compact: passages played again are written once between |: :| (tab/repeats.h).
+    auto* condense = new QCheckBox(tr("Compact: write passages that are played again once, with repeat signs"));
+    condense->setToolTip(tr("A passage played again right away is written once between |: and :| (\"3x\" for more\n"
+                            "passes); one that comes back with other last bars gets 1. and 2. endings. The longest\n"
+                            "passages are folded first. Only bars that are exactly alike fold."));
     // The page view's layout settings: the PDF prints what the page view shows.
     const PageLayoutSettings pageLayout = PageLayoutSettings::load();
     condense->setChecked(pageLayout.condenseRepeats);
-    auto* tolerance = new QComboBox;
-    tolerance->addItem(tr("Only bars that are exactly alike"), 0);
-    tolerance->addItem(tr("Also bars with 1 note different"), 1);
-    tolerance->addItem(tr("Also bars with up to 2 notes different"), 2);
-    tolerance->setToolTip(tr("A transcription of a real performance seldom repeats note for note. With a tolerance,\n"
-                             "nearly alike bars are folded too: the first pass is printed and the repeat sign gets\n"
-                             "a ≈ (the notes of the later passes that differ are not on the page)."));
-    tolerance->setCurrentIndex(pageLayout.repeatTolerance);
+    // A section that comes back later: the same cards as the Layout menu over the page view.
+    auto* earlierLabel = new QLabel(tr("A section that comes back later in the song:"));
+    earlierLabel->setObjectName("muted");
+    auto* earlier = new ReturnChoice;
+    earlier->setValue(pageLayout.earlierSections);
     auto* condenseInfo = new QLabel;
     condenseInfo->setObjectName("muted");
-    auto* tolRow = new QHBoxLayout;
+    auto* tolRow = new QVBoxLayout;
     tolRow->setContentsMargins(22, 0, 0, 0);
-    tolRow->addWidget(tolerance);
-    tolRow->addWidget(condenseInfo, 1);
+    tolRow->setSpacing(5);
+    tolRow->addWidget(earlierLabel);
+    tolRow->addWidget(earlier);
+    tolRow->addWidget(condenseInfo);
     v->addWidget(condense);
     v->addLayout(tolRow);
     // Bars per row and note values.
@@ -937,19 +975,20 @@ void MainWindow::exportPdf() {
         }
         return lo;
     };
-    auto updateInfo = [this, condense, tolerance, condenseInfo, barsChosen] {
+    auto updateInfo = [this, condense, earlier, earlierLabel, condenseInfo, barsChosen] {
         LayoutOptions lo = barsChosen();
         lo.condenseRepeats = true;
-        lo.repeatTolerance = tolerance->currentData().toInt();
+        lo.earlierSections = static_cast<EarlierSections>(earlier->value());
         const TabLayout folded(c_->project(), soundingNotes(c_->project()), lo);
         const int song = folded.songBarCount(), printed = folded.barCount();
         condenseInfo->setText(printed < song ? tr("%1 bars → %2 printed").arg(song).arg(printed)
-                                             : tr("no bars repeat in a row"));
+                                             : tr("nothing is played again"));
         condenseInfo->setEnabled(condense->isChecked());
-        tolerance->setEnabled(condense->isChecked());
+        earlier->setEnabled(condense->isChecked());
+        earlierLabel->setEnabled(condense->isChecked());
     };
     connect(condense, &QCheckBox::toggled, &dlg, updateInfo);
-    connect(tolerance, &QComboBox::currentIndexChanged, &dlg, updateInfo);
+    connect(earlier, &ReturnChoice::changed, &dlg, updateInfo);
     connect(range, &QRadioButton::toggled, &dlg, updateInfo);
     connect(from, &QSpinBox::valueChanged, &dlg, updateInfo);
     connect(to, &QSpinBox::valueChanged, &dlg, updateInfo);
@@ -965,16 +1004,16 @@ void MainWindow::exportPdf() {
         opt.lastBar = std::max(from->value(), to->value()) - 1;
     }
     opt.condenseRepeats = condense->isChecked();
-    opt.repeatTolerance = tolerance->currentData().toInt();
+    opt.earlierSections = static_cast<EarlierSections>(earlier->value());
     opt.barsPerRow = perRow->currentData().toInt();
     opt.rhythm = rhythm->isChecked();
     PageLayoutSettings saved = pageLayout;
     saved.condenseRepeats = opt.condenseRepeats;
-    saved.repeatTolerance = opt.repeatTolerance;
+    saved.earlierSections = earlier->value();
     saved.barsPerRow = opt.barsPerRow;
     saved.rhythm = opt.rhythm;
     saved.save();
-    pane_->pageView()->relayout();  // the page view follows the choices
+    pane_->layoutChanged();  // the page view and its Compact button follow the choices
     const QString base = c_->filePath() ? QString::fromStdWString(c_->filePath()->stem().wstring())
                                         : QString::fromStdString(c_->project().title);
     const QString path = QFileDialog::getSaveFileName(this, tr("Export PDF"), QDir(lastDir()).filePath(base + ".pdf"),
@@ -1121,9 +1160,10 @@ void MainWindow::shortcuts() {
            "<tr><td><b>Ctrl+F3</b></td><td>Compare the selected note (recording, then tab)</td></tr>"
            "<tr><td colspan=2><br><b>Editing (all views)</b></td></tr>"
            "<tr><td><b>Ctrl+Z / Ctrl+Y</b></td><td>Undo / redo</td></tr>"
-           "<tr><td><b>Ctrl+C / X / V</b></td><td>Copy / cut / paste</td></tr>"
-           "<tr><td><b>Ctrl+D</b></td><td>Duplicate the selection right after itself</td></tr>"
+           "<tr><td><b>Ctrl+C / X / V</b></td><td>Copy / cut / paste (the selected audio clip when the waveform has the focus)</td></tr>"
+           "<tr><td><b>Ctrl+D</b></td><td>Duplicate the selection (or the selected audio clip) right after itself</td></tr>"
            "<tr><td><b>Ctrl+A</b></td><td>Select all</td></tr>"
+           "<tr><td><b>Ctrl+Shift+A</b></td><td>Select alike: the same notes at the same place in other bars</td></tr>"
            "<tr><td><b>Ctrl+drag</b></td><td>Select with a rectangle (Ctrl+Shift adds)</td></tr>"
            "<tr><td><b>H / / / B / N / R</b></td><td>Hammer-on/pull-off, slide, bend, harmonic, let ring</td></tr>"
            "<tr><td><b>+ / − / .</b></td><td>Longer / shorter / dotted</td></tr>"

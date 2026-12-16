@@ -182,12 +182,12 @@ TEST_CASE("the page layout draws a condensed tab and counts its bars") {
     lo.condenseRepeats = true;
     const TabLayout layout(p, p.notes, lo);
     CHECK(layout.songBarCount() == 4);
-    CHECK(layout.barCount() == 1);
+    CHECK(layout.barCount() == 2);  // a single bar never folds alone: |: A A :|
     QImage img(420, 594, QImage::Format_ARGB32);
     QPainter painter(&img);
     layout.paintPage(painter, 0, 2.0, EngraveStyle{});
     painter.end();
-    CHECK(layout.noteBoxes().size() == 4);  // the printed bar's notes
+    CHECK(layout.noteBoxes().size() == 8);  // the printed bars' notes
 }
 
 // How much the hand-made references fold (a report, not a check).
@@ -241,19 +241,22 @@ TEST_CASE("repeats in an analysed project", "[.repeats]") {
 TEST_CASE("a tolerance folds nearly alike bars and marks them") {
     Project p;
     p.tempoMap = TempoMap::constant(120, 64);
+    // A B A B', B' one note other than B (a passage of two bars: a single bar never folds).
     addBar(p, 0, {0, 2, 3, 5});
-    addBar(p, 1, {0, 2, 3, 7});  // one note differs
-    addBar(p, 2, {9, 9, 9, 9});
-    CHECK(fold(p).size() == 3);  // exact: nothing folds
+    addBar(p, 1, {7, 5, 3, 2});
+    addBar(p, 2, {0, 2, 3, 5});
+    addBar(p, 3, {7, 5, 3, 8});  // one note differs
+    addBar(p, 4, {9, 9, 9, 9});
+    CHECK(fold(p).size() == 5);  // exact: nothing folds
     std::vector<TabNote> notes = p.notes;
     const auto measures = buildMeasures(notes, p.tempoMap.timeSignature());
-    CHECK(barNoteDifference(measures[0], measures[1], notes) == 1);
-    const auto bars = printedBars(measures, notes, 0, 2, true, 1);
-    REQUIRE(bars.size() == 2);
+    CHECK(barNoteDifference(measures[1], measures[3], notes) == 1);
+    const auto bars = printedBars(measures, notes, 0, 4, true, 1);
+    REQUIRE(bars.size() == 3);
     CHECK(bars[0].repeatStart);
-    CHECK(bars[0].repeatEnd);
+    CHECK(bars[1].repeatEnd);
     CHECK(bars[0].varies);
-    CHECK_FALSE(bars[1].varies);
+    CHECK_FALSE(bars[2].varies);
 }
 
 TEST_CASE("quick legato makes each note last until the next one") {
@@ -320,21 +323,5 @@ TEST_CASE("page layout: bars per row, rhythm off and the playhead in condensed r
         REQUIRE(again);
         CHECK(again->x == Approx(first->x));
         CHECK(again->top == Approx(first->top));
-    }
-    SECTION("written out, the repeats are marked on screen") {
-        LayoutOptions lo;
-        lo.markRepeats = true;
-        const TabLayout layout(p, p.notes, lo);
-        REQUIRE(layout.repeatMarks().size() == 2);
-        const auto& source = layout.repeatMarks()[0];
-        const auto& repeat = layout.repeatMarks()[1];
-        CHECK(source.source);
-        CHECK(source.times == 2);
-        CHECK_FALSE(repeat.source);
-        CHECK(repeat.ofFirst == 0);
-        CHECK(repeat.ofLast == 1);
-        CHECK(repeat.x0 > source.x1 - 1e-6);
-        lo.markRepeats = false;
-        CHECK(TabLayout(p, p.notes, lo).repeatMarks().empty());
     }
 }

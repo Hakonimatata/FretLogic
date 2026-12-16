@@ -60,8 +60,10 @@ public:
     // The velocity lane along the bottom (FL Studio's event editor), kept between sessions.
     bool velocityLane() const { return lane_; }
     int topVisiblePitch() const;  // the pitch of the top row on screen (smoke tests)
+    int bottomVisiblePitch() const { return topVisiblePitch() - visibleRows() + 1; }
     int pitchAt(double y) const { return pitchAtY(y); }  // smoke tests
     double xAtTick(Tick t) const { return tickX(t); }     // smoke tests
+    QRectF noteBox(const TabNote& n) const { return noteRect(n); }  // smoke tests
     void setVelocityLane(bool on);
 
 signals:
@@ -79,7 +81,7 @@ protected:
     void leaveEvent(QEvent*) override;
 
 private:
-    enum class Drag { None, Seek, Create, Move, ResizeLeft, ResizeRight, Rubber, Pan, Erase, Mute, Velocity };
+    enum class Drag { None, Seek, Create, Move, ResizeLeft, ResizeRight, Rubber, Pan, Erase, Mute, Velocity, Junction };
     enum class Part { None, Body, LeftEdge, RightEdge };
 
     int lowPitch() const;
@@ -103,6 +105,7 @@ private:
     void clampScroll();
     void selectOnly(const std::string& id);
     void centreOnNotes();
+    void followLiveNotes();  // while recording: the live notes kept in view (vertically)
     bool anyNoteInView() const;  // some note row is on screen
     IdSet rubberSelection() const;  // what the selection becomes if the rubber band is released now
     void revealPrimary();           // scrolls a newly selected single note into view
@@ -150,6 +153,14 @@ private:
     IdSet rubberBase_;        // the selection when the rubber band started
     std::string toggleNote_;  // Ctrl/Shift+press on a note: toggles it when the mouse does not move
     bool clone_ = false;      // Shift+drag on a note copies it
+    // Shift+drag on the edge where notes meet (FL Studio): the notes ending and starting
+    // there, and their spans as the drag would leave them (drawn live, one edit on release).
+    NoteJunction junction_;
+    std::map<std::string, std::pair<Tick, Tick>> junctionPreview_;
+    // The meeting point under the mouse when pos is on a note edge (with the notes taking
+    // part: the selection, if the note is in a selection of several, else every note shown).
+    std::optional<NoteJunction> junctionAt(QPointF pos) const;
+    double seekTime(double x, bool free) const;  // where a click in the ruler puts the playhead
     Tick lastLength_ = 0;     // length of new notes (0 = one snap step)
     int hoverPitch_ = -1;
     double panScrollS_ = 0;

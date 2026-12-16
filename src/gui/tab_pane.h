@@ -39,6 +39,7 @@ public:
     View view() const;
     void setView(View v);
     void setFollowPlayhead(bool on);
+    void layoutChanged();  // the page layout settings changed elsewhere (the PDF dialog)
     // Zoom follows the view: the shared time axis in Timeline and Piano Roll (the waveform
     // zooms with it), the sheet in Page. Fit: the whole song, or the page width.
     void zoomIn();
@@ -78,6 +79,7 @@ private:
     QToolBar* bar_;
     QAction *timelineAct_, *pageAct_, *paperAct_, *zoomOutAct_, *zoomInAct_, *fitAct_, *zoomLabelAct_;
     QAction* layoutAct_ = nullptr;  // the page layout menu (page view only)
+    QAction* compactAct_ = nullptr;  // Compact (page view only)
     // The note tools (techniques, durations, legato, lock, delete) show only with a selection;
     // without one a short hint stands in their place. They are the last items in the bar, so
     // nothing else moves when they come and go.

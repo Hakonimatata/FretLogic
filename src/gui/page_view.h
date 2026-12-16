@@ -19,13 +19,13 @@ class TabLayout;
 namespace fl::ui {
 
 // How the tab is laid out on the pages, shared by the page view and the PDF export (one set
-// of settings, so the page shows what will be printed). markRepeats is screen-only.
+// of settings, so the page shows what will be printed).
 struct PageLayoutSettings {
-    bool condenseRepeats = false;  // repeated bars written once between repeat signs
-    int repeatTolerance = 0;       // notes a folded bar may differ in
+    bool condenseRepeats = false;  // Compact: repeated passages written once between repeat signs
+    // Compact: a section that comes back later (0 written out, 1 marked "= bars 9-12", 2 "play bars 9-12").
+    int earlierSections = 1;
     int barsPerRow = 0;            // 0 = as many as fit
     bool rhythm = true;            // note values under the staff
-    bool markRepeats = true;       // tint the bars that repeat earlier bars (page view only)
     static PageLayoutSettings load();
     void save() const;
 };
@@ -45,6 +45,12 @@ public:
     double zoom() const { return zoomPercent_; }
     void fitWidth(int viewportWidth);
     void relayout();  // after the page layout settings changed
+    QString compactSummary() const;  // "61 bars -> 47 printed ..." for the status bar
+    // For the smoke tests: the layout shown, where a note is drawn (empty when it is not) and
+    // where an "almost repeats" tag is.
+    const TabLayout* layout() const { return layout_.get(); }
+    QRectF noteRect(const std::string& id) const;
+    QRectF alikeTagRect(size_t tag) const { return tagRect(tag); }
     void setFollowPlayhead(bool on) { follow_ = on; }
     // The shown positions of the selected note (TabEditor::showPositions), in widget
     // coordinates: a fret number on each other string it can be played on.
@@ -87,6 +93,10 @@ private:
     int noteBoxOf(const std::string& id) const;  // the box a note is drawn in, or -1
     int positionAt(QPointF pos) const;           // index into positionBoxes(), or -1
     void paintPositions(QPainter& p, const QColor& paper);
+    // Compact: the "almost repeats" tags over bars (TabLayout::alikeTags), in widget coordinates.
+    QRectF tagRect(size_t tag) const;
+    int tagAt(QPointF pos) const;
+    void showTagMenu(size_t tag, QPoint globalPos);
     void rebuild();
     void showTick(Tick t);
 
@@ -108,6 +118,14 @@ private:
     std::string toggleNote_;  // Ctrl+press on a note: toggled on release unless a rectangle is dragged
     std::optional<std::pair<Tick, int>> hover_;  // where a click would put the caret
     int hoverPosition_ = -1;
+    int hoverTag_ = -1;  // the tag under the mouse: the notes that differ light up
+    Tick liveEnd_ = 0;   // > 0 while a take is recorded: the bars reach this far
+    // Grows the page while a take is recorded (and shrinks it once the take is transcribed);
+    // true when it rebuilt the layout.
+    bool followLiveTake();
+    QRect pillRect() const;  // the "Transcribing" pill, at the top of what you see
+    QPointF pillCenter() const;
+    QRect lastPill_;
 };
 
 }  // namespace fl::ui

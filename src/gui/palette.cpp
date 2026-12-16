@@ -114,6 +114,43 @@ Palette makeRosewood() {
     return p;
 }
 
+// Coral on charcoal: the colours of the app icon. Neutral greys, a warm off-white text and the
+// coral F as the accent, with a cool blue for the loop range so the two never meet.
+Palette makeCharcoal() {
+    Palette p;
+    p.name = "Charcoal";
+    p.window = QColor(0x17, 0x17, 0x1a);
+    p.panel = QColor(0x1c, 0x1c, 0x1f);
+    p.surface = QColor(0x21, 0x21, 0x24);
+    p.raised = QColor(0x2d, 0x2d, 0x31);
+    p.raisedHover = QColor(0x38, 0x38, 0x3d);
+    p.border = QColor(0x2c, 0x2c, 0x30);
+    p.borderStrong = QColor(0x3e, 0x3e, 0x44);
+    p.borderHover = QColor(0x4d, 0x4d, 0x54);
+    p.text = QColor(0xec, 0xea, 0xe8);
+    p.textMuted = QColor(0x9e, 0x9b, 0x9c);
+    p.textFaint = QColor(0x67, 0x65, 0x6b);
+    p.accent = QColor(0xff, 0x6b, 0x57);
+    p.accentSoft = QColor(0xff, 0x6b, 0x57, 0x40);
+    p.accentHover = QColor(0xff, 0x86, 0x75);
+    p.accentPressed = QColor(0xe2, 0x55, 0x42);
+    p.onAccent = QColor(0x17, 0x17, 0x1a);
+    p.info = QColor(0x6c, 0xb4, 0xd6);
+    p.edited = QColor(0x9e, 0xd0, 0xe8);
+    p.playingBg = QColor(0x52, 0x2a, 0x25);
+    p.waveform = QColor(0x9e, 0x9e, 0xa6);
+    p.waveformDim = QColor(0x58, 0x58, 0x5f);
+    p.staffLine = QColor(0x48, 0x48, 0x4e);
+    p.barLine = QColor(0x6e, 0x6e, 0x76);
+    p.beatLine = QColor(0x28, 0x28, 0x2c);
+    p.lowConfidence = QColor(0xf2, 0x5f, 0x7e);
+    p.midConfidence = QColor(0xe6, 0xb6, 0x5c);
+    p.success = QColor(0x5f, 0xc0, 0x8a);
+    p.record = QColor(0xf0, 0x40, 0x48);
+    p.backdrop = QColor(0x35, 0x35, 0x39);
+    return p;
+}
+
 Palette makeDaylight() {
     Palette p;
     p.name = "Daylight";
@@ -205,7 +242,8 @@ bool sameRgb(const QColor& a, const QColor& b) { return a.rgb() == b.rgb(); }
 
 const std::vector<Palette>& builtinThemes() {
     static const std::vector<Palette> themes = {makeStudio(),   makeGraphite(), makeMidnight(),
-                                                makeRosewood(), makeDaylight(), makeSand()};
+                                                makeRosewood(), makeCharcoal(), makeDaylight(),
+                                                makeSand()};
     return themes;
 }
 

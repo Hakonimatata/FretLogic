@@ -6,6 +6,7 @@
 #include <string>
 
 #include "core/project.h"
+#include "tab/repeats.h"
 
 namespace fl {
 
@@ -15,6 +16,8 @@ struct PdfOptions {
     // Bars that print exactly alike are written once between repeat signs (tab/repeats.h).
     bool condenseRepeats = false;
     int repeatTolerance = 0;  // also fold bars that differ in at most this many notes
+    // A section that comes back later: written out, marked "= bars 9-12", or "play bars 9-12".
+    EarlierSections earlierSections = EarlierSections::Mark;
     int barsPerRow = 0;       // bars in each row; 0 = as many as fit
     bool rhythm = true;       // note values (stems, beams, rests) under the staff
     std::string appVersion;

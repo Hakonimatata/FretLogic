@@ -19,6 +19,7 @@ PdfResult exportPdf(const Project& project, const std::filesystem::path& file, c
     lo.lastBar = options.lastBar;
     lo.condenseRepeats = options.condenseRepeats;
     lo.repeatTolerance = options.repeatTolerance;
+    lo.earlierSections = options.earlierSections;
     lo.barsPerRow = options.barsPerRow;
     lo.rhythm = options.rhythm;
     // Notes hidden by the confidence filter are not printed.

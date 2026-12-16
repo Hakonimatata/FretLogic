@@ -17,6 +17,8 @@
 #include "audio/audio_file.h"
 #include "audio/clip_mix.h"
 #include "core/paths.h"
+#include "app/warp.h"
+#include "core/warp.h"
 #include "dsp/resample.h"
 #include "dsp/timestretch.h"
 #include "export/midi_export.h"
@@ -30,6 +32,7 @@
 #include "project/project_file.h"
 #include "tab/pattern_fill.h"
 #include "tab/quantize.h"
+#include "gui/motion.h"
 #include "gui/recorder.h"
 
 #ifndef FL_VERSION
@@ -119,6 +122,11 @@ Controller::Controller(QObject* parent) : QObject(parent), autosave_(AutosaveSto
     renderDebounce_.setInterval(140);
     connect(&renderDebounce_, &QTimer::timeout, this, &Controller::startTabRender);
 
+    analysisAnim_.setInterval(40);
+    connect(&analysisAnim_, &QTimer::timeout, this, [this] {
+        if (analysisRunning_) emit analysisAnimated();
+        else analysisAnim_.stop();
+    });
     autosaveTimer_.setInterval(45000);
     connect(&autosaveTimer_, &QTimer::timeout, this, &Controller::autosaveNow);
     autosaveTimer_.start();
@@ -229,6 +237,7 @@ void Controller::resetSession(Project p, std::optional<std::filesystem::path> fi
     emit busyChanged(busyText());
     ++sessionGeneration_;
     ++mixGeneration_;
+    fitPending_ = true;  // a new session: its audio is fitted when it arrives
     analyzeScopeAfterMix_.reset();
     analyzeAfterMix_.reset();
     selectedClip_.clear();
@@ -372,6 +381,7 @@ void Controller::loadAudioAsync(const std::filesystem::path& path, std::vector<u
                                 QString label) {
     const uint64_t gen = ++audioGeneration_;
     const int outRate = outRate_;
+    fitPending_ = true;
     setBusy("audio", true, tr("Loading %1…").arg(label));
     workers_.run([this, path, bytes = std::move(bytes), newImport, label, gen, outRate] {
         try {
@@ -491,6 +501,12 @@ void Controller::setAudioBuffers(std::shared_ptr<const WaveformPeaks> peaks, std
     else if (std::abs(speed_ - 1.0) < 1e-6) transport_->setTrack(track::kOriginal, originalOut_);
     else startStretch();
     emit audioChanged();
+    // Only new audio fits the view; a re-mix after an edit (warp, mute, gain, a moved clip)
+    // leaves the zoom and scroll where they are.
+    if (fitPending_ && hasAudio()) {
+        fitPending_ = false;
+        emit audioLoaded();
+    }
     afterChange();
 }
 
@@ -562,6 +578,22 @@ void Controller::setLaneMuted(int lane, bool muted) {
     edit(muted ? tr("Mute lane") : tr("Unmute lane"), [&](Project& p) { setLaneSettings(p, lane, s); });
 }
 
+void Controller::setLanesMuted(const std::vector<int>& lanes, bool muted) {
+    if (lanes.size() == 1) return setLaneMuted(lanes.front(), muted);
+    Project next = project_;
+    if (fl::setLanesMuted(next, lanes, muted) == 0) return;
+    edit(muted ? tr("Mute %1 lanes").arg(lanes.size()) : tr("Unmute %1 lanes").arg(lanes.size()),
+         [&](Project& p) { fl::setLanesMuted(p, lanes, muted); });
+}
+
+void Controller::soloLane(int lane) {
+    const bool soloed = !fl::laneSoloed(project_, lane);
+    edit(soloed ? tr("Solo %1").arg(laneName(lane)) : tr("Hear every lane"), [&](Project& p) { fl::soloLane(p, lane); });
+    emit status(soloed ? tr("Only %1 is heard - right-click its switch again to hear every lane").arg(laneName(lane))
+                       : tr("Every lane is heard again"),
+                4000);
+}
+
 void Controller::setLaneReference(int lane, bool reference) {
     LaneSettings s = fl::laneSettings(project_, lane);
     s.reference = reference;
@@ -624,6 +656,7 @@ void Controller::importAudioLane(const QString& path, bool reference) {
                 take.ref.durationS = data->durationS();
                 sources_[take.id] = data;
                 sourcePeaks_[take.id] = peaks;
+                fitPending_ = true;  // an imported lane: fit once it is mixed in
                 std::string clip;
                 int lane = 0;
                 edit(reference ? tr("Import reference audio") : tr("Import audio on a new lane"), [&](Project& p) {
@@ -668,6 +701,37 @@ void Controller::deleteClip(const std::string& id) {
     edit(tr("Delete clip"), [&](Project& p) { removeClip(p, id); });
 }
 
+void Controller::copyClip(const std::string& id) {
+    for (const AudioClip& c : clips())
+        if (c.id == id) {
+            clipClipboard_ = c;
+            lastCopyWasClip_ = true;
+            emit clipboardChanged();
+            emit status(tr("Clip copied - Ctrl+V pastes it at the playhead (on the selected lane)"), 3000);
+            return;
+        }
+}
+
+void Controller::cutClip(const std::string& id) {
+    copyClip(id);
+    if (!clipClipboard_ || clipClipboard_->id != id) return;
+    edit(tr("Cut clip"), [&](Project& p) { removeClip(p, id); });
+    selectClip({});
+}
+
+void Controller::pasteClip(double atS, int lane) {
+    if (!clipClipboard_) return;
+    std::string id;
+    edit(tr("Paste clip"), [&](Project& p) { id = fl::pasteClip(p, *clipClipboard_, atS, lane); });
+    selectClip(id);
+}
+
+void Controller::duplicateClip(const std::string& id) {
+    std::optional<std::string> copy;
+    edit(tr("Duplicate clip"), [&](Project& p) { copy = fl::duplicateClip(p, id); });
+    if (copy) selectClip(*copy);
+}
+
 void Controller::setClipMuted(const std::string& id, bool muted) {
     edit(muted ? tr("Mute clip") : tr("Unmute clip"), [&](Project& p) { fl::setClipMuted(p, id, muted); });
 }
@@ -690,7 +754,7 @@ void Controller::normalizeClip(const std::string& id) {
     const AudioData& a = *src->second;
     const size_t ch = static_cast<size_t>(std::max(1, a.channels));
     const size_t f0 = static_cast<size_t>(std::max(0.0, clip->sourceStartS) * a.sampleRate);
-    const size_t f1 = std::min(a.frames(), static_cast<size_t>((clip->sourceStartS + clip->lengthS) * a.sampleRate));
+    const size_t f1 = std::min(a.frames(), static_cast<size_t>((clip->sourceStartS + warpSource(*clip, clip->lengthS)) * a.sampleRate));
     float peak = 0.f;
     for (size_t i = f0 * ch; i < f1 * ch; ++i) peak = std::max(peak, std::abs(a.interleaved[i]));
     if (peak < 1e-5f) {
@@ -708,6 +772,28 @@ void Controller::moveClip(const std::string& id, double startS, int lane) {
 
 void Controller::trimClip(const std::string& id, double startS, double endS) {
     edit(tr("Trim clip"), [&](Project& p) { fl::trimClip(p, id, startS, endS); });
+}
+
+void Controller::addWarpMarker(const std::string& clipId, double atS) {
+    std::optional<int> added;
+    edit(tr("Add warp marker"), [&](Project& p) { added = fl::addWarpMarker(p, clipId, atS); });
+    if (!added) emit status(tr("A warp marker needs a little room from the clip's edges and the other markers."), 4000);
+    else if (findClip(project_, clipId) && findClip(project_, clipId)->warp.size() == 1)
+        emit status(tr("Warp marker added. Add markers on both sides, then drag one: the audio between them stretches "
+                       "(Alt: off the grid, double-click a marker to remove it)."),
+                    8000);
+}
+
+void Controller::moveWarpMarker(const std::string& clipId, int index, double toS) {
+    edit(tr("Warp clip"), [&](Project& p) { fl::moveWarpMarker(p, clipId, index, toS); });
+}
+
+void Controller::removeWarpMarker(const std::string& clipId, int index) {
+    edit(tr("Remove warp marker"), [&](Project& p) { fl::removeWarpMarker(p, clipId, index); });
+}
+
+void Controller::clearWarp(const std::string& clipId) {
+    edit(tr("Clear warp markers"), [&](Project& p) { fl::clearWarp(p, clipId); });
 }
 
 void Controller::cutLoopRange() {
@@ -748,7 +834,7 @@ void Controller::addRecordedTake(const QString& path, double startS, TakeMode mo
 }
 
 void Controller::addRecordedTake(std::shared_ptr<const AudioData> data, const QString& path, double startS, int lane,
-                                 bool analyzeTake) {
+                                 bool analyzeTake, double passS) {
     if (!data || data->frames() == 0) return;
     AudioTake take;
     const auto file = fspath(path);
@@ -765,10 +851,19 @@ void Controller::addRecordedTake(std::shared_ptr<const AudioData> data, const QS
                          });
     std::string clip;
     int placed = lane;
-    edit(newLane ? tr("Record take") : tr("Record over %1").arg(laneName(lane)), [&](Project& p) {
-        clip = addTakeClip(p, take, startS, TakeMode::Overwrite, lane);
-        if (const AudioClip* c = findClip(p, clip)) placed = c->lane;
-    });
+    int passes = 0;
+    edit(passS > 0.0 ? tr("Record loop takes") : newLane ? tr("Record take") : tr("Record over %1").arg(laneName(lane)),
+         [&](Project& p) {
+             if (passS > 0.0) {
+                 const std::vector<std::string> ids = addLoopTakeClips(p, take, startS, passS, lane);
+                 passes = static_cast<int>(ids.size());
+                 for (const std::string& id : ids)  // the heard pass
+                     if (const AudioClip* c = findClip(p, id); c && !c->muted) clip = id;
+             } else {
+                 clip = addTakeClip(p, take, startS, TakeMode::Overwrite, lane);
+             }
+             if (const AudioClip* c = findClip(p, clip)) placed = c->lane;
+         });
     selectClip(clip);
     if (analyzeTake && !clip.empty()) {
         AnalysisScope scope;
@@ -778,6 +873,14 @@ void Controller::addRecordedTake(std::shared_ptr<const AudioData> data, const QS
         analyzeScopeAfterMix_ = scope;  // once the take is mixed in (the clip has audio to show)
     }
     const int s = static_cast<int>(startS);
+    if (passS > 0.0) {
+        emit status(passes > 1 ? tr("%1 passes kept, each on its own lane; the last full pass is heard, the others are muted "
+                                    "- Ctrl+Z removes them")
+                                     .arg(passes)
+                               : tr("One pass kept on %1 - Ctrl+Z removes it").arg(laneName(placed)),
+                    8000);
+        return;
+    }
     emit status(tr("Take kept on %1 from %2:%3 (%4 s) - Ctrl+Z removes it")
                     .arg(newLane ? tr("lane %1").arg(placed + 1) : laneName(placed))
                     .arg(s / 60)
@@ -786,14 +889,15 @@ void Controller::addRecordedTake(std::shared_ptr<const AudioData> data, const QS
                 8000);
 }
 
-void Controller::beginRecordingPlayback(double startS, std::shared_ptr<const TrackBuffer> countIn, bool hearSong) {
+void Controller::beginRecordingPlayback(double startS, std::shared_ptr<const TrackBuffer> countIn, bool hearSong,
+                                        bool loop) {
     if (auditionStage_ != 0) {
         auditionTimer_.stop();
         auditionStage_ = 0;
     }
     playWhenReady_ = false;
     transport_->pause();
-    transport_->setFreeRun(true);  // a take may run past the end of the song
+    transport_->setFreeRun(true, loop);  // a take may run past the end of the song (or go round a loop)
     seek(startS);
     recordingMutesSong_ = !hearSong;
     if (metronome_) {
@@ -831,6 +935,7 @@ std::string Controller::mixSignature() const {
         s += '|' + c.id + ',' + c.take + ',' + std::to_string(c.startS) + ',' + std::to_string(c.sourceStartS) + ',' +
              std::to_string(c.lengthS) + ',' + std::to_string(c.lane) + (c.muted ? ",m" : ",") +
              std::to_string(c.gain) + (sources_.count(c.take) ? ",1" : ",0");
+        for (const WarpMarker& m : c.warp) s += ",w" + std::to_string(m.sourceS) + ":" + std::to_string(m.timeS);
     }
     return s;
 }
@@ -952,6 +1057,11 @@ void Controller::scheduleMix() {
 
 // ------------------------------------------------------------------ analysis
 
+double Controller::analysisPhaseS() const {
+    if (!analysisRunning_ || !motion::enabled() || !analysisClock_.isValid()) return 0.0;
+    return 1e-3 * static_cast<double>(analysisClock_.elapsed()) + 1e-3;
+}
+
 QString Controller::modelPath() {
     return QDir(QCoreApplication::applicationDirPath()).filePath("models/basic_pitch.onnx");
 }
@@ -999,6 +1109,14 @@ void Controller::analyze(std::optional<std::pair<double, double>> range, Analysi
     const bool onlyThatLane = scope.kind != AnalysisScope::Kind::Mix;
     analysisRunning_ = true;
     analysisCancel_ = false;
+    {
+        std::optional<std::pair<double, double>> span = range;
+        if (!span && ownMix) span = scopeSpan(project_, scope);
+        analysisSpan_ = span ? *span : std::make_pair(0.0, audioDurationS());
+    }
+    analysisFraction_ = 0.0;
+    analysisClock_.start();
+    if (motion::enabled()) analysisAnim_.start();
     emit analysisStarted();
     AnalysisRequest req;
     if (!ownMix) {
@@ -1034,7 +1152,13 @@ void Controller::analyze(std::optional<std::pair<double, double>> range, Analysi
             result = analyzeRecording(
                 req, *model_,
                 [this](double p) {
-                    QMetaObject::invokeMethod(this, [this, p] { emit analysisProgress(p); }, Qt::QueuedConnection);
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, p] {
+                            analysisFraction_ = p;
+                            emit analysisProgress(p);
+                        },
+                        Qt::QueuedConnection);
                 },
                 &analysisCancel_, guitarModel_.get());
         } catch (const AnalysisCancelled&) {
@@ -1421,6 +1545,10 @@ void Controller::copySelection() {
     clipboard_.clear();
     for (const TabNote& n : project_.notes)
         if (selection_.count(n.id)) clipboard_.push_back(n);
+    if (!clipboard_.empty()) {
+        lastCopyWasClip_ = false;
+        emit clipboardChanged();
+    }
     if (!clipboard_.empty()) emit status(tr("Copied %1 note(s)").arg(clipboard_.size()), 2000);
 }
 

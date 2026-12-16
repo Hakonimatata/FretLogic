@@ -10,6 +10,60 @@ New entries go under **Unreleased**. `build.cmd release X.Y.Z` turns that headin
 
 ## Unreleased
 
+### Compact page
+- One **Compact** button in the page view's toolbar replaces *Show What Repeats*, *Write Repeats Once* and the three tolerance choices. The PDF export prints the same.
+- Compact looks for the longest passages first: a 16-bar verse played twice with a new ending is written once, with first and second endings of up to four bars, instead of being chopped into small repeats. A single bar is never folded on its own.
+- A section that comes back later (not right away) can be printed in full, printed with a small "= bars 9–12" label, or pointed back to with one short "Play bars 9–12" bar.
+- The *Layout* menu is now a panel that stays open while you choose, so the page changes behind it. The three choices for a section that comes back are cards with a small sketch and one line on what each means for reading; bars per row is a row of buttons. The PDF dialog shows the same cards.
+- A bar that almost repeats another (one note more or less, or only another technique) gets a ≈ tag. Hover it to see the notes that differ; click it to make the two bars alike (either way round, undoable), so the passage folds.
+
+### Select Alike
+- **Edit › Select Alike** (Ctrl+Shift+A, also in the note tools and the right-click menu) adds every bar that has the selected notes at the same place in the bar to the selection. A technique, Ctrl+↑/↓ or a typed fret then changes every place at once (a fret goes to the same note in each place).
+- **Edit › Highlight Alike** (off by default) outlines those places while notes are selected, without selecting them.
+- A hammer-on, pull-off or slide on a selected run (the 2 and the 3) now goes on the later note only; the first note is no longer tied to the note before the selection.
+
+### Recording in a marked range
+- Fixed: with a range marked, recording started from the playhead while the song jumped to the range. A take now starts at the start of the marked range.
+- With the loop on, the range plays over and over and you can record pass after pass. Each pass becomes a clip on its own lane ("Pass 2", "Pass 3", …), all from one recording. The last full pass is heard, the others are muted so you can compare them. One undo removes them all.
+- With the loop off, recording stops by itself at the end of the range.
+- The waveform shows which pass you are on.
+
+### Live notes while recording
+- The page view grows as you record, so the notes you play land in their own bars instead of piling up at the end of the page. It goes back to its own length once the take is transcribed.
+- The piano roll shows the live notes too, as red outlines on their pitch rows, and scrolls so they stay in view.
+- After a take, its live notes stay (faded and dashed) until the transcription replaces them.
+
+### Transcribing indicator
+- While notes are transcribed, the part of the timeline being listened to lights up in the waveform, the timeline and the piano roll. A soft light sweeps across it in the waveform, and a small pill with a spinner shows "Transcribing… N %". The page view shows the pill at the top. Nothing moves when *View › Animations* is off.
+
+### Warp markers: fix the timing of a take
+- Double-click in a clip's waveform to put a warp marker on a note. Put markers on three notes and drag the middle one: the audio on one side is squeezed and on the other stretched, in straight lines, with the pitch kept. While you drag, the speed of each side is shown (for example 77 % and 143 %).
+- Markers snap to the grid (Alt: free), keep a little apart, and stretch at most four times either way. Double-click a marker to remove it; the clip's right-click menu has *Warp › Add / Remove / Clear Warp Markers*.
+- The notes transcribed from that lane move with the audio and snap to the grid again, so fixing the timing of a take fixes its tab too. Every change is one undo step, and the markers are saved in the project.
+- Splitting, trimming or cutting a warped clip keeps its timing.
+
+### Lanes and clips, FL Studio style
+- Each lane has a green mute switch at its left: click it to mute or unmute the lane, or drag over several switches to set them all (one undo step). Right-click (or Ctrl+click) a switch to solo the lane; do it again to hear every lane. *Solo Lane* is in the lane menu too.
+- Copy, cut, paste and duplicate audio clips: select a clip and press Ctrl+C, Ctrl+X, Ctrl+V or Ctrl+D (also in the clip's right-click menu). Duplicate puts the copy right after the clip; Paste puts it at the playhead on the selected lane, or after what is already there, so it never covers another clip. *Paste Clip Here* in the right-click menu pastes where you clicked.
+
+### Piano roll and playhead
+- Shift+drag the edge where two notes meet (one ends where the next starts) to move that point, as in FL Studio: the first note gets longer or shorter, the next one starts there and keeps its end. Chord notes ending or starting there move together (with a selection of several notes: only those). The cursor shows a split arrow when Shift is held over such an edge; Shift+drag on the middle of a note still copies it.
+- The playhead snaps to the grid when you click or drag it in the waveform, the Timeline view and the piano roll's ruler. Hold Alt to place it freely.
+
+### New icons
+- Ten toolbar icons drawn from the guitar's own signs: Analyze is a pick with a sound wave (no more sparkle), Transcribe a wave landing on tab strings, Tuning a tuning machine, Lanes clips on lanes, Confidence a whole and a dashed ring, Select Alike two bars with the same notes, Warp an elastic between markers, Let ring a note with a ringing tail (no tiny text), Project a guitar headstock and Follow the playhead with its cap.
+
+### New app icon and the Charcoal theme
+- A new app icon: a coral F on a round charcoal body, with strings and a fret behind it. The taskbar, the window, *Help › About*, the installer and its wizard pictures use it.
+- A new theme, **Charcoal**, in the icon's colours: neutral charcoal greys, warm off-white text and the icon's coral as the accent (*View › Theme and accent colour…*).
+
+### Smaller fixes
+- Adding a warp marker (or muting, changing a clip's gain, moving a clip) no longer zooms the timeline out to the whole song: the view only fits when new audio is opened or imported.
+- The record-arm ring was hidden behind the highlight of the selected lane.
+- The waveform panel is tall enough to show up to five lanes, so a new lane (a loop pass) no longer ends up below its edge.
+- Fixed: a clip gain above +12 dB came back as +12 dB after saving and opening the project.
+- The icon and installer-art generators (`cmake --build build --target icon` / `installer_art`) link again.
+
 ## 1.1.0 - 2026-12-12
 
 ### Note entry in Timeline and Page

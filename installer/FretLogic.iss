@@ -51,11 +51,11 @@ LZMAUseSeparateProcess=yes
 ChangesAssociations=yes
 CloseApplications=yes
 ShowLanguageDialog=auto
-; Look: the app's dark graphite with its amber brand colour.
+; Look: the app icon's charcoal with its coral brand colour.
 WizardStyle=modern dark hidebevels includetitlebar
-WizardBackColor=#1b1e23
-WizardImageBackColor=#15171b
-WizardSmallImageBackColor=#1b1e23
+WizardBackColor=#1c1c1f
+WizardImageBackColor=#17171a
+WizardSmallImageBackColor=#1c1c1f
 WizardImageFile={#Art}\wizard-202.png,{#Art}\wizard-269.png,{#Art}\wizard-336.png,{#Art}\wizard-403.png,{#Art}\wizard-430.png,{#Art}\wizard-534.png
 WizardSmallImageFile={#Art}\small-58.png,{#Art}\small-77.png,{#Art}\small-97.png,{#Art}\small-116.png,{#Art}\small-124.png,{#Art}\small-159.png
 

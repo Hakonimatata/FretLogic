@@ -17,9 +17,9 @@
 
 namespace {
 
-const QColor kAmber(0xe8, 0xa3, 0x3d);  // the brand colour (logo, accent)
-const QColor kText(0xe6, 0xe8, 0xec);
-const QColor kMuted(0x8b, 0x94, 0xa1);
+const QColor kCoral(0xff, 0x6b, 0x57);  // the brand colour (the logo's F, Charcoal's accent)
+const QColor kText(0xec, 0xea, 0xe8);
+const QColor kMuted(0x9e, 0x9b, 0x9c);
 
 QFont font(double px, QFont::Weight weight) {
     QFont f("Segoe UI");
@@ -41,15 +41,15 @@ QImage wizardImage(int w, int h) {
     const double W = 202, H = h / s;
     p.scale(s, s);
 
-    // Background: graphite, lighter at the top, with a warm glow behind the fretboard.
+    // Background: charcoal, lighter at the top, with a warm glow behind the fretboard.
     QLinearGradient bg(0, 0, 0, H);
-    bg.setColorAt(0, QColor(0x25, 0x29, 0x31));
-    bg.setColorAt(1, QColor(0x10, 0x12, 0x15));
+    bg.setColorAt(0, QColor(0x2d, 0x2d, 0x31));
+    bg.setColorAt(1, QColor(0x12, 0x12, 0x14));
     p.fillRect(QRectF(0, 0, W, H), bg);
     QRadialGradient glow(QPointF(W * 0.62, H * 0.80), W * 1.05);
-    QColor g0 = kAmber;
+    QColor g0 = kCoral;
     g0.setAlpha(46);
-    QColor g1 = kAmber;
+    QColor g1 = kCoral;
     g1.setAlpha(0);
     glow.setColorAt(0, g0);
     glow.setColorAt(1, g1);
@@ -74,15 +74,15 @@ QImage wizardImage(int w, int h) {
         QPainter lp(&layer);
         lp.setRenderHint(QPainter::Antialiasing);
         lp.scale(s, s);
-        lp.setPen(QPen(QColor(0xc9, 0xcd, 0xd3, 160), 3.0, Qt::SolidLine, Qt::FlatCap));
+        lp.setPen(QPen(QColor(0xc6, 0xc6, 0xcb, 160), 3.0, Qt::SolidLine, Qt::FlatCap));
         lp.drawLine(QPointF(x0 - 12, frets[0]), QPointF(x1 + 12, frets[0]));  // nut
-        lp.setPen(QPen(QColor(0x6a, 0x72, 0x7e, 170), 1.2));
+        lp.setPen(QPen(QColor(0x6e, 0x6e, 0x76, 170), 1.2));
         for (int f = 1; f < 7; ++f) lp.drawLine(QPointF(x0 - 12, frets[f]), QPointF(x1 + 12, frets[f]));
         lp.setPen(Qt::NoPen);
-        lp.setBrush(QColor(0x6a, 0x72, 0x7e, 120));
+        lp.setBrush(QColor(0x6e, 0x6e, 0x76, 120));
         for (int f : {3, 5}) lp.drawEllipse(QPointF((x0 + x1) / 2, (frets[f - 1] + frets[f]) / 2), 3.2, 3.2);  // inlays
         for (int i = 0; i < 6; ++i) {
-            lp.setPen(QPen(QColor(0xb8, 0xbe, 0xc7, 130), 1.5 - i * 0.16));
+            lp.setPen(QPen(QColor(0x8e, 0x8e, 0x95, 150), 1.5 - i * 0.16));
             lp.drawLine(QPointF(stringX(i), neckTop - 30), QPointF(stringX(i), H + 2));
         }
     }
@@ -113,32 +113,32 @@ QImage wizardImage(int w, int h) {
     p.resetTransform();
     p.drawImage(0, 0, layer);
     p.restore();
-    // The fingering path from the logo: three dots joined in amber, with a soft halo.
+    // A fingering path in coral: three dots joined, with a soft halo.
     const QPointF dots[] = {{stringX(1), (frets[1] + frets[2]) / 2},
                             {stringX(3), (frets[2] + frets[3]) / 2},
                             {stringX(5), (frets[3] + frets[4]) / 2}};
-    QColor halo = kAmber;
+    QColor halo = kCoral;
     for (int r = 4; r >= 1; --r) {
         halo.setAlpha(14);
         p.setPen(QPen(halo, 3.4 + r * 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.drawPolyline(dots, 3);
     }
-    p.setPen(QPen(kAmber, 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setPen(QPen(kCoral, 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     p.drawPolyline(dots, 3);
     p.setPen(Qt::NoPen);
     for (const auto& d : dots) {
         QRadialGradient dg(d, 11);
-        QColor a = kAmber;
+        QColor a = kCoral;
         a.setAlpha(90);
-        QColor b = kAmber;
+        QColor b = kCoral;
         b.setAlpha(0);
         dg.setColorAt(0, a);
         dg.setColorAt(1, b);
         p.setBrush(dg);
         p.drawEllipse(d, 11, 11);
-        p.setBrush(kAmber);
+        p.setBrush(kCoral);
         p.drawEllipse(d, 5.6, 5.6);
-        p.setBrush(QColor(255, 236, 200, 170));
+        p.setBrush(QColor(255, 222, 214, 170));
         p.drawEllipse(d - QPointF(1.6, 1.6), 1.6, 1.6);
     }
     // Logo, wordmark and tagline.
@@ -154,7 +154,7 @@ QImage wizardImage(int w, int h) {
     const double left = (W - total) / 2;
     p.setPen(kText);
     p.drawText(QPointF(left, wordY), a);
-    p.setPen(kAmber);
+    p.setPen(kCoral);
     p.drawText(QPointF(left + fm.horizontalAdvance(a), wordY), b);
     p.setFont(font(10.5, QFont::Normal));
     p.setPen(kMuted);

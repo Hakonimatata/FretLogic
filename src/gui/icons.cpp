@@ -67,14 +67,17 @@ void drawGlyph(QPainter& p, const QString& name, double s, const QColor& fg) {
         p.drawPolyline(QPolygonF({{8, 10}, {12, 14}, {16, 10}}));
         p.drawPolyline(QPolygonF({{4, 14}, {4, 20}, {20, 20}, {20, 14}}));
     } else if (name == "analyze") {
-        const double hs[] = {6, 10, 15, 9, 12, 5};
-        for (int i = 0; i < 6; ++i) {
-            const double x = 4 + i * 3.2, h = hs[i];
-            p.drawLine(QPointF(x, 12 - h / 2), QPointF(x, 12 + h / 2));
-        }
-        p.setPen(QPen(accent, 1.7, Qt::SolidLine, Qt::RoundCap));
-        p.drawLine(QPointF(20, 3), QPointF(20, 7));
-        p.drawLine(QPointF(18, 5), QPointF(22, 5));
+        // A pick with a sound wave in it: the guitar is listened to (no sparkle).
+        QPainterPath pick;
+        pick.moveTo(12, 21);
+        pick.cubicTo(8, 16.5, 4.5, 12, 4.5, 8);
+        pick.cubicTo(4.5, 4.8, 7.8, 3.2, 12, 3.2);
+        pick.cubicTo(16.2, 3.2, 19.5, 4.8, 19.5, 8);
+        pick.cubicTo(19.5, 12, 16, 16.5, 12, 21);
+        pick.closeSubpath();
+        p.drawPath(pick);
+        p.setPen(QPen(accent, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPolyline(QPolygonF({{7.3, 9.4}, {9, 7.1}, {10.8, 11.8}, {12.7, 6.4}, {14.5, 10.6}, {15.9, 9}, {17, 9.4}}));
     } else if (name == "undo" || name == "redo") {
         if (name == "redo") {
             p.translate(24, 0);
@@ -163,9 +166,15 @@ void drawGlyph(QPainter& p, const QString& name, double s, const QColor& fg) {
         p.drawPolyline(QPolygonF({{20, 15}, {20, 20}, {15, 20}}));
         p.drawPolyline(QPolygonF({{9, 20}, {4, 20}, {4, 15}}));
     } else if (name == "follow") {
-        p.drawLine(QPointF(12, 3), QPointF(12, 21));
-        p.drawPolyline(QPolygonF({{16, 9}, {19, 12}, {16, 15}}));
-        p.drawLine(QPointF(12, 12), QPointF(19, 12));
+        // Follow the playhead: the playhead with its cap, an arrow pulling the view along.
+        p.drawLine(QPointF(13, 14), QPointF(20, 14));
+        p.drawPolyline(QPolygonF({{17, 11}, {20, 14}, {17, 17}}));
+        p.setPen(QPen(accent, 1.7, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(9, 7), QPointF(9, 21));
+        p.setPen(Qt::NoPen);
+        p.setBrush(accent);
+        p.drawPolygon(QPolygonF({{5.8, 3.2}, {12.2, 3.2}, {9, 7.6}}));
+        p.setBrush(Qt::NoBrush);
     } else if (name == "lock") {
         p.drawRoundedRect(QRectF(5.5, 11, 13, 9), 1.5, 1.5);
         QPainterPath arc;
@@ -235,15 +244,25 @@ void drawGlyph(QPainter& p, const QString& name, double s, const QColor& fg) {
     } else if (name == "harmonic") {
         p.drawPolygon(QPolygonF({{12, 4}, {20, 12}, {12, 20}, {4, 12}}));
     } else if (name == "letring") {
-        QPen dash(fg, 1.7, Qt::DashLine, Qt::RoundCap);
+        // Let ring: a note with a dashed tail that stops (no text: it is unreadable at 16 px).
+        p.save();
+        p.translate(6, 15);
+        p.rotate(-20);
+        p.setPen(Qt::NoPen);
+        p.setBrush(fg);
+        p.drawEllipse(QPointF(0, 0), 2.8, 2.1);
+        p.restore();
+        QPen dash(fg, 1.7, Qt::CustomDashLine, Qt::FlatCap);
+        dash.setDashPattern({2.2 / 1.7, 2.2 / 1.7});
         p.setPen(dash);
-        p.drawLine(QPointF(4, 15), QPointF(20, 15));
+        p.drawLine(QPointF(10, 15), QPointF(19, 15));
         p.setPen(pen);
-        p.drawLine(QPointF(20, 11), QPointF(20, 19));
-        QFont f("Segoe UI");
-        f.setPixelSize(7);
-        p.setFont(f);
-        p.drawText(QRectF(2, 3, 20, 9), Qt::AlignLeft | Qt::AlignVCenter, "let ring");
+        p.drawLine(QPointF(20.5, 11), QPointF(20.5, 19));
+        QPainterPath ring;
+        ring.moveTo(4, 9.3);
+        ring.quadTo(6, 7.1, 8, 9.3);
+        p.setPen(QPen(accent, 1.7, Qt::SolidLine, Qt::RoundCap));
+        p.drawPath(ring);
     } else if (name == "legato") {
         // Quick legato: three piano-roll notes, each reaching the start of the next.
         p.drawRoundedRect(QRectF(3, 15, 6, 4), 1, 1);
@@ -251,6 +270,45 @@ void drawGlyph(QPainter& p, const QString& name, double s, const QColor& fg) {
         p.drawRoundedRect(QRectF(15, 5, 6, 4), 1, 1);
         p.drawLine(QPointF(9, 13), QPointF(9, 19));
         p.drawLine(QPointF(15, 8), QPointF(15, 14));
+    } else if (name == "alike") {
+        // Select Alike: two bars with the same notes at the same places.
+        p.drawRoundedRect(QRectF(2.5, 5, 8.5, 14), 1.5, 1.5);
+        p.drawRoundedRect(QRectF(13, 5, 8.5, 14), 1.5, 1.5);
+        p.setPen(QPen(fg, 1.0));
+        for (double x : {2.5, 13.0})
+            for (double y : {10.0, 14.0}) p.drawLine(QPointF(x, y), QPointF(x + 8.5, y));
+        p.setPen(Qt::NoPen);
+        p.setBrush(accent);
+        for (const QPointF& c : {QPointF(5.6, 10), QPointF(8.2, 14), QPointF(16.1, 10), QPointF(18.7, 14)})
+            p.drawEllipse(c, 1.8, 1.8);
+        p.setBrush(Qt::NoBrush);
+    } else if (name == "warp") {
+        // Warp: an elastic between two pins, squeezed left of the marker and stretched right.
+        p.drawLine(QPointF(3.5, 6), QPointF(3.5, 19));
+        p.drawLine(QPointF(20.5, 6), QPointF(20.5, 19));
+        p.drawPolyline(QPolygonF({{3.5, 13}, {4.6, 11}, {5.7, 15}, {6.8, 11}, {7.9, 15}, {9, 13}}));
+        p.drawPolyline(QPolygonF({{9, 13}, {11.9, 11}, {14.8, 15}, {17.7, 11}, {20.5, 13}}));
+        p.setPen(QPen(accent, 1.7, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(9, 7.5), QPointF(9, 19));
+        p.setPen(Qt::NoPen);
+        p.setBrush(accent);
+        p.drawPolygon(QPolygonF({{6.5, 3.8}, {11.5, 3.8}, {9, 7.5}}));
+        p.setBrush(Qt::NoBrush);
+    } else if (name == "compact") {
+        // Compact: repeat signs around a short staff (|: :|).
+        for (double y : {7.0, 12.0, 17.0}) p.drawLine(QPointF(8.5, y), QPointF(15.5, y));
+        p.drawLine(QPointF(3.5, 5), QPointF(3.5, 19));
+        p.drawLine(QPointF(20.5, 5), QPointF(20.5, 19));
+        p.setBrush(fg);
+        p.setPen(Qt::NoPen);
+        p.drawRect(QRectF(2.6, 5, 1.8, 14));
+        p.drawRect(QRectF(19.6, 5, 1.8, 14));
+        for (double y : {9.5, 14.5}) {
+            p.drawEllipse(QPointF(6.6, y), 1.1, 1.1);
+            p.drawEllipse(QPointF(17.4, y), 1.1, 1.1);
+        }
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
     } else if (name == "delete") {
         p.drawLine(QPointF(5, 7), QPointF(19, 7));
         p.drawPolyline(QPolygonF({{7, 7}, {8, 20}, {16, 20}, {17, 7}}));
@@ -283,31 +341,52 @@ void drawGlyph(QPainter& p, const QString& name, double s, const QColor& fg) {
         p.drawLine(QPointF(8.8, 15.1), QPointF(16.5, 4));
         p.drawLine(QPointF(15.2, 15.1), QPointF(7.5, 4));
     } else if (name == "layers") {
-        p.drawPolygon(QPolygonF({{12, 4}, {20, 8.5}, {12, 13}, {4, 8.5}}));
-        p.drawPolyline(QPolygonF({{4, 12.5}, {12, 17}, {20, 12.5}}));
-        p.drawPolyline(QPolygonF({{4, 16.5}, {12, 21}, {20, 16.5}}));
-    } else if (name == "song") {
-        // The project: a sheet with a note on it.
-        p.drawPolyline(QPolygonF({{14, 3.5}, {6, 3.5}, {6, 20.5}, {18, 20.5}, {18, 7.5}, {14, 3.5}, {14, 7.5}, {18, 7.5}}));
-        p.drawLine(QPointF(13, 10), QPointF(13, 16.5));
-        p.drawLine(QPointF(13, 10), QPointF(15.5, 11));
-        p.setBrush(fg);
-        p.drawEllipse(QPointF(11.3, 16.6), 1.8, 1.4);
+        // Clips on lanes (a DAW playlist), the middle one in the accent.
+        p.drawRoundedRect(QRectF(3, 3.8, 11, 4.4), 1.2, 1.2);
+        p.drawRoundedRect(QRectF(5, 15.8, 9, 4.4), 1.2, 1.2);
+        p.setPen(Qt::NoPen);
+        p.setBrush(accent);
+        p.drawRoundedRect(QRectF(9, 9.8, 12, 4.4), 1.2, 1.2);
         p.setBrush(Qt::NoBrush);
+    } else if (name == "song") {
+        // The project: a guitar headstock with three pegs a side and the nut in the accent.
+        QPainterPath head;
+        head.moveTo(9.5, 21.5);
+        head.lineTo(9.5, 14);
+        head.lineTo(7.2, 4.8);
+        head.quadTo(12, 2.4, 16.8, 4.8);
+        head.lineTo(14.5, 14);
+        head.lineTo(14.5, 21.5);
+        p.drawPath(head);
+        p.drawLine(QPointF(7.4, 6.5), QPointF(5, 6.5));
+        p.drawLine(QPointF(7.9, 9.5), QPointF(5.5, 9.5));
+        p.drawLine(QPointF(8.6, 12.5), QPointF(6.2, 12.5));
+        p.drawLine(QPointF(16.6, 6.5), QPointF(19, 6.5));
+        p.drawLine(QPointF(16.1, 9.5), QPointF(18.5, 9.5));
+        p.drawLine(QPointF(15.4, 12.5), QPointF(17.8, 12.5));
+        p.setPen(QPen(accent, 1.7, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(9.3, 14.6), QPointF(14.7, 14.6));
     } else if (name == "transcribe") {
-        // Sound becomes notes: a wave on the left, two note heads on the right.
-        p.drawPolyline(QPolygonF({{3, 12}, {5, 7}, {7, 17}, {9, 9}, {11, 14}, {12, 12}}));
-        p.drawLine(QPointF(17, 5), QPointF(17, 15));
-        p.drawLine(QPointF(21, 4), QPointF(21, 13));
-        p.drawLine(QPointF(17, 5), QPointF(21, 4));
-        p.setBrush(fg);
-        p.drawEllipse(QPointF(15.4, 15.6), 1.9, 1.5);
-        p.drawEllipse(QPointF(19.4, 13.6), 1.9, 1.5);
+        // Sound becomes tab: a wave landing on three strings with two fretted notes.
+        p.drawPolyline(QPolygonF({{2.5, 12}, {4, 8}, {5.5, 16}, {7, 9.5}, {8.5, 13.5}, {9.5, 12}}));
+        p.setPen(QPen(fg, 1.0));
+        for (double y : {7.0, 12.0, 17.0}) p.drawLine(QPointF(11, y), QPointF(21.5, y));
+        p.setPen(Qt::NoPen);
+        p.setBrush(accent);
+        p.drawEllipse(QPointF(14, 7), 2, 2);
+        p.drawEllipse(QPointF(18.5, 12), 2, 2);
         p.setBrush(Qt::NoBrush);
     } else if (name == "tuning") {
-        // A tuning fork.
-        p.drawPolyline(QPolygonF({{8.5, 3.5}, {8.5, 11}, {12, 14.5}, {15.5, 11}, {15.5, 3.5}}));
-        p.drawLine(QPointF(12, 14.5), QPointF(12, 20.5));
+        // A tuning machine from above: the string round its post, the gear housing and the wing.
+        p.drawRoundedRect(QRectF(10.5, 9.2, 4.2, 5.6), 1, 1);
+        p.drawLine(QPointF(14.7, 12), QPointF(16.2, 12));
+        p.drawRoundedRect(QRectF(16.2, 6, 5, 12), 2.5, 2.5);
+        p.setPen(Qt::NoPen);
+        p.setBrush(fg);
+        p.drawEllipse(QPointF(7.6, 12), 2.2, 2.2);
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(accent, 1.7, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(2, 7.5), QPointF(6.2, 10.6));
     } else if (name == "tempo") {
         // A metronome: the pyramid case on its foot, the pendulum swung out with its weight.
         p.drawPolygon(QPolygonF({{9.5, 3.5}, {14.5, 3.5}, {18.5, 18.5}, {5.5, 18.5}}));
@@ -333,12 +412,15 @@ void drawGlyph(QPainter& p, const QString& name, double s, const QColor& fg) {
         p.drawEllipse(QPointF(14.2, 12), 1.9, 1.9);
         p.setBrush(Qt::NoBrush);
     } else if (name == "confidence") {
-        // A gauge: an arc and its needle.
-        p.drawArc(QRectF(4, 6, 16, 16), 0, 180 * 16);
-        p.drawLine(QPointF(12, 14), QPointF(16.5, 8.5));
-        p.setBrush(fg);
-        p.drawEllipse(QPointF(12, 14), 1.6, 1.6);
-        p.setBrush(Qt::NoBrush);
+        // A sure and an unsure note on a string: a whole ring and a dashed one.
+        p.drawLine(QPointF(2.5, 12), QPointF(3.9, 12));
+        p.drawLine(QPointF(11.1, 12), QPointF(12.9, 12));
+        p.drawLine(QPointF(20.1, 12), QPointF(21.5, 12));
+        p.drawEllipse(QPointF(7.5, 12), 3.6, 3.6);
+        QPen dash(fg, 1.7, Qt::CustomDashLine, Qt::FlatCap);
+        dash.setDashPattern({2.1 / 1.7, 1.9 / 1.7});
+        p.setPen(dash);
+        p.drawEllipse(QPointF(16.5, 12), 3.6, 3.6);
     } else if (name == "mute") {
         p.drawPolygon(QPolygonF({{4, 9.5}, {8, 9.5}, {12.5, 5.5}, {12.5, 18.5}, {8, 14.5}, {4, 14.5}}));
         p.drawLine(QPointF(15.5, 9.5), QPointF(20.5, 14.5));
@@ -403,36 +485,34 @@ QImage appIconImage(int size) {
     p.setRenderHint(QPainter::Antialiasing);
     const double s = size / 64.0;
     p.scale(s, s);
-    // Rounded body with a subtle vertical gradient.
-    QLinearGradient bg(0, 0, 0, 64);
-    bg.setColorAt(0, QColor(0x2a, 0x2f, 0x37));
-    bg.setColorAt(1, QColor(0x14, 0x16, 0x1a));
+    // A round charcoal body, lighter at the top.
+    QLinearGradient bg(0, 2, 0, 62);
+    bg.setColorAt(0, QColor(0x2d, 0x2d, 0x31));
+    bg.setColorAt(1, QColor(0x17, 0x17, 0x1a));
     p.setPen(Qt::NoPen);
     p.setBrush(bg);
-    p.drawRoundedRect(QRectF(2, 2, 60, 60), 13, 13);
-    // Frets
-    const double x0 = 10, x1 = 54;
-    p.setPen(QPen(QColor(0x5a, 0x62, 0x6e), size >= 32 ? 1.4 : 2.0));
-    for (int f = 0; f <= 4; ++f) {
-        const double x = x0 + f * (x1 - x0) / 4.0;
-        p.drawLine(QPointF(x, 13), QPointF(x, 51));
+    p.drawEllipse(QPointF(32, 32), 30, 30);
+    // Four strings and a fret behind the letter; thicker in the small sizes so they still show.
+    const double thin = size >= 32 ? 1.0 : 1.7;
+    const double widths[] = {1.6, 1.4, 1.2, 1.0};
+    for (int i = 0; i < 4; ++i) {
+        p.setPen(QPen(QColor(0x8e, 0x8e, 0x95), widths[i] * thin, Qt::SolidLine, Qt::RoundCap));
+        const double x = 22 + i * 7;
+        p.drawLine(QPointF(x, 16), QPointF(x, 50));
     }
-    p.setPen(QPen(QColor(0xc9, 0xcd, 0xd3), 3.2));
-    p.drawLine(QPointF(x0, 13), QPointF(x0, 51));  // nut
-    // Strings
-    for (int i = 0; i < 6; ++i) {
-        const double y = 15 + i * 6.8;
-        p.setPen(QPen(QColor(0xb8, 0xbe, 0xc7), 0.8 + i * 0.28));
-        p.drawLine(QPointF(x0, y), QPointF(x1 + 2, y));
-    }
-    // Fingering path: three dots joined by a line in amber.
-    const QColor amber(0xe8, 0xa3, 0x3d);  // the brand colour, the same in every theme
-    const QPointF dots[] = {{x0 + 5.5, 15 + 5 * 6.8}, {x0 + 16.5, 15 + 3 * 6.8}, {x0 + 27.5, 15 + 1 * 6.8}};
-    p.setPen(QPen(amber, size >= 32 ? 2.6 : 3.4, Qt::SolidLine, Qt::RoundCap));
-    p.drawPolyline(dots, 3);
-    p.setPen(Qt::NoPen);
-    p.setBrush(amber);
-    for (const auto& d : dots) p.drawEllipse(d, 4.4, 4.4);
+    p.setPen(QPen(QColor(0x45, 0x45, 0x4b), 1.6 * thin, Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(QPointF(17, 43), QPointF(47, 43));
+    // The F in coral, the brand colour (the same in every theme; Charcoal's own accent).
+    const QColor coral(0xff, 0x6b, 0x57);
+    p.setPen(QPen(coral, size >= 32 ? 5.6 : 6.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    QPainterPath f;
+    f.moveTo(45, 16.5);
+    f.lineTo(20, 16.5);
+    f.lineTo(20, 48);
+    f.moveTo(20, 31.5);
+    f.lineTo(37, 31.5);
+    p.setBrush(Qt::NoBrush);
+    p.drawPath(f);
     return img;
 }
 

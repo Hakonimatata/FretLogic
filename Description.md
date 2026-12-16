@@ -290,3 +290,17 @@ Bedre effekter:
 - Når jeg legger ned noter i timeline og page så vil jeg at duration huskes fra sist note jeg la ned. 
 
 - når jeg har en note markert så kan jeg bruke ctrl opp og ned for å bytte streng som er veldig fint, men kan vi også få pil høyre og venstre for å flytte den i tid langs gridet?
+
+
+## Runde 21
+
+- Når jeg gjør live recording så hoper alle notene seg opp på "page" visningen, fordi den ikke utvider seg live. Kan vi fikse dette? Kan vi også få en live visning i piano roll?
+
+
+- Gi meg muligheten å legge strekke deler i opptaket lineært for å fikse opp i timingen av opptaket. Da setter jeg feks ut en marker tre steder i opptake og flytter på den i midten, da komprimeres den på den ene siden og strekkes på den andre og timing kan fikses enkelt. 
+
+- En litt fin loading indikator når notene transkriberes etter å ha spilt dem live.
+
+
+- Bug? Når jeg markerer et område og tar opptakk så går playhead fra området mens lydopptaket skjer fra begynnelsen. Ta det i det markerte området som default og lag nye kanaler dersom loop er på. Hvis loop ikke er på så stopper den bare å ta opp når vi er utenfor markert område.
+

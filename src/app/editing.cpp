@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <limits>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -211,11 +212,33 @@ void putTechnique(TabNote& n, Technique t) {
 }
 }  // namespace
 
-void setTechnique(Project& p, const IdSet& ids, Technique t) {
+namespace {
+// group: which alike group each note is in (Select Alike), so a run on a string never reaches
+// from one group into the next; null: one group.
+void applyTechnique(Project& p, const IdSet& ids, Technique t, const std::map<std::string, int>* group) {
     std::vector<TabNote*> notes;
     for (const auto& id : ids)
         if (TabNote* n = findNote(p, id)) notes.push_back(n);
     if (notes.empty()) return;
+    const bool legato = t == Technique::HammerOn || t == Technique::PullOff || t == Technique::Slide;
+    // A selected run on a string (the 2 and the 3 of a hammer-on, several times over with
+    // Select Alike): the technique goes on the notes slurred or slid to, and the first note of
+    // each run keeps its own (it is not tied to the note before the selection).
+    if (legato) {
+        std::vector<TabNote*> tails;
+        for (TabNote* n : notes)
+            if (const TabNote* prev = previousOnString(p, *n);
+                prev && ids.count(prev->id) && (!group || group->at(prev->id) == group->at(n->id)))
+                tails.push_back(n);
+        if (!tails.empty()) {
+            if (std::all_of(tails.begin(), tails.end(), [&](const TabNote* n) { return hasTechnique(*n, t); })) {
+                for (TabNote* n : notes)
+                    if (hasTechnique(*n, t)) putTechnique(*n, Technique::None);
+                return;
+            }
+            notes = tails;
+        }
+    }
     // A toggle: when every selected note has it already, it is removed, whatever the notes
     // around them are now (a removal never needs a valid previous note).
     if (t == Technique::None ||
@@ -223,7 +246,6 @@ void setTechnique(Project& p, const IdSet& ids, Technique t) {
         for (TabNote* n : notes) putTechnique(*n, Technique::None);
         return;
     }
-    const bool legato = t == Technique::HammerOn || t == Technique::PullOff || t == Technique::Slide;
     std::vector<TabNote*> removeFrom;
     std::string error;
     int changed = 0;
@@ -255,6 +277,20 @@ void setTechnique(Project& p, const IdSet& ids, Technique t) {
     }
     for (TabNote* n : removeFrom) putTechnique(*n, Technique::None);
     if (changed == 0 && removeFrom.empty() && !error.empty()) throw EditError(error);
+}
+}  // namespace
+
+void setTechnique(Project& p, const IdSet& ids, Technique t) { applyTechnique(p, ids, t, nullptr); }
+
+void setTechnique(Project& p, const std::vector<std::vector<std::string>>& groups, Technique t) {
+    IdSet ids;
+    std::map<std::string, int> group;
+    for (size_t g = 0; g < groups.size(); ++g)
+        for (const std::string& id : groups[g]) {
+            ids.insert(id);
+            group.emplace(id, static_cast<int>(g));
+        }
+    applyTechnique(p, ids, t, &group);
 }
 
 void toggleLetRing(Project& p, const IdSet& ids) {
@@ -835,6 +871,41 @@ void setNoteSpans(Project& p, const std::vector<NoteSpan>& spans) {
     if (found != byId.size()) throw EditError("Note not found");
     if (anyUnlocked) optimize(p);  // a longer note may now overlap one on its string
     else sortNotes(p.notes);
+}
+
+NoteJunction findJunction(const Project& p, Tick at, const IdSet& among) {
+    NoteJunction j;
+    j.at = at;
+    for (const TabNote& n : p.notes) {
+        if (!among.count(n.id)) continue;
+        if (n.endTick() == at && n.startTick < at) j.ending.push_back(n.id);
+        else if (n.startTick == at && n.durationTicks > 0) j.starting.push_back(n.id);
+    }
+    return j;
+}
+
+std::vector<NoteSpan> junctionSpans(const Project& p, const NoteJunction& j, Tick to, Tick minLength) {
+    minLength = std::max<Tick>(1, minLength);
+    Tick lo = 0, hi = std::numeric_limits<Tick>::max();
+    std::vector<const TabNote*> ending, starting;
+    for (const std::string& id : j.ending)
+        if (const TabNote* n = findNote(p, id)) {
+            ending.push_back(n);
+            lo = std::max(lo, n->startTick + minLength);
+        }
+    for (const std::string& id : j.starting)
+        if (const TabNote* n = findNote(p, id)) {
+            starting.push_back(n);
+            hi = std::min(hi, n->endTick() - minLength);
+        }
+    if (ending.empty() || starting.empty() || lo > hi) return {};
+    to = std::clamp(to, lo, hi);
+    std::vector<NoteSpan> out;
+    for (const TabNote* n : ending)
+        if (to - n->startTick != n->durationTicks) out.push_back({n->id, n->startTick, to - n->startTick});
+    for (const TabNote* n : starting)
+        if (to != n->startTick) out.push_back({n->id, to, n->endTick() - to});
+    return out;
 }
 
 int legatoNotes(Project& p, const IdSet& ids) {

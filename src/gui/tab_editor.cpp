@@ -2,10 +2,12 @@
 
 #include <QKeyEvent>
 #include <QMenu>
+#include <QSettings>
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
 
+#include "app/alike.h"
 #include "guitar/fingering.h"
 #include "gui/controller.h"
 #include "gui/icons.h"
@@ -13,13 +15,64 @@
 namespace fl::ui {
 
 TabEditor::TabEditor(Controller* c, QObject* parent) : QObject(parent), c_(c) {
+    showAlike_ = QSettings().value("editor/showAlike", false).toBool();
     // The positions follow the selected note and every edit (a fret change moves them).
     connect(c_, &Controller::selectionChanged, this, [this] {
         if (showPositions_) updateChoices();
+        // Another selection ends an alike group (an edit keeps the ids, so it lasts through edits).
+        if (!alikeGroups_.empty() && alikeIds(alikeGroups_) != c_->selection()) alikeGroups_.clear();
+        refreshAlike(true);
     });
     connect(c_, &Controller::projectChanged, this, [this] {
         if (showPositions_) updateChoices();
+        refreshAlike(false);
     });
+}
+
+void TabEditor::selectAlike() {
+    const IdSet sel = c_->selection();
+    if (sel.empty()) {
+        emit hint(tr("Select a note or a few notes first - Ctrl+Shift+A then selects every bar with the same notes"));
+        return;
+    }
+    auto groups = findAlike(c_->project(), sel);
+    if (groups.size() <= 1) {
+        emit hint(tr("No other bar has these notes at the same place in the bar"));
+        return;
+    }
+    std::string primary = c_->primaryNote();
+    c_->select(alikeIds(groups), primary);
+    alikeGroups_ = std::move(groups);  // after select(): the selection now is the group
+    refreshAlike(false);
+    emit hint(tr("%1 places alike selected - a technique, a fret you type or Ctrl+Up/Down changes them all")
+                  .arg(alikeGroups_.size()));
+}
+
+void TabEditor::setShowAlike(bool on) {
+    if (on == showAlike_) return;
+    showAlike_ = on;
+    QSettings().setValue("editor/showAlike", on);
+    refreshAlike(on);
+}
+
+void TabEditor::refreshAlike(bool announce) {
+    IdSet shown;
+    if (showAlike_ && !c_->selection().empty()) {
+        const auto groups = findAlike(c_->project(), c_->selection());
+        shown = alikeIds(groups);
+        for (const auto& id : c_->selection()) shown.erase(id);
+        if (announce && groups.size() > 1)
+            emit hint(tr("%1 more places alike are outlined - Ctrl+Shift+A selects them").arg(groups.size() - 1));
+    }
+    if (shown == alikeShown_) return;
+    alikeShown_ = std::move(shown);
+    emit alikeChanged();
+}
+
+std::vector<std::string> TabEditor::primaryRole() const {
+    const std::string& id = c_->primaryNote();
+    if (id.empty()) return {};
+    return alikeGroups_.empty() ? std::vector<std::string>{id} : sameRole(alikeGroups_, id);
 }
 
 void TabEditor::setShowPositions(bool on) {
@@ -206,9 +259,11 @@ void TabEditor::enterDigit(int digit) {
         digitBuffer_ = QString::number(digit);
     digitTimer_.restart();
     const int fret = digitBuffer_.toInt();
-    if (const TabNote* n = c_->primaryTabNote()) {
-        const std::string id = n->id;
-        c_->edit(tr("Set fret %1").arg(fret), [&](Project& p) { setFret(p, id, fret); });
+    if (c_->primaryTabNote()) {
+        const std::vector<std::string> ids = primaryRole();  // the same note in each alike place
+        c_->edit(tr("Set fret %1").arg(fret), [&](Project& p) {
+            for (const std::string& id : ids) setFret(p, id, fret);
+        });
     } else {
         std::string id;
         const Tick dur = newNoteLength();
@@ -288,7 +343,11 @@ void TabEditor::duplicateSelection() {
 void TabEditor::setTechnique(Technique t) {
     static const char* names[] = {"Clear technique", "Hammer-on / pull-off", "Hammer-on / pull-off", "Slide", "Bend",
                                   "Natural harmonic"};
-    editSelection(tr(names[static_cast<int>(t)]), [t](Project& p, const IdSet& ids) { fl::setTechnique(p, ids, t); });
+    const auto groups = alikeGroups_;  // after Select Alike: runs count within each place
+    editSelection(tr(names[static_cast<int>(t)]), [t, groups](Project& p, const IdSet& ids) {
+        if (groups.empty()) fl::setTechnique(p, ids, t);
+        else fl::setTechnique(p, groups, t);
+    });
 }
 
 void TabEditor::toggleMute() {
@@ -376,8 +435,10 @@ bool TabEditor::handleKey(QKeyEvent* e) {
         case Qt::Key_Down: {
             const int dir = key == Qt::Key_Down ? 1 : -1;  // down = towards the low strings
             if (ctrl && c_->primaryTabNote()) {
-                const std::string id = c_->primaryNote();
-                c_->edit(tr("Move to another string"), [&](Project& p) { moveToAdjacentString(p, id, dir); });
+                const std::vector<std::string> ids = primaryRole();
+                c_->edit(tr("Move to another string"), [&](Project& p) {
+                    for (const std::string& id : ids) moveToAdjacentString(p, id, dir);
+                });
             } else if (shift && !c_->selection().empty()) {
                 editSelection(tr("Transpose"), [&](Project& p, const IdSet& ids) { transpose(p, ids, -dir); });
             } else {
@@ -489,6 +550,11 @@ void TabEditor::fillContextMenu(QMenu& m, const TabNote* hit) {
         m.addAction(tr("Split\tS"), this, [this] { splitSelection(); });
         QAction* merge = m.addAction(tr("Merge\tJ"), this, [this] { mergeSelection(); });
         merge->setEnabled(c_->selection().size() >= 2);
+        m.addSeparator();
+        m.addAction(icon("alike"), tr("Select Alike\tCtrl+Shift+A"), this, [this] { selectAlike(); });
+        QAction* show = m.addAction(tr("Highlight Alike"), this, [this](bool on) { setShowAlike(on); });
+        show->setCheckable(true);
+        show->setChecked(showAlike_);
         m.addSeparator();
         m.addAction(tr("Copy\tCtrl+C"), this, [this] { c_->copySelection(); });
         m.addAction(tr("Cut\tCtrl+X"), this, [this] { cut(); });

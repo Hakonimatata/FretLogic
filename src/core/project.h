@@ -29,6 +29,14 @@ struct AudioTake {
     bool operator==(const AudioTake&) const = default;
 };
 
+// A warp marker (core/warp.h): second `sourceS` of a clip's audio (from its sourceStartS)
+// plays at `timeS` after the clip's start.
+struct WarpMarker {
+    double sourceS = 0.0;
+    double timeS = 0.0;
+    bool operator==(const WarpMarker&) const = default;
+};
+
 // A piece of audio on the timeline, like a clip in a DAW playlist. The timeline is the
 // song time of the tab (seconds of the main recording). Lanes are stacked rows; all
 // unmuted clips are mixed into what is heard, drawn and analysed.
@@ -41,6 +49,7 @@ struct AudioClip {
     int lane = 0;              // 0 = top
     bool muted = false;
     double gain = 1.0;
+    std::vector<WarpMarker> warp;  // in time order; empty: the audio plays as recorded
     double endS() const { return startS + lengthS; }
     bool operator==(const AudioClip&) const = default;
 };

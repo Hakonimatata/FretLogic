@@ -26,6 +26,7 @@ constexpr double kHeaderH = 30.0;
 constexpr double kFooterH = 8.0;
 constexpr double kMeasurePad = 2.6;
 constexpr double kRepeatSignW = 2.4;  // a repeat sign inside a bar (|: or :|)
+constexpr double kReferenceW = 26.0;   // a "play bars 9-12" bar
 
 double eventWidth(const RhythmEvent& e) {
     const double beats = static_cast<double>(e.duration) / static_cast<double>(kPPQ);
@@ -159,11 +160,15 @@ TabLayout::TabLayout(const Project& project, std::vector<TabNote> notes, const L
 
 void TabLayout::layout(const LayoutOptions& o) {
     const TimeSignature ts = meta_.tempoMap.timeSignature();
-    measures_ = buildMeasures(notes_, ts);
+    measures_ = buildMeasures(notes_, ts, o.minEndTick);
     lastBar_ = o.lastBar < 0 ? static_cast<int>(measures_.size()) - 1
                              : std::min(o.lastBar, static_cast<int>(measures_.size()) - 1);
     firstBar_ = std::clamp(o.firstBar, 0, std::max(0, lastBar_));
-    if (lastBar_ >= firstBar_) printed_ = printedBars(measures_, notes_, firstBar_, lastBar_, o.condenseRepeats, o.repeatTolerance);
+    RepeatOptions ro;
+    ro.condense = o.condenseRepeats;
+    ro.tolerance = o.repeatTolerance;
+    ro.earlier = o.earlierSections;
+    if (lastBar_ >= firstBar_) printed_ = printedBars(measures_, notes_, firstBar_, lastBar_, ro);
     for (const PrintedBar& b : printed_) measureIdx_.push_back(static_cast<size_t>(b.measure));
     if (measureIdx_.empty()) return;
 
@@ -177,7 +182,7 @@ void TabLayout::layout(const LayoutOptions& o) {
     for (size_t k = 0; k < measureIdx_.size(); ++k) {
         double w = kMeasurePad;
         for (const auto& e : measures_[measureIdx_[k]].events) w += eventWidth(e);
-        minWidth[k] = std::max(w, 14.0) + signPad(printed_[k]);
+        minWidth[k] = printed_[k].isReference() ? kReferenceW : std::max(w, 14.0) + signPad(printed_[k]);
     }
     // Systems: fill lines with measures, then justify.
     for (size_t i = 0; i < measureIdx_.size();) {
@@ -220,7 +225,7 @@ void TabLayout::layout(const LayoutOptions& o) {
             for (const auto& e : measures_[m].events) minW += eventWidth(e);
             const double inner = (mw - kMeasurePad - signPad(lm.bar)) / std::max(1e-6, minW - kMeasurePad);
             double ex = x + kMeasurePad + startPad;
-            for (size_t ei = 0; ei < measures_[m].events.size(); ++ei) {
+            for (size_t ei = 0; ei < measures_[m].events.size() && !lm.bar.isReference(); ++ei) {
                 lm.events.push_back({ei, ex + 1.6});
                 ex += eventWidth(measures_[m].events[ei]) * inner;
             }
@@ -263,64 +268,50 @@ void TabLayout::layout(const LayoutOptions& o) {
                 if (m >= 0 && static_cast<size_t>(m) < measures_.size())
                     laidOf_[static_cast<size_t>(m)] = {static_cast<int>(si), static_cast<int>(mi)};
 
-    // Repeat marks for the screen: every bar written out, the repeats found as for condensing.
-    if (o.markRepeats && !o.condenseRepeats) {
-        const auto fold = printedBars(measures_, notes_, firstBar_, lastBar_, true, o.repeatTolerance);
-        const size_t n = measures_.size();
-        std::vector<int> repeatOf(n, -1), times(n, 0), block(n, -1);
-        std::vector<bool> varies(n, false);
-        int blockId = -1;
-        for (const PrintedBar& b : fold) {
-            if (b.repeatStart || b.ending == 2 || b.plays.size() < 2) ++blockId;
-            for (size_t t = 0; t < b.plays.size(); ++t) {
-                const auto m = static_cast<size_t>(b.plays[t]);
-                if (m >= n) continue;
-                block[m] = blockId;
-                varies[m] = b.varies;
-                if (t == 0) times[m] = static_cast<int>(b.plays.size());
-                else repeatOf[m] = b.plays[0];
-            }
-        }
-        for (const System& s : systems_) {
-            RepeatMark cur;
-            bool open = false;
-            int prevM = -1;
-            auto flush = [&] {
-                if (open) marks_.push_back(cur);
-                open = false;
-            };
-            for (const LaidMeasure& lm : s.measures) {
-                const int m = static_cast<int>(lm.measure);
-                const bool isRepeat = repeatOf[static_cast<size_t>(m)] >= 0;
-                const bool isSource = !isRepeat && times[static_cast<size_t>(m)] >= 2;
-                if (!isRepeat && !isSource) {
-                    flush();
-                    prevM = m;
-                    continue;
-                }
-                // A run goes on in the same block, with the next bar it repeats.
-                const bool goesOn = open && prevM == m - 1 && block[static_cast<size_t>(m)] == block[static_cast<size_t>(prevM)] &&
-                                    cur.source == isSource &&
-                                    (isSource || repeatOf[static_cast<size_t>(m)] == cur.ofLast + 1);
-                if (!goesOn) {
-                    flush();
-                    cur = RepeatMark{};
-                    cur.page = s.page;
-                    cur.x0 = lm.x0;
-                    cur.top = s.top;
-                    cur.bottom = s.top + staffH();
-                    cur.source = isSource;
-                    cur.times = times[static_cast<size_t>(m)];
-                    cur.ofFirst = isRepeat ? repeatOf[static_cast<size_t>(m)] : m;
-                    cur.ofLast = cur.ofFirst - 1;
-                    open = true;
-                }
+    // Sections written out again (EarlierSections::Mark): one mark per run of bars in a row
+    // that play earlier bars in order.
+    for (const System& s : systems_) {
+        SectionMark cur;
+        bool open = false;
+        for (const LaidMeasure& lm : s.measures) {
+            const int of = lm.bar.sameAs;
+            if (of >= 0 && open && of == cur.ofLast + 1) {
                 cur.x1 = lm.x1;
-                cur.ofLast = isRepeat ? repeatOf[static_cast<size_t>(m)] : m;
-                cur.varies = cur.varies || varies[static_cast<size_t>(m)];
-                prevM = m;
+                cur.ofLast = of;
+                continue;
             }
-            flush();
+            if (open) marks_.push_back(cur);
+            open = of >= 0;
+            if (open) cur = SectionMark{s.page, lm.x0, lm.x1, s.top, of, of};
+        }
+        if (open) marks_.push_back(cur);
+    }
+    // The bars a section points to get their number, so "bars 9-12" is quick to find.
+    for (const PrintedBar& b : printed_)
+        if (b.isReference()) numbered_.push_back(b.referFirst);
+    for (const SectionMark& m : marks_) numbered_.push_back(m.ofFirst);
+    std::sort(numbered_.begin(), numbered_.end());
+    numbered_.erase(std::unique(numbered_.begin(), numbered_.end()), numbered_.end());
+
+    // Bars that almost repeat (screen only): a tag over the later bar.
+    if (o.condenseRepeats && o.alikeTags) {
+        for (const NearlyAlikeBar& nb : nearlyAlikeBars(measures_, notes_, firstBar_, lastBar_, ro)) {
+            if (nb.bar < 0 || static_cast<size_t>(nb.bar) >= laidOf_.size()) continue;
+            const auto [si, mi] = laidOf_[static_cast<size_t>(nb.bar)];
+            if (si < 0) continue;
+            const System& s = systems_[static_cast<size_t>(si)];
+            const LaidMeasure& lm = s.measures[static_cast<size_t>(mi)];
+            if (static_cast<int>(lm.measure) != nb.bar || lm.bar.isReference()) continue;  // not printed as itself
+            AlikeTag t;
+            t.bar = nb.bar;
+            t.like = nb.like;
+            t.page = s.page;
+            t.x = lm.x1 - 0.6;
+            t.y = s.top - kAbove + 0.4;
+            t.differs = nb.difference.onlyA;
+            t.differsInLike = nb.difference.onlyB;
+            t.count = nb.difference.count();
+            tags_.push_back(std::move(t));
         }
     }
 }
@@ -337,7 +328,9 @@ double TabLayout::printedTicks(double ticks) const {
     if (ticks < static_cast<double>(measures_[sm].start)) return ticks;
     const auto [si, mi] = laidOf_[sm];
     if (si < 0) return ticks;
-    const size_t pm = systems_[static_cast<size_t>(si)].measures[static_cast<size_t>(mi)].measure;
+    const LaidMeasure& laid = systems_[static_cast<size_t>(si)].measures[static_cast<size_t>(mi)];
+    if (laid.bar.isReference()) return ticks;  // a "play bars 9-12" bar: the song's own bars
+    const size_t pm = laid.measure;
     if (pm == sm) return ticks;
     return ticks - static_cast<double>(measures_[sm].start) + static_cast<double>(measures_[pm].start);
 }
@@ -348,6 +341,15 @@ std::optional<TabLayout::PagePos> TabLayout::position(double songTicks, int stri
         for (const LaidMeasure& lm : s.measures) {
             const Measure& m = measures_[lm.measure];
             const bool lastOfAll = &s == &systems_.back() && &lm == &s.measures.back();
+            if (lm.bar.isReference()) {
+                // The bars it stands for go evenly across it.
+                const double t0 = static_cast<double>(measures_[static_cast<size_t>(lm.bar.plays.front())].start);
+                const double t1 = static_cast<double>(measures_[static_cast<size_t>(lm.bar.plays.back())].end);
+                if (ticks < t0 || (ticks >= t1 && !lastOfAll)) continue;
+                const double f = std::clamp((ticks - t0) / std::max(1.0, t1 - t0), 0.0, 1.0);
+                return PagePos{s.page, lm.x0 + 0.8 + f * (lm.x1 - lm.x0 - 1.6),
+                               s.top + (std::clamp(string, 1, strings_) - 1) * kLine, s.top, s.top + staffH()};
+            }
             if (ticks < static_cast<double>(m.start) || (ticks >= static_cast<double>(m.end) && !lastOfAll)) continue;
             // Anchors: measure start, each event, measure end.
             std::vector<std::pair<double, double>> a;
@@ -386,11 +388,21 @@ std::optional<std::pair<double, int>> TabLayout::hit(int page, double xMm, doubl
     if (!best || bestDist > kAbove + rhythmDepth_) return std::nullopt;
     const System& s = *best;
     const int string = std::clamp(static_cast<int>(std::lround((yMm - s.top) / kLine)) + 1, 1, strings_);
-    if (rowEndTicks) *rowEndTicks = static_cast<double>(measures_[s.measures.back().measure].end);
+    if (rowEndTicks) {
+        const LaidMeasure& endBar = s.measures.back();
+        const size_t endM = endBar.bar.isReference() ? static_cast<size_t>(endBar.bar.plays.back()) : endBar.measure;
+        *rowEndTicks = static_cast<double>(measures_[endM].end);
+    }
     for (const LaidMeasure& lm : s.measures) {
         if (xMm < lm.x0 && &lm != &s.measures.front()) continue;
         if (xMm > lm.x1 && &lm != &s.measures.back()) continue;
         const Measure& m = measures_[lm.measure];
+        if (lm.bar.isReference()) {
+            const double t0 = static_cast<double>(measures_[static_cast<size_t>(lm.bar.plays.front())].start);
+            const double t1 = static_cast<double>(measures_[static_cast<size_t>(lm.bar.plays.back())].end);
+            const double f = std::clamp((xMm - lm.x0 - 0.8) / std::max(1.0, lm.x1 - lm.x0 - 1.6), 0.0, 1.0);
+            return std::make_pair(t0 + f * (t1 - t0), string);
+        }
         std::vector<std::pair<double, double>> a;  // (x, ticks)
         a.emplace_back(lm.x0 + 0.8, static_cast<double>(m.start));
         for (const LaidEvent& le : lm.events) a.emplace_back(le.x, static_cast<double>(m.events[le.event].start));
@@ -469,6 +481,24 @@ void TabLayout::paintPage(QPainter& painter, int pg, double pxPerMm, const Engra
 
         for (const LaidMeasure& lm : s.measures) {
             const Measure& m = measures_[lm.measure];
+            // A bar a section refers to: its number over it (the first bar of a row has one).
+            const bool numbered = std::binary_search(numbered_.begin(), numbered_.end(), static_cast<int>(lm.measure));
+            if (numbered && &lm != &s.measures.front())
+                g.text(lm.x0 + 0.4, top - 2.2, QString::number(m.index + 1), smallFont, Qt::AlignLeft, st.muted);
+            if (lm.bar.isReference()) {
+                // "Play bars 9-12": a short bar standing for a section that came before.
+                const QString bars = lm.bar.referFirst == lm.bar.referLast
+                                         ? QString("Play bar %1").arg(lm.bar.referFirst + 1)
+                                         : QString::fromUtf8("Play bars %1–%2").arg(lm.bar.referFirst + 1).arg(lm.bar.referLast + 1);
+                const double cy = top + staffH() / 2;
+                g.rect(lm.x0 + 0.8, cy - kLine, lm.x1 - lm.x0 - 1.6, 2 * kLine, st.paper);
+                g.text((lm.x0 + lm.x1) / 2, cy, bars, g.font(6.5, true), Qt::AlignHCenter | Qt::AlignVCenter, st.ink);
+                const int count = static_cast<int>(lm.bar.plays.size());
+                g.text((lm.x0 + lm.x1) / 2, bottom + 2.6, QString("(%1 bars)").arg(count), tinyFont, Qt::AlignHCenter,
+                       st.muted);
+                g.line(lm.x1, top, lm.x1, bottom, 0.22, st.ink);
+                continue;
+            }
             std::vector<double> stemX(m.events.size());
             for (const LaidEvent& le : lm.events) {
                 const RhythmEvent& e = m.events[le.event];
@@ -549,18 +579,36 @@ void TabLayout::paintPage(QPainter& painter, int pg, double pxPerMm, const Engra
                 g.line(lm.x1, top, lm.x1, bottom, 0.22, st.ink);
             }
             // First and second endings: a bracket over the bar with its number.
+            // An ending of several bars has one bracket over them all (per row).
             if (lm.bar.ending > 0) {
+                const bool starts = &lm == &s.measures.front() || (&lm - 1)->bar.ending != lm.bar.ending;
+                const bool ends = &lm == &s.measures.back() || (&lm + 1)->bar.ending != lm.bar.ending;
                 const double y = top - kAbove + 0.9;
-                g.line(lm.x0 + 0.4, y, lm.x1 - 0.6, y, 0.18, st.ink);
-                g.line(lm.x0 + 0.4, y, lm.x0 + 0.4, y + 2.2, 0.18, st.ink);
-                if (lm.bar.ending == 1) g.line(lm.x1 - 0.6, y, lm.x1 - 0.6, y + 2.2, 0.18, st.ink);
-                g.text(lm.x0 + 1.0, y + 2.3, QString("%1.").arg(lm.bar.ending), smallFont, Qt::AlignLeft, st.ink);
+                const double xa = starts ? lm.x0 + 0.4 : lm.x0, xb = ends ? lm.x1 - 0.6 : lm.x1;
+                g.line(xa, y, xb, y, 0.18, st.ink);
+                if (starts) {
+                    g.line(xa, y, xa, y + 2.2, 0.18, st.ink);
+                    g.text(lm.x0 + 1.0, y + 2.3, QString("%1.").arg(lm.bar.ending), smallFont, Qt::AlignLeft, st.ink);
+                }
+                if (lm.bar.ending == 1 && ends) g.line(xb, y, xb, y + 2.2, 0.18, st.ink);
             }
         }
         if (s.last && !(!s.measures.empty() && s.measures.back().bar.repeatEnd)) {
             g.line(s.xEnd - 0.9, top, s.xEnd - 0.9, bottom, 0.2, st.ink);
             g.line(s.xEnd - 0.2, top, s.xEnd - 0.2, bottom, 0.6, st.ink);
         }
+    }
+
+    // Sections written out again: a thin bracket over them, "= bars 9-12".
+    for (const SectionMark& mk : marks_) {
+        if (mk.page != pg) continue;
+        const double y = mk.top - kAbove + 0.9;
+        g.line(mk.x0 + 0.4, y, mk.x1 - 0.6, y, 0.15, st.faint, Qt::DashLine);
+        g.line(mk.x0 + 0.4, y, mk.x0 + 0.4, y + 1.6, 0.15, st.faint);
+        g.line(mk.x1 - 0.6, y, mk.x1 - 0.6, y + 1.6, 0.15, st.faint);
+        const QString bars = mk.ofFirst == mk.ofLast ? QString("= bar %1").arg(mk.ofFirst + 1)
+                                                     : QString::fromUtf8("= bars %1–%2").arg(mk.ofFirst + 1).arg(mk.ofLast + 1);
+        g.text(mk.x0 + 1.0, y + 2.3, bars, smallFont, Qt::AlignLeft, st.muted, &st.paper);
     }
 
     // ---- techniques (drawn after all numbers so they sit on top)

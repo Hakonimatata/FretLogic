@@ -27,6 +27,8 @@
 #include <QKeyEvent>
 #include <QRegularExpression>
 #include "app/flags.h"
+#include "app/clips.h"
+#include <QContextMenuEvent>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -38,6 +40,7 @@
 #include "gui/controller.h"
 #include "gui/icons.h"
 #include "gui/inspector.h"
+#include "gui/layout_panel.h"
 #include "gui/main_window.h"
 #include "gui/midi_import_dialog.h"
 #include "gui/piano_roll.h"
@@ -47,8 +50,10 @@
 
 #include "gui/tab_pane.h"
 #include "gui/page_view.h"
+#include "export/tab_layout.h"
 #include "gui/project_bar.h"
 #include <QPushButton>
+#include <QPainter>
 #include <QSplitter>
 #include "gui/tab_view.h"
 #include "gui/theme.h"
@@ -1848,6 +1853,745 @@ void runRound20Smoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString
     QApplication::exit(ok ? 0 : 1);
 }
 
+// Compact and Select Alike in a new project shaped like "Bloom": a 16-bar passage played twice
+// with a new 2-bar ending, one bar of the second pass with an extra note, and the start coming
+// back at the end; a 2-3 hammer-on on string 5 in bars 3, 19 and 35. With real mouse and key
+// events: the Compact button, the "almost repeats" tag (hover, click, Make Bar 22 Like Bar 6),
+// the three choices for a section that comes back, Select Alike, a slide and a fret typed on
+// all places at once, and Highlight Alike. Screenshots: <png> (compact page, made alike),
+// <png>_tag.png (the tag under the mouse), <png>_refer.png ("play bars 1-4"). Your page layout
+// and Highlight Alike are put back. RESULT ok or FAILED in the log, exit code 1 on failure.
+void runCompactSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString& png, const QString& log) {
+    using fl::Tick;
+    QStringList report;
+    bool ok = true;
+    auto check = [&](bool cond, const QString& what) {
+        report << QString(cond ? "ok      " : "FAILED  ") + what;
+        ok = ok && cond;
+    };
+    auto wait = [](int ms) {
+        QEventLoop loop;
+        QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+        loop.exec();
+    };
+    auto mouse = [](QWidget* t, QEvent::Type type, QPointF pos, Qt::MouseButton b, Qt::MouseButtons bs,
+                    Qt::KeyboardModifiers mods = Qt::NoModifier) {
+        QMouseEvent ev(type, pos, t->mapToGlobal(pos), b, bs, mods);
+        QApplication::sendEvent(t, &ev);
+    };
+    auto click = [&](QWidget* t, QPointF pos, Qt::KeyboardModifiers mods = Qt::NoModifier) {
+        mouse(t, QEvent::MouseButtonPress, pos, Qt::LeftButton, Qt::LeftButton, mods);
+        mouse(t, QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::NoButton, mods);
+        QApplication::processEvents();
+    };
+    auto key = [](QWidget* t, int k, Qt::KeyboardModifiers mods = Qt::NoModifier, const QString& text = {}) {
+        QKeyEvent press(QEvent::KeyPress, k, mods, text);
+        QApplication::sendEvent(t, &press);
+        QKeyEvent release(QEvent::KeyRelease, k, mods, text);
+        QApplication::sendEvent(t, &release);
+        QApplication::processEvents();
+    };
+    auto action = [&w](const QString& text) -> QAction* {
+        for (QAction* a : w.findChildren<QAction*>())
+            if (a->text() == text) return a;
+        return nullptr;
+    };
+    const QString base = png.left(png.size() - 4);
+    const fl::ui::PageLayoutSettings savedLayout = fl::ui::PageLayoutSettings::load();
+    fl::ui::PageLayoutSettings layout = savedLayout;
+    layout.condenseRepeats = false;
+    layout.earlierSections = 1;
+    layout.barsPerRow = 4;
+    layout.save();
+
+    // ---- The song
+    c.newProject();
+    std::string hammer2[3], hammer3[3];
+    c.edit("Smoke song", [&](fl::Project& p) {
+        const Tick bar = 4 * fl::kPPQ;
+        auto uniqueBar = [&](int b, int id) {  // four notes no other id shares
+            const int string = 1 + id / 17, k = id % 17;
+            for (int i = 0; i < 4; ++i) fl::addNote(p, b * bar + i * fl::kPPQ, string, (k + 4 * i) % 17, fl::kPPQ);
+        };
+        for (int b = 0; b < 14; ++b) {
+            uniqueBar(b, b);
+            uniqueBar(16 + b, b);
+        }
+        uniqueBar(14, 14);
+        uniqueBar(15, 15);
+        uniqueBar(30, 16);
+        uniqueBar(31, 17);
+        for (int b = 0; b < 4; ++b) uniqueBar(32 + b, b);
+        fl::addNote(p, 21 * bar + 2 * fl::kPPQ, 3, 5, fl::kPPQ);  // bar 22: one note more than bar 6
+        int k = 0;
+        for (int b : {2, 18, 34}) {
+            hammer2[k] = fl::addNote(p, b * bar, 5, 2, fl::kPPQ / 2);
+            hammer3[k] = fl::addNote(p, b * bar + fl::kPPQ / 2, 5, 3, fl::kPPQ / 2);
+            fl::setTechnique(p, {hammer3[k]}, fl::Technique::HammerOn);
+            ++k;
+        }
+    });
+    c.clearSelection();
+    fl::ui::TabPane* pane = w.tabPane();
+    fl::ui::TabEditor* ed = pane->editor();
+    const bool savedAlike = ed->showAlike();
+    ed->setShowAlike(false);
+    pane->setView(fl::ui::TabPane::PageMode);
+    pane->layoutChanged();
+    wait(500);
+    fl::ui::PageView* page = pane->pageView();
+    check(page->layout() && page->layout()->barCount() == 36, QString("written out: %1 bars").arg(page->layout()->barCount()));
+
+    // ---- Compact: the toolbar button
+    QToolButton* compact = nullptr;
+    for (QToolButton* b : pane->findChildren<QToolButton*>())
+        if (b->text() == "Compact" && b->isVisible()) compact = b;
+    check(compact != nullptr, "the Compact button is in the page view's toolbar");
+    if (compact) click(compact, QPointF(compact->width() / 2.0, compact->height() / 2.0));
+    wait(200);
+    const fl::TabLayout* lay = page->layout();
+    check(fl::ui::PageLayoutSettings::load().condenseRepeats, "Compact is on");
+    check(lay && lay->alikeTags().size() == 1, QString("one bar almost repeats: %1 tag(s)").arg(lay ? lay->alikeTags().size() : 0));
+    if (lay && lay->alikeTags().size() == 1) {
+        const auto& tag = lay->alikeTags()[0];
+        check(tag.bar == 21 && tag.like == 5 && tag.count == 1,
+              QString("the tag: bar %1 is almost bar %2, %3 note(s) differ").arg(tag.bar + 1).arg(tag.like + 1).arg(tag.count));
+        const QRectF r = page->alikeTagRect(0);
+        mouse(page, QEvent::MouseMove, r.center(), Qt::NoButton, Qt::NoButton);
+        page->repaint();
+        page->grab().save(base + "_tag.png");
+        check(page->toolTip().contains("almost repeats bar 6"), "hovering the tag explains it");
+        // The click opens a menu: choose "Make Bar 22 Like Bar 6" in it.
+        bool chosen = false;
+        QTimer::singleShot(300, &w, [&chosen] {
+            if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) {
+                for (QAction* a : menu->actions())
+                    if (a->text() == "Make Bar 22 Like Bar 6") {
+                        a->trigger();
+                        chosen = true;
+                    }
+                menu->close();
+            }
+        });
+        click(page, r.center());
+        wait(400);
+        check(chosen, "the tag's menu offers Make Bar 22 Like Bar 6");
+        check(c.undoText().contains("Make bar 22 like bar 6"), "undo: \"" + c.undoText() + "\"");
+    }
+    lay = page->layout();
+    // 32 bars fold to 14 + 2 + 2; bars 33-36 play bars 1-4 again (marked).
+    check(lay && lay->barCount() == 22, QString("made alike, the whole passage folds: 36 bars -> %1 printed").arg(lay ? lay->barCount() : 0));
+    check(lay && lay->alikeTags().empty(), "no tag is left");
+    check(lay && !lay->sectionMarks().empty() && lay->sectionMarks().front().ofFirst == 0 && lay->sectionMarks().back().ofLast == 3,
+          QString("bars 33-36 are marked \"= bars 1-4\" (%1 mark(s): one per row)").arg(lay ? lay->sectionMarks().size() : 0));
+    page->repaint();
+    page->grab().save(png);
+
+    // ---- A section that comes back, chosen in the Layout panel: point back, then print in full
+    QToolButton* layoutButton = pane->findChild<QToolButton*>("layoutButton");
+    check(layoutButton && layoutButton->isVisible(), "Layout is in the page view's toolbar");
+    fl::ui::LayoutPanel* panel = layoutButton && layoutButton->menu() ? layoutButton->menu()->findChild<fl::ui::LayoutPanel*>() : nullptr;
+    check(panel != nullptr, "the Layout menu is a panel");
+    if (layoutButton && panel) {
+        bool shown = false, stayedOpen = false;
+        QTimer::singleShot(300, &w, [&] {
+            QMenu* menu = layoutButton->menu();
+            shown = menu->isVisible();
+            QWidget* pointBack = panel->returnChoice()->card(2);
+            click(pointBack, QPointF(pointBack->width() / 2.0, pointBack->height() / 2.0));
+            wait(150);
+            stayedOpen = menu->isVisible();
+            menu->grab().save(base + "_layout.png");
+            menu->close();
+        });
+        click(layoutButton, QPointF(layoutButton->width() / 2.0, layoutButton->height() / 2.0));
+        wait(700);
+        check(shown, "clicking Layout opens the panel");
+        check(stayedOpen, "choosing a card keeps the panel open (the page changes behind it)");
+    }
+    check(fl::ui::PageLayoutSettings::load().earlierSections == 2, "the \"Point back to it\" card is chosen");
+    lay = page->layout();
+    check(lay && lay->barCount() == 19, QString("point back: %1 printed (\"play bars 1-4\")").arg(lay ? lay->barCount() : 0));
+    page->repaint();
+    page->grab().save(base + "_refer.png");
+    if (panel) {
+        panel->sync();
+        QWidget* full = panel->returnChoice()->card(0);
+        click(full, QPointF(full->width() / 2.0, full->height() / 2.0));
+    }
+    lay = page->layout();
+    check(lay && lay->barCount() == 22 && lay->sectionMarks().empty(), "print in full: no label");
+    layout = fl::ui::PageLayoutSettings::load();
+    layout.earlierSections = 1;
+    layout.save();
+    pane->layoutChanged();
+
+    // ---- Select Alike: the 2-3 hammer-on in bar 3, then in every place
+    const QRectF n2 = page->noteRect(hammer2[0]), n3 = page->noteRect(hammer3[0]);
+    check(!n2.isEmpty() && !n3.isEmpty(), "the hammer-on in bar 3 is on the page");
+    click(page, n2.center());
+    click(page, n3.center(), Qt::ShiftModifier);
+    check(c.selection().size() == 2, QString("click and Shift+click select the 2 and the 3: %1").arg(c.selection().size()));
+    QAction* highlight = action("&Highlight Alike");
+    check(highlight != nullptr, "Edit > Highlight Alike exists");
+    if (highlight) highlight->trigger();
+    check(ed->alikeHighlight().size() == 4, QString("Highlight Alike outlines the other places: %1 notes").arg(ed->alikeHighlight().size()));
+    QAction* selectAlike = action("Select Ali&ke");
+    check(selectAlike && selectAlike->shortcut() == QKeySequence("Ctrl+Shift+A"), "Edit > Select Alike (Ctrl+Shift+A)");
+    if (selectAlike) selectAlike->trigger();
+    check(c.selection().size() == 6, QString("Select Alike: %1 notes in 3 places").arg(c.selection().size()));
+    key(page, Qt::Key_Slash, Qt::NoModifier, "/");
+    bool slides = true, headsPlain = true;
+    for (int k = 0; k < 3; ++k) {
+        slides = slides && fl::findNote(c.project(), hammer3[k])->technique == fl::Technique::Slide;
+        headsPlain = headsPlain && fl::findNote(c.project(), hammer2[k])->technique == fl::Technique::None;
+    }
+    check(slides, "/ makes the 3 a slide in all three places");
+    check(headsPlain, "the 2s stay plain (also bar 35's, though bar 34 is not between)");
+    key(page, Qt::Key_4, Qt::NoModifier, "4");
+    bool frets = true;
+    for (int k = 0; k < 3; ++k) frets = frets && fl::findNote(c.project(), hammer3[k])->position.fret == 4;
+    check(frets, "typing 4 on the 3 changes the same note in every place");
+    check(fl::findNote(c.project(), hammer2[0])->position.fret == 2, "the 2s keep their fret");
+    c.undo();
+    check(fl::findNote(c.project(), hammer3[1])->position.fret == 3, "one Ctrl+Z puts every place back");
+    wait(200);
+
+    ed->setShowAlike(savedAlike);
+    savedLayout.save();
+    report << (ok ? "RESULT ok" : "RESULT FAILED");
+    if (!log.isEmpty()) {
+        QFile f(log);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(report.join('\n').toUtf8() + '\n');
+    }
+    QApplication::exit(ok ? 0 : 1);
+}
+
+// Plucked notes for a simulated input: A2, C3, E3, A3, ... one every 0.5 s from 0.25 s, with a
+// few harmonics and a decay (44.1 kHz mono).
+std::vector<float> pluckedInput(double seconds) {
+    const int rate = 44100;
+    std::vector<float> input(static_cast<size_t>(rate * seconds), 0.f);
+    const int pitches[] = {45, 48, 52, 57, 55, 52, 48, 50};
+    for (int k = 0; 0.25 + 0.5 * k < seconds; ++k) {
+        const double f = 440.0 * std::pow(2.0, (pitches[k % 8] - 69) / 12.0);
+        const size_t start = static_cast<size_t>(rate * (0.25 + 0.5 * k));
+        for (size_t i = 0; i < static_cast<size_t>(rate * 0.48) && start + i < input.size(); ++i) {
+            const double t = static_cast<double>(i) / rate;
+            const double env = std::exp(-t * 4.0) * std::min(1.0, t / 0.003);
+            const double ph = 2.0 * 3.14159265358979 * f * t;
+            input[start + i] += static_cast<float>(0.3 * env * (std::sin(ph) + 0.5 * std::sin(2 * ph) + 0.25 * std::sin(3 * ph)));
+        }
+    }
+    return input;
+}
+
+// The lane switches, as in FL Studio's playlist, with real mouse events in a new project with
+// three lanes: a click on lane 2's green switch mutes it and a second click unmutes it; a drag
+// from lane 1's switch down over lanes 2 and 3 mutes all three in one undo step (<png>_drag.png
+// mid-drag: the switches show what the drag will do); a right-click on lane 3's switch solos
+// it and Ctrl+click brings every lane back. Screenshot <png> (lane 3 soloed). Then, zoomed
+// in, a double-click adds a warp marker and the view must keep its zoom and scroll after the
+// re-mix; a click selects lane 2's clip, Edit › Copy, Duplicate (Ctrl+D: right after it)
+// and Paste (Ctrl+V: at the playhead, after what is in the way) make copies with the same
+// audio (<png>_clips.png). RESULT ok or FAILED in the log, exit code 1 on failure.
+void runLaneMuteSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString& png, const QString& log) {
+    using namespace fl::ui;
+    QStringList report;
+    bool ok = true;
+    auto check = [&](bool cond, const QString& what) {
+        report << QString(cond ? "ok      " : "FAILED  ") + what;
+        ok = ok && cond;
+    };
+    auto wait = [](int ms) {
+        QEventLoop loop;
+        QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+        loop.exec();
+    };
+    auto mouse = [](QWidget* t, QEvent::Type type, QPointF pos, Qt::MouseButton b, Qt::MouseButtons bs,
+                    Qt::KeyboardModifiers mods = Qt::NoModifier) {
+        QMouseEvent ev(type, pos, t->mapToGlobal(pos), b, bs, mods);
+        QApplication::sendEvent(t, &ev);
+        QApplication::processEvents();
+    };
+    auto click = [&](QWidget* t, QPointF pos, Qt::KeyboardModifiers mods = Qt::NoModifier) {
+        mouse(t, QEvent::MouseButtonPress, pos, Qt::LeftButton, Qt::LeftButton, mods);
+        mouse(t, QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::NoButton, mods);
+    };
+    auto muted = [&c](int lane) { return c.laneSettings(lane).muted; };
+    const QString base = png.left(png.size() - 4);
+
+    c.newProject();
+    const std::vector<float> input = pluckedInput(4.0);
+    for (int lane = 0; lane < 3; ++lane) {
+        auto data = std::make_shared<fl::AudioData>();
+        data->channels = 1;
+        data->sampleRate = 44100;
+        data->interleaved = input;
+        c.addRecordedTake(data, QDir::temp().filePath(QString("fl_smoke_lane%1.wav").arg(lane)), 0.0, lane, false);
+    }
+    w.tabPane()->setView(TabPane::TimelineView);
+    wait(500);
+    auto* wave = w.findChild<WaveformView*>();
+    check(wave && wave->isVisible(), "the waveform panel is shown");
+    check(c.laneCount() == 3, QString("three lanes: %1").arg(c.laneCount()));
+    if (!wave || c.laneCount() != 3) {
+        report << "RESULT FAILED";
+    } else {
+        // A click mutes, a second click unmutes.
+        click(wave, wave->muteCenter(1));
+        check(muted(1) && !muted(0) && !muted(2), "a click on lane 2's switch mutes lane 2 only");
+        check(c.undoText() == "Mute lane", "undo: \"" + c.undoText() + "\"");
+        click(wave, wave->muteCenter(1));
+        check(!muted(1), "a second click unmutes it");
+
+        // A drag down over the switches mutes them all, in one undo step.
+        mouse(wave, QEvent::MouseButtonPress, wave->muteCenter(0), Qt::LeftButton, Qt::LeftButton);
+        mouse(wave, QEvent::MouseMove, wave->muteCenter(1), Qt::NoButton, Qt::LeftButton);
+        mouse(wave, QEvent::MouseMove, wave->muteCenter(2), Qt::NoButton, Qt::LeftButton);
+        wave->repaint();
+        wave->grab().save(base + "_drag.png");
+        check(!muted(0) && !muted(2), "while dragging nothing is changed yet (only shown)");
+        mouse(wave, QEvent::MouseButtonRelease, wave->muteCenter(2), Qt::LeftButton, Qt::NoButton);
+        check(muted(0) && muted(1) && muted(2), "the drag over three switches mutes all three");
+        check(c.undoText() == "Mute 3 lanes", "undo: \"" + c.undoText() + "\"");
+        c.undo();
+        check(!muted(0) && !muted(1) && !muted(2), "one Ctrl+Z hears them all again");
+
+        // Right-click solos; Ctrl+click on the soloed lane brings every lane back.
+        {
+            const QPoint at = wave->muteCenter(2).toPoint();
+            QContextMenuEvent ev(QContextMenuEvent::Mouse, at, wave->mapToGlobal(at));
+            QApplication::sendEvent(wave, &ev);
+            QApplication::processEvents();
+        }
+        check(muted(0) && muted(1) && !muted(2), "a right-click on lane 3's switch solos it");
+        check(fl::laneSoloed(c.project(), 2), "lane 3 is soloed");
+        wave->repaint();
+        wave->grab().save(png);
+        click(wave, wave->muteCenter(2), Qt::ControlModifier);
+        check(!muted(0) && !muted(1) && !muted(2), "Ctrl+click on the soloed switch: every lane heard again");
+
+        // The playhead snaps to the project grid in the ruler (Alt: free).
+        {
+            const fl::TempoMap& tm = c.project().tempoMap;
+            const double rawS = 1.13;
+            const QPointF r(w.timelineModel()->xForTime(rawS), 6.0);
+            click(wave, r);
+            const fl::Tick g = fl::gridTicks(c.project().settings.grid);
+            const double tk = tm.secondsToTicks(c.positionS());
+            check(std::abs(tk - std::round(tk / g) * g) < 0.5 && std::abs(c.positionS() - rawS) > 1e-3,
+                  QString("a click in the waveform ruler puts the playhead on the grid (%1 s)").arg(c.positionS(), 0, 'f', 3));
+            click(wave, r, Qt::AltModifier);
+            check(std::abs(c.positionS() - rawS) < 0.01, QString("with Alt it goes where the mouse is (%1 s)").arg(c.positionS(), 0, 'f', 3));
+        }
+
+        // A warp marker keeps the view where it is (the re-mix used to fit the whole song).
+        TimelineModel* tl = w.timelineModel();
+        tl->zoom(4.0, 1.0);
+        QApplication::processEvents();
+        const double pps = tl->pixelsPerSecond(), scroll = tl->scrollS();
+        auto clipOn = [&c](int lane) {
+            for (const fl::AudioClip& k : c.clips())
+                if (k.lane == lane) return k;
+            return fl::AudioClip{};
+        };
+        const fl::AudioClip lane0 = clipOn(0);
+        QRectF box = wave->clipBox(lane0);
+        const QPointF at(std::min(box.right() - 20, wave->width() - 40.0), box.center().y() + 8);
+        click(wave, at);
+        mouse(wave, QEvent::MouseButtonDblClick, at, Qt::LeftButton, Qt::LeftButton);
+        mouse(wave, QEvent::MouseButtonRelease, at, Qt::LeftButton, Qt::NoButton);
+        const fl::AudioClip warped = clipOn(0);
+        check(warped.warp.size() == 1, QString("a double-click adds a warp marker: %1").arg(warped.warp.size()));
+        wait(1500);  // the re-mix
+        check(std::abs(tl->pixelsPerSecond() - pps) < 1e-6 && std::abs(tl->scrollS() - scroll) < 1e-6,
+              QString("the view keeps its zoom and scroll: %1 px/s at %2 s (was %3 at %4)")
+                  .arg(tl->pixelsPerSecond()).arg(tl->scrollS()).arg(pps).arg(scroll));
+        c.undo();
+        wait(300);
+
+        // Copy, duplicate and paste a clip with the Edit actions (Ctrl+C, Ctrl+D, Ctrl+V).
+        tl->fitAll();
+        QApplication::processEvents();
+        auto action = [&w](const QString& text) -> QAction* {
+            for (QAction* a : w.findChildren<QAction*>())
+                if (a->text() == text) return a;
+            return nullptr;
+        };
+        const fl::AudioClip lane1 = clipOn(1);
+        box = wave->clipBox(lane1);
+        click(wave, QPointF(box.left() + 30, box.center().y() + 8));
+        check(c.selectedClip() == lane1.id, "a click selects lane 2's clip");
+        // Focus comes with a real click in an active window; a smoke run may not be active.
+        report << QString("info    the waveform has the focus: %1 (no notes are selected, so the clip is the target either way)")
+                      .arg(wave->hasFocus() ? "yes" : "no");
+        QAction* copy = action("&Copy");
+        QAction* dup = action("D&uplicate");
+        QAction* paste = action("&Paste");
+        check(copy && dup && paste && copy->isEnabled() && dup->isEnabled(), "Copy and Duplicate are enabled for the clip");
+        const size_t before = c.clips().size();
+        if (copy && dup && paste) {
+            copy->trigger();
+            check(paste->isEnabled(), "Paste is enabled after copying the clip");
+            dup->trigger();
+            check(c.clips().size() == before + 1, "Duplicate adds a clip");
+            const fl::AudioClip* d = fl::findClip(c.project(), c.selectedClip());
+            check(d && d->lane == 1 && std::abs(d->startS - lane1.endS()) < 1e-6 && d->take == lane1.take,
+                  QString("the copy is right after it on lane 2 (%1 s), the same audio").arg(d ? d->startS : -1));
+            check(c.undoText() == "Duplicate clip", "undo: \"" + c.undoText() + "\"");
+            c.seek(1.0);
+            paste->trigger();
+            const fl::AudioClip* pc = fl::findClip(c.project(), c.selectedClip());
+            check(c.clips().size() == before + 2, "Paste adds a clip");
+            check(pc && pc->lane == 1 && std::abs(pc->startS - 2 * lane1.lengthS) < 1e-6,
+                  QString("pasted at the playhead's lane, after the two clips there (%1 s)").arg(pc ? pc->startS : -1));
+            check(c.undoText() == "Paste clip", "undo: \"" + c.undoText() + "\"");
+            tl->fitAll();
+            wait(800);
+            wave->repaint();
+            wave->grab().save(base + "_clips.png");
+            c.undo();
+            c.undo();
+            check(c.clips().size() == before, "two Ctrl+Z take both copies away");
+        }
+        report << (ok ? "RESULT ok" : "RESULT FAILED");
+    }
+    if (!log.isEmpty()) {
+        QFile f(log);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(report.join('\n').toUtf8() + '\n');
+    }
+    QApplication::exit(ok ? 0 : 1);
+}
+
+// The piano roll's Shift+drag where two notes meet (FL Studio), with real mouse events in a new
+// project: a note ending on beat 3 and one starting there; Shift on the edge between them
+// shows the split cursor, a Shift+drag to beat 4 moves the meeting point (the first note
+// ends there, the second starts there and keeps its end; <png>_drag.png mid-drag), one undo
+// step; Shift+drag on a note's middle still copies it. Screenshot <png>. RESULT ok or FAILED in
+// the log, exit code 1 on failure.
+void runJunctionSmoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString& png, const QString& log) {
+    using namespace fl::ui;
+    using fl::kPPQ;
+    QStringList report;
+    bool ok = true;
+    auto check = [&](bool cond, const QString& what) {
+        report << QString(cond ? "ok      " : "FAILED  ") + what;
+        ok = ok && cond;
+    };
+    auto wait = [](int ms) {
+        QEventLoop loop;
+        QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+        loop.exec();
+    };
+    auto mouse = [](QWidget* t, QEvent::Type type, QPointF pos, Qt::MouseButton b, Qt::MouseButtons bs,
+                    Qt::KeyboardModifiers mods = Qt::NoModifier) {
+        QMouseEvent ev(type, pos, t->mapToGlobal(pos), b, bs, mods);
+        QApplication::sendEvent(t, &ev);
+        QApplication::processEvents();
+    };
+    const QString base = png.left(png.size() - 4);
+    c.newProject();
+    TabPane* pane = w.tabPane();
+    pane->setView(TabPane::PianoRoll);
+    wait(400);
+    auto* roll = w.findChild<PianoRollView*>();
+    if (!roll) {
+        report << "FAILED  no piano roll" << "RESULT FAILED";
+    } else {
+        const int mid = (roll->topVisiblePitch() + roll->bottomVisiblePitch()) / 2;
+        std::string a, b;
+        c.edit("Smoke notes", [&](fl::Project& p) {
+            a = fl::addPitchNote(p, 0, mid, 2 * kPPQ);
+            b = fl::addPitchNote(p, 2 * kPPQ, mid + 2, 2 * kPPQ);
+        });
+        c.clearSelection();
+        wait(1000);  // a cold start: let the view settle (scroll, layout) before measuring
+        const fl::TabNote* nb = fl::findNote(c.project(), b);
+        const QRectF bb = roll->noteBox(*nb);
+        const double jx = roll->xAtTick(2 * kPPQ);
+        check(bb.width() > 30, QString("the notes are wide enough to grab (%1 px)").arg(bb.width()));
+        const QPointF at(jx + 1, bb.center().y());
+        mouse(roll, QEvent::MouseMove, at, Qt::NoButton, Qt::NoButton, Qt::ShiftModifier);
+        check(roll->cursor().shape() == Qt::SplitHCursor, "Shift over the meeting point: the split cursor");
+        mouse(roll, QEvent::MouseButtonPress, at, Qt::LeftButton, Qt::LeftButton, Qt::ShiftModifier);
+        const QPointF to(roll->xAtTick(3 * kPPQ), bb.center().y());  // measured after the press
+        mouse(roll, QEvent::MouseMove, (at + to) / 2, Qt::NoButton, Qt::LeftButton, Qt::ShiftModifier);
+        mouse(roll, QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton, Qt::ShiftModifier);
+        roll->repaint();
+        roll->grab().save(base + "_drag.png");
+        check(fl::findNote(c.project(), a)->endTick() == 2 * kPPQ, "while dragging nothing is changed yet (only drawn)");
+        mouse(roll, QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton, Qt::ShiftModifier);
+        const fl::TabNote* na = fl::findNote(c.project(), a);
+        nb = fl::findNote(c.project(), b);
+        check(na && na->endTick() == 3 * kPPQ, QString("the first note ends at beat 4 (tick %1)").arg(na ? na->endTick() : -1));
+        check(nb && nb->startTick == 3 * kPPQ && nb->endTick() == 4 * kPPQ,
+              QString("the second starts there and keeps its end (%1-%2)").arg(nb ? nb->startTick : -1).arg(nb ? nb->endTick() : -1));
+        check(c.project().notes.size() == 2, "no note was copied");
+        check(c.undoText() == "Move where notes meet", "undo: \"" + c.undoText() + "\"");
+        roll->repaint();
+        roll->grab().save(png);
+        c.undo();
+        check(fl::findNote(c.project(), a)->endTick() == 2 * kPPQ && fl::findNote(c.project(), b)->startTick == 2 * kPPQ,
+              "one Ctrl+Z puts the meeting point back");
+        // Shift+drag on the middle of a note still copies it.
+        const QRectF ab = roll->noteBox(*fl::findNote(c.project(), a));
+        const QPointF body = ab.center();
+        mouse(roll, QEvent::MouseButtonPress, body, Qt::LeftButton, Qt::LeftButton, Qt::ShiftModifier);
+        mouse(roll, QEvent::MouseMove, body + QPointF(0, -roll->noteBox(*fl::findNote(c.project(), a)).height() * 4), Qt::NoButton,
+              Qt::LeftButton, Qt::ShiftModifier);
+        mouse(roll, QEvent::MouseButtonRelease, body + QPointF(0, -ab.height() * 4), Qt::LeftButton, Qt::NoButton,
+              Qt::ShiftModifier);
+        check(c.project().notes.size() == 3, QString("Shift+drag on a note's middle still copies it (%1 notes)").arg(c.project().notes.size()));
+
+        // The playhead snaps to the grid in the ruler (Alt: free).
+        const fl::TempoMap& tm = c.project().tempoMap;
+        const double raw = tm.ticksToSeconds(2.0 * kPPQ + 0.37 * kPPQ);
+        const QPointF ruler(roll->xAtTick(static_cast<fl::Tick>(2 * kPPQ + 0.37 * kPPQ)), 6.0);
+        mouse(roll, QEvent::MouseButtonPress, ruler, Qt::LeftButton, Qt::LeftButton);
+        mouse(roll, QEvent::MouseButtonRelease, ruler, Qt::LeftButton, Qt::NoButton);
+        const double snappedTicks = tm.secondsToTicks(c.positionS());
+        const double step = kPPQ / 4.0;  // the grid is at least as fine as 1/16 in a new project
+        check(std::abs(snappedTicks - std::round(snappedTicks / (kPPQ / 32.0)) * (kPPQ / 32.0)) < 0.5 &&
+                  std::abs(c.positionS() - raw) > 1e-3 && std::abs(snappedTicks - (2 * kPPQ + 0.37 * kPPQ)) <= step,
+              QString("a click in the ruler puts the playhead on the grid (tick %1, the mouse at %2)")
+                  .arg(snappedTicks, 0, 'f', 1).arg(2 * kPPQ + 0.37 * kPPQ, 0, 'f', 1));
+        mouse(roll, QEvent::MouseButtonPress, ruler, Qt::LeftButton, Qt::LeftButton, Qt::AltModifier);
+        mouse(roll, QEvent::MouseButtonRelease, ruler, Qt::LeftButton, Qt::NoButton, Qt::AltModifier);
+        check(std::abs(c.positionS() - raw) < 0.01, QString("with Alt it goes where the mouse is (%1 s, mouse %2 s)")
+                                                       .arg(c.positionS(), 0, 'f', 3).arg(raw, 0, 'f', 3));
+        report << (ok ? "RESULT ok" : "RESULT FAILED");
+    }
+    if (!log.isEmpty()) {
+        QFile f(log);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(report.join('\n').toUtf8() + '\n');
+    }
+    QApplication::exit(ok ? 0 : 1);
+}
+
+// Round 21 in a new project, with a simulated input and real mouse events (Description.md
+// "Runde 21"):
+//  1. no range: a take recorded in the Page view - the page grows with it, so the live notes
+//     sit in their own bars (not piled at the end); it shrinks back afterwards;
+//  2. a marked range with the loop on, the playhead outside it: the take starts at the range
+//     and every pass becomes a clip on its own lane (the last full one heard); the piano roll
+//     shows the live notes; afterwards the faded notes wait while the "Transcribing" band
+//     runs, and go when the notes come;
+//  3. the loop off: the take stops by itself at the range's end;
+//  4. warp markers on that take: three double-clicks, the middle one dragged with Alt (the
+//     speeds on each side shown), one undo step; a double-click on a marker removes it.
+// Screenshots: <png>_page.png, <png>_roll.png, <png>_transcribing.png, <png>_warp.png and <png>.
+// The record settings are put back. RESULT ok or FAILED in the log, exit code 1 on failure.
+void runRound21Smoke(fl::ui::Controller& c, fl::ui::MainWindow& w, const QString& png, const QString& log) {
+    using namespace fl::ui;
+    QStringList report;
+    bool ok = true;
+    auto check = [&](bool cond, const QString& what) {
+        report << QString(cond ? "ok      " : "FAILED  ") + what;
+        ok = ok && cond;
+    };
+    auto wait = [](int ms) {
+        QEventLoop loop;
+        QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+        loop.exec();
+    };
+    auto waitFor = [&](const std::function<bool()>& cond, int timeoutMs) {
+        QElapsedTimer t;
+        t.start();
+        while (!cond() && t.elapsed() < timeoutMs) wait(40);
+        return cond();
+    };
+    auto mouse = [](QWidget* t, QEvent::Type type, QPointF pos, Qt::MouseButton b, Qt::MouseButtons bs,
+                    Qt::KeyboardModifiers mods = Qt::NoModifier) {
+        QMouseEvent ev(type, pos, t->mapToGlobal(pos), b, bs, mods);
+        QApplication::sendEvent(t, &ev);
+    };
+    auto click = [&](QWidget* t, QPointF pos) {
+        mouse(t, QEvent::MouseButtonPress, pos, Qt::LeftButton, Qt::LeftButton);
+        mouse(t, QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::NoButton);
+        QApplication::processEvents();
+    };
+    auto doubleClick = [&](QWidget* t, QPointF pos) {
+        click(t, pos);
+        mouse(t, QEvent::MouseButtonDblClick, pos, Qt::LeftButton, Qt::LeftButton);
+        mouse(t, QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::NoButton);
+        QApplication::processEvents();
+    };
+    const QString base = png.left(png.size() - 4);
+    Recorder* rec = c.recorder();
+    auto* wave = w.findChild<WaveformView*>();
+    QToolButton* button = w.findChild<QToolButton*>("recordButton");
+    TabPane* pane = w.tabPane();
+    TimelineModel* tl = w.timelineModel();
+    if (!wave || !button || !pane || !tl) {
+        QApplication::exit(1);
+        return;
+    }
+    const int savedCount = rec->countInBars();
+    const bool savedAnalyze = rec->analyzeAfter();
+    rec->setCountInBars(0);
+    auto record = [&] { click(button, QPointF(button->width() * 0.3, button->height() / 2.0)); };
+    const auto& tm = [&c]() -> const fl::TempoMap& { return c.project().tempoMap; };
+
+    // ---- 1. the page grows while a take is recorded
+    c.setLoopRange(std::nullopt);
+    c.seek(0.0);
+    pane->setView(TabPane::PageMode);
+    wait(300);
+    PageView* page = pane->pageView();
+    const fl::Tick pageEndBefore = page->layout() ? page->layout()->endTick() : 0;
+    rec->setAnalyzeAfter(false);
+    rec->simulateInput(pluckedInput(14.0), 44100);
+    record();
+    check(waitFor([&] { return rec->state() == Recorder::State::Recording; }, 3000), "1: recording");
+    wait(7000);
+    {
+        const auto live = rec->liveNotes();
+        const fl::Tick at = static_cast<fl::Tick>(tm().secondsToTicks(c.transportPositionS()));
+        const fl::Tick end = page->layout() ? page->layout()->endTick() : 0;
+        check(end >= at, QString("1: the page reaches the take (bars to tick %1, the song at %2; %3 before)").arg(end).arg(at).arg(pageEndBefore));
+        std::set<std::pair<int, int>> places;  // page and x (0.1 mm) of each live note
+        for (const fl::LiveNote& n : live)
+            if (const auto pos = page->layout()->position(static_cast<fl::Tick>(tm().secondsToTicks(n.onsetS)), n.position.string))
+                places.insert({pos->page, static_cast<int>(pos->x * 10 + pos->top * 1000)});
+        check(live.size() >= 6 && places.size() >= live.size() * 2 / 3,
+              QString("1: %1 live notes in %2 different places (not piled at the end)").arg(live.size()).arg(places.size()));
+        page->repaint();
+        w.grab().save(base + "_page.png");
+    }
+    record();
+    check(waitFor([&] { return !rec->active(); }, 3000), "1: stopped");
+    c.undo();
+    wait(300);
+    check(page->layout() && page->layout()->endTick() <= std::max<fl::Tick>(pageEndBefore, tm().timeSignature().ticksPerBar()),
+          QString("1: the page is back to its own length after the take (%1)").arg(page->layout() ? page->layout()->endTick() : -1));
+
+    // ---- 2. a marked range, the loop on: the take starts at the range, one lane per pass
+    pane->setView(TabPane::PianoRoll);
+    c.setLoopRange(std::make_pair(2.0, 6.0));
+    c.setLoopEnabled(true);
+    c.seek(0.5);
+    rec->setAnalyzeAfter(true);
+    rec->simulateInput(pluckedInput(14.0), 44100);
+    record();
+    check(waitFor([&] { return rec->state() == Recorder::State::Recording; }, 3000), "2: recording");
+    wait(500);
+    check(std::abs(rec->takeStartS() - 2.0) < 1e-9, QString("2: the take starts at the range (%1 s), not at the playhead (0.5 s)").arg(rec->takeStartS()));
+    const double ph = c.transportPositionS();
+    check(ph >= 2.0 && ph < 6.0, QString("2: the playhead runs in the range (%1 s)").arg(ph, 0, 'f', 2));
+    check(waitFor([&] { return rec->pass() >= 2; }, 12000), "2: the loop went round twice (pass 3 recording)");
+    wait(1300);
+    {
+        const auto live = rec->liveNotes();
+        bool inRange = !live.empty();
+        for (const fl::LiveNote& n : live) inRange = inRange && n.onsetS >= 2.0 - 1e-6 && n.onsetS < 6.0;
+        check(inRange, QString("2: %1 live notes of this pass, all in the range").arg(live.size()));
+        PianoRollView* roll = pane->pianoRoll();
+        bool inView = true;
+        for (const fl::LiveNote& n : live) inView = inView && n.pitch <= roll->topVisiblePitch() && n.pitch >= roll->bottomVisiblePitch();
+        check(inView, QString("2: the piano roll shows them (rows %1-%2)").arg(roll->bottomVisiblePitch()).arg(roll->topVisiblePitch()));
+        pane->pianoRoll()->repaint();
+        w.grab().save(base + "_roll.png");
+    }
+    const size_t clipsBefore = c.clips().size();
+    record();
+    check(waitFor([&] { return !rec->active(); }, 3000), "2: stopped");
+    {
+        std::vector<fl::AudioClip> passes;
+        for (const fl::AudioClip& x : c.clips())
+            if (std::abs(x.startS - 2.0) < 1e-6) passes.push_back(x);
+        std::set<int> lanes;
+        int heard = 0;
+        for (const fl::AudioClip& x : passes) {
+            lanes.insert(x.lane);
+            heard += !x.muted;
+        }
+        check(passes.size() == 3 && lanes.size() == 3 && heard == 1 && clipsBefore == 0,
+              QString("2: %1 passes on %2 lanes, %3 heard").arg(passes.size()).arg(lanes.size()).arg(heard));
+        check(c.undoText().contains("loop", Qt::CaseInsensitive), "2: one undo step: " + c.undoText());
+        check(!rec->pendingNotes().empty(), QString("2: %1 faded notes wait for the transcription").arg(rec->pendingNotes().size()));
+    }
+    check(waitFor([&] { return c.analysisRunning(); }, 10000), "2: the take is transcribed");
+    if (c.analysisRunning()) {
+        const auto span = c.analysisSpan();
+        check(span.first >= 2.0 - 1e-6 && span.second <= 6.0 + 1e-6,
+              QString("2: the band covers the heard pass (%1-%2 s)").arg(span.first, 0, 'f', 2).arg(span.second, 0, 'f', 2));
+        wait(700);
+        w.grab().save(base + "_transcribing.png");
+    }
+    check(waitFor([&] { return !c.analysisRunning(); }, 120000), "2: transcription done");
+    wait(200);
+    check(rec->pendingNotes().empty(), "2: the faded notes went with the transcription");
+    int transcribed = 0;
+    for (const fl::TabNote& n : c.project().notes) transcribed += n.onsetS >= 2.0 && n.onsetS < 6.0;
+    check(transcribed > 0, QString("2: %1 notes transcribed in the range").arg(transcribed));
+
+    // ---- 3. the loop off: the take ends with the range
+    c.setLoopRange(std::make_pair(2.0, 5.0));
+    c.setLoopEnabled(false);
+    c.seek(0.0);
+    rec->setAnalyzeAfter(false);
+    rec->armLane(c.laneCount());  // a new lane
+    rec->simulateInput(pluckedInput(10.0), 44100);
+    record();
+    check(waitFor([&] { return rec->state() == Recorder::State::Recording; }, 3000), "3: recording");
+    check(waitFor([&] { return !rec->active(); }, 8000), "3: stopped by itself at the range's end");
+    const fl::AudioClip* take = nullptr;
+    for (const fl::AudioClip& x : c.project().clips)
+        if (x.id == c.selectedClip()) take = &x;
+    check(take && std::abs(take->startS - 2.0) < 1e-6 && std::abs(take->lengthS - 3.0) < 0.06,
+          take ? QString("3: the take is 2.00-%1 s").arg(take->endS(), 0, 'f', 2) : QString("3: no take"));
+    rec->armLane(rec->armedLane());  // disarm
+
+    // ---- 4. warp markers with the mouse
+    if (take) {
+        const fl::AudioClip clip = *take;
+        tl->setPixelsPerSecond(160, 0.0);
+        tl->setScroll(1.0);
+        wait(200);
+        const QRectF box = wave->clipBox(clip);
+        const double y = box.bottom() - 6;
+        auto x = [&](double t) { return tl->xForTime(t); };
+        for (double t : {2.5, 4.5, 3.5}) doubleClick(wave, QPointF(x(t), y));
+        auto now = [&]() -> fl::AudioClip {
+            for (const fl::AudioClip& k : c.project().clips)
+                if (k.id == clip.id) return k;
+            return {};
+        };
+        check(now().warp.size() == 3, QString("4: three warp markers by double-click (%1)").arg(now().warp.size()));
+        const QPointF from(x(3.5), y), to(x(3.8), y);
+        mouse(wave, QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton, Qt::AltModifier);
+        for (int i = 1; i <= 6; ++i)
+            mouse(wave, QEvent::MouseMove, from + (to - from) * (i / 6.0), Qt::NoButton, Qt::LeftButton, Qt::AltModifier);
+        wave->repaint();
+        wave->grab().save(base + "_warp.png");
+        mouse(wave, QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton, Qt::AltModifier);
+        QApplication::processEvents();
+        const fl::AudioClip warped = now();
+        const bool moved = warped.warp.size() == 3 && std::abs(warped.startS + warped.warp[1].timeS - 3.8) < 0.02 &&
+                           std::abs(warped.warp[1].sourceS - 1.5) < 0.02;
+        check(moved, QString("4: the middle marker dragged to %1 s, still on the audio at 1.50 s of the take")
+                         .arg(warped.warp.size() == 3 ? warped.startS + warped.warp[1].timeS : -1, 0, 'f', 3));
+        check(c.undoText() == "Warp clip", "4: one undo step: " + c.undoText());
+        doubleClick(wave, QPointF(x(4.5), y));
+        check(now().warp.size() == 2, "4: a double-click on a marker removes it");
+        c.undo();
+        check(now().warp.size() == 3, "4: undo brings it back");
+        wait(300);
+    }
+    w.grab().save(png);
+
+    rec->setCountInBars(savedCount);
+    rec->setAnalyzeAfter(savedAnalyze);
+    c.setLoopRange(std::nullopt);
+    report << (ok ? "RESULT ok" : "RESULT FAILED");
+    if (!log.isEmpty()) {
+        QFile f(log);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(report.join('\n').toUtf8() + '\n');
+    }
+    QApplication::exit(ok ? 0 : 1);
+}
+
 // View > Theme and accent colour: opens the dialog from its menu action and clicks theme
 // pictures and accent swatches with real mouse events. Checks that the window follows, that
 // each theme remembers its own accent, that the theme's own swatch forgets the choice again,
@@ -1957,6 +2701,17 @@ void runThemeSmoke(fl::ui::MainWindow& window, const QString& png, const QString
               "a click on the theme's own swatch (Blue) restores the original accent");
         check(!QSettings().contains("ui/accent/Graphite"), "and forgets the choice");
     });
+    steps->push_back([=] {
+        check(click("themeCard:Charcoal") && colors().name == "Charcoal", "a click on Charcoal switches to it");
+        check(colors().accent == QColor(0xff, 0x6b, 0x57), "Charcoal's accent is the app icon's coral #ff6b57");
+        check(swatchCount() == 12, QString("accent swatches shown: %1 (its own coral, 10 hues, custom)").arg(swatchCount()));
+        check(contrastRatio(colors().onAccent, colors().accent) >= 4.5,
+              QString("text on the coral: contrast %1").arg(contrastRatio(colors().onAccent, colors().accent), 0, 'f', 1));
+    });
+    steps->push_back([=] {
+        win->grab().save(base + "_charcoal.png");
+        dialog->grab().save(base + "_charcoal_dialog.png");
+    });
     steps->push_back(finish);
     auto run = std::make_shared<std::function<void(size_t)>>();
     *run = [steps, run](size_t i) {
@@ -2006,15 +2761,48 @@ int main(int argc, char* argv[]) {
                                  "Developer: open the file in this view (timeline, page or piano), save --smoke-screenshot and quit",
                                  "view");
     QCommandLineOption smokeLayout("smoke-layout",
-                                   "Developer: page layout for this run, e.g. condense=1,marks=1,rows=4,rhythm=0,tol=1 "
+                                   "Developer: page layout for this run, e.g. condense=1,earlier=2,rows=4,rhythm=0 "
                                    "(your settings are put back)",
                                    "spec");
+    QCommandLineOption smokeIcons("smoke-icons", "Developer: draw every toolbar icon (16, 24, 48 px) and the app icon to this PNG and quit",
+                                  "png");
     for (auto* o : {&smokeImport, &smokeAnalyze, &smokeShot, &smokeSave, &smokePdf, &smokeLog, &smokeSize, &smokeSound,
-                    &smokeGuitar, &smokeRecord, &smokeLayer, &smokeView, &smokeMidi, &smokeTheme, &smokeLayout}) {
+                    &smokeGuitar, &smokeRecord, &smokeLayer, &smokeView, &smokeMidi, &smokeTheme, &smokeLayout, &smokeIcons}) {
         o->setFlags(QCommandLineOption::HiddenFromHelp);
         cli.addOption(*o);
     }
     cli.process(app);
+    if (cli.isSet(smokeIcons)) {
+        // An icon sheet: each glyph at 16, 24 and 48 px on the panel colour, then the app icon.
+        const QStringList names = {"play", "pause", "stop", "loop", "metronome", "record", "new", "open", "save", "import",
+                                   "analyze", "transcribe", "undo", "redo", "pdf", "midi", "video", "zoom-in", "zoom-out",
+                                   "fit", "follow", "expand", "lock", "page", "timeline", "pianoroll", "paper", "hammer",
+                                   "pull", "slide", "bend", "harmonic", "letring", "legato", "alike", "warp", "compact",
+                                   "delete", "chord", "scissors", "layers", "song", "tuning", "tempo", "fingering",
+                                   "confidence", "mute", "velocity", "return"};
+        const int cols = 7, cellW = 150, cellH = 84;
+        const int rows = (static_cast<int>(names.size()) + cols - 1) / cols;
+        QImage sheet(cols * cellW, rows * cellH + 150, QImage::Format_ARGB32_Premultiplied);
+        sheet.fill(fl::ui::colors().panel);
+        QPainter p(&sheet);
+        p.setPen(fl::ui::colors().textMuted);
+        p.setFont(fl::ui::uiFont(8));
+        for (int i = 0; i < names.size(); ++i) {
+            const int x = (i % cols) * cellW + 10, y = (i / cols) * cellH + 8;
+            const QIcon ic = fl::ui::icon(names[i]);
+            p.drawPixmap(x, y + 32, ic.pixmap(16, 16));
+            p.drawPixmap(x + 24, y + 28, ic.pixmap(24, 24));
+            p.drawPixmap(x + 56, y + 4, ic.pixmap(48, 48));
+            p.drawText(QRect(x, y + 56, cellW - 12, 16), Qt::AlignLeft, names[i]);
+        }
+        int ax = 10;
+        for (int s : {16, 24, 32, 48, 64, 128}) {
+            p.drawImage(ax, rows * cellH + 10 + (128 - s), fl::ui::appIconImage(s));
+            ax += s + 16;
+        }
+        p.end();
+        return sheet.save(cli.value(smokeIcons)) ? 0 : 1;
+    }
     if (cli.isSet(smokeLayout)) {
         // The page layout for this run only: the user's choices come back when it quits.
         const fl::ui::PageLayoutSettings saved = fl::ui::PageLayoutSettings::load();
@@ -2023,10 +2811,9 @@ int main(int argc, char* argv[]) {
             const QString k = kv.section('=', 0, 0).trimmed();
             const int v = kv.section('=', 1, 1).toInt();
             if (k == "condense") l.condenseRepeats = v != 0;
-            else if (k == "marks") l.markRepeats = v != 0;
             else if (k == "rows") l.barsPerRow = v;
             else if (k == "rhythm") l.rhythm = v != 0;
-            else if (k == "tol") l.repeatTolerance = v;
+            else if (k == "earlier") l.earlierSections = v;
         }
         l.save();
         QObject::connect(&app, &QCoreApplication::aboutToQuit, [saved] { saved.save(); });
@@ -2115,6 +2902,20 @@ int main(int argc, char* argv[]) {
         // Round 20: remembered note length, Ctrl+Left/Right along the grid (runRound20Smoke).
         const QString png = cli.value(smokeShot), log = cli.value(smokeLog);
         QTimer::singleShot(600, &window, [&window, &controller, png, log] { runRound20Smoke(controller, window, png, log); });
+    } else if (cli.isSet(smokeView) && cli.value(smokeView) == "round21") {
+        // Round 21: loop recording, the page growing live, the transcribing band, warp markers.
+        const QString png = cli.value(smokeShot), log = cli.value(smokeLog);
+        QTimer::singleShot(600, &window, [&window, &controller, png, log] { runRound21Smoke(controller, window, png, log); });
+    } else if (cli.isSet(smokeView) && cli.value(smokeView) == "junction") {
+        const QString png = cli.value(smokeShot), log = cli.value(smokeLog);
+        QTimer::singleShot(600, &window, [&window, &controller, png, log] { runJunctionSmoke(controller, window, png, log); });
+    } else if (cli.isSet(smokeView) && cli.value(smokeView) == "lanemute") {
+        const QString png = cli.value(smokeShot), log = cli.value(smokeLog);
+        QTimer::singleShot(600, &window, [&window, &controller, png, log] { runLaneMuteSmoke(controller, window, png, log); });
+    } else if (cli.isSet(smokeView) && cli.value(smokeView) == "compact") {
+        // Compact and Select Alike in a new project (runCompactSmoke).
+        const QString png = cli.value(smokeShot), log = cli.value(smokeLog);
+        QTimer::singleShot(600, &window, [&window, &controller, png, log] { runCompactSmoke(controller, window, png, log); });
     } else if (cli.isSet(smokeView) && cli.value(smokeView) == "theme") {
         // The theme dialog: theme pictures and accent swatches clicked (runThemeSmoke).
         const QString path = cli.positionalArguments().isEmpty() ? QString()

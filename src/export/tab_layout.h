@@ -28,11 +28,15 @@ struct LayoutOptions {
     int firstBar = 0;  // 0-based, inclusive
     int lastBar = -1;  // inclusive; -1 = last bar
     bool header = true;
-    bool condenseRepeats = false;  // |: :| for bars that repeat (the PDF option)
+    bool condenseRepeats = false;  // Compact: |: :| for passages that repeat (tab/repeats.h)
     int repeatTolerance = 0;       // notes a folded bar may differ in (0 = exactly alike)
+    // Compact: a section that comes back later is written out, marked "= bars 9-12", or
+    // replaced by a short "play bars 9-12" bar.
+    EarlierSections earlierSections = EarlierSections::Mark;
+    bool alikeTags = false;        // Compact on screen: find the bars that almost repeat (alikeTags())
     int barsPerRow = 0;            // bars in each row (system); 0 = as many as fit (flowing)
-    bool markRepeats = false;      // without condenseRepeats: find the repeats for repeatMarks() (screen only)
     bool rhythm = true;            // note values (stems, beams, rests) under the staff; off: fret numbers only
+    Tick minEndTick = 0;           // the bars reach at least this far (a take being recorded)
 };
 
 struct EngraveStyle {
@@ -55,6 +59,7 @@ public:
 
     int pageCount() const { return static_cast<int>(pages_.size()); }
     int barCount() const { return static_cast<int>(measureIdx_.size()); }  // printed bars
+    Tick endTick() const { return measures_.empty() ? 0 : measures_.back().end; }  // where the last bar ends
     int songBarCount() const { return lastBar_ - firstBar_ + 1; }        // bars of the range played
     const std::vector<PrintedBar>& printed() const { return printed_; }
     int systemCount() const { return static_cast<int>(systems_.size()); }
@@ -84,17 +89,26 @@ public:
     // to the bar that is printed for it (unchanged otherwise).
     double printedTicks(double ticks) const;
 
-    // Bars that repeat earlier bars (markRepeats, not condensed), one mark per run in a row:
-    // a first pass (source) or a later pass (repeat of ofFirst..ofLast, 0-based song bars).
-    struct RepeatMark {
+    // Sections written out again (EarlierSections::Mark), one mark per run in a row: the bars
+    // x0..x1 play the earlier bars ofFirst..ofLast (0-based song bars) again. Printed.
+    struct SectionMark {
         int page = 0;
-        double x0 = 0, x1 = 0, top = 0, bottom = 0;  // mm, the staff of the row
-        bool source = false;  // the first pass: played `times` times in all
-        int times = 0;
-        int ofFirst = 0, ofLast = 0;  // a later pass: the bars it repeats
-        bool varies = false;  // only nearly alike (tolerance)
+        double x0 = 0, x1 = 0, top = 0;  // mm, the staff top of the row
+        int ofFirst = 0, ofLast = 0;
     };
-    const std::vector<RepeatMark>& repeatMarks() const { return marks_; }
+    const std::vector<SectionMark>& sectionMarks() const { return marks_; }
+
+    // Compact on screen (alikeTags): a bar that almost repeats an earlier one, so it does not
+    // fold. The tag sits over the bar's top right corner; the differing notes are indices into
+    // notes() (in the bar and in the bar it is like).
+    struct AlikeTag {
+        int bar = 0, like = 0;  // 0-based song bars
+        int page = 0;
+        double x = 0, y = 0;  // mm: the tag's right end, above the staff
+        std::vector<size_t> differs, differsInLike;
+        int count = 0;        // notes that differ (0: only a technique or a note value)
+    };
+    const std::vector<AlikeTag>& alikeTags() const { return tags_; }
     // Musical position (ticks, not snapped) and string under a point on a page.
     std::optional<std::pair<double, int>> hit(int page, double xMm, double yMm, double* rowEndTicks = nullptr) const;
 
@@ -137,7 +151,9 @@ private:
     std::vector<Page> pages_;
     std::vector<NoteBox> boxes_;
     std::vector<std::pair<int, int>> laidOf_;  // per song bar: (system, bar in it) where it is printed
-    std::vector<RepeatMark> marks_;
+    std::vector<SectionMark> marks_;
+    std::vector<AlikeTag> tags_;
+    std::vector<int> numbered_;  // song bars that get their number printed (a section refers to them)
     int strings_ = 6;
     int firstBar_ = 0, lastBar_ = 0;
     bool header_ = true;
