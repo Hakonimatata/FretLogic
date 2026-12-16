@@ -126,6 +126,7 @@ Ligger på grenen `compact-alike`, og ingenting er committet. Samme arbeidskopi 
 
 ## Etterpå: nye ikoner, forslag til programikon
 - De ti ikonforslagene er lagt inn i `src/gui/icons.cpp`: Analyze, Transcribe, Tuning, Lanes, Confidence, Select Alike, Warp, Let ring, Project og Follow.
+  - Analyze er satt tilbake til det gamle ikonet (lydbølge med pluss). Plekteret passet ikke, siden programmet er mer rettet mot fingerspill.
   - Tuning så ut som et par briller i appen. Den er tegnet om som en stemmeskrue sett ovenfra, med stolpe, girhus og vinge.
 - Ny utviklerkommando `--smoke-icons out.png` tegner alle ikonene i 16, 24 og 48 px og programikonet i 16–128 px. Jeg har sett på arket.
 - Seks retninger for et nytt programikon er laget som en egen side, med dagens ikon til sammenligning. Valget venter på deg.
@@ -138,6 +139,7 @@ Ligger på grenen `compact-alike`, og ingenting er committet. Samme arbeidskopi 
 - **Nytt tema: Charcoal.** Nøytrale kullgrå flater fra ikonet, varm off-white tekst og korall `#ff6b57` som aksent.
   - Tekst på korall-knapper har kontrast 6.4:1. Sløyfeområdet er kjølig blått, så det aldri blandes med korallen.
   - Det ligger mellom Rosewood og Daylight i *View › Theme and accent colour…*.
+  - Charcoal er nå standardtemaet ved ny installasjon (før: Rosewood). Har du valgt et tema selv, beholdes det.
 - Rettet: byggemålene `icon` og `installer_art` lenket ikke lenger (de manglet `motion.cpp` og `dwmapi`).
 - Testet:
   - Hele testsuiten: 240 testtilfeller, alle ok. Aksenttestene går gjennom alle temaer, også Charcoal: kontrast mot flatene og tekst på aksenten.

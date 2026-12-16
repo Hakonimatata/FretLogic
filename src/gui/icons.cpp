@@ -67,17 +67,14 @@ void drawGlyph(QPainter& p, const QString& name, double s, const QColor& fg) {
         p.drawPolyline(QPolygonF({{8, 10}, {12, 14}, {16, 10}}));
         p.drawPolyline(QPolygonF({{4, 14}, {4, 20}, {20, 20}, {20, 14}}));
     } else if (name == "analyze") {
-        // A pick with a sound wave in it: the guitar is listened to (no sparkle).
-        QPainterPath pick;
-        pick.moveTo(12, 21);
-        pick.cubicTo(8, 16.5, 4.5, 12, 4.5, 8);
-        pick.cubicTo(4.5, 4.8, 7.8, 3.2, 12, 3.2);
-        pick.cubicTo(16.2, 3.2, 19.5, 4.8, 19.5, 8);
-        pick.cubicTo(19.5, 12, 16, 16.5, 12, 21);
-        pick.closeSubpath();
-        p.drawPath(pick);
-        p.setPen(QPen(accent, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        p.drawPolyline(QPolygonF({{7.3, 9.4}, {9, 7.1}, {10.8, 11.8}, {12.7, 6.4}, {14.5, 10.6}, {15.9, 9}, {17, 9.4}}));
+        const double hs[] = {6, 10, 15, 9, 12, 5};
+        for (int i = 0; i < 6; ++i) {
+            const double x = 4 + i * 3.2, h = hs[i];
+            p.drawLine(QPointF(x, 12 - h / 2), QPointF(x, 12 + h / 2));
+        }
+        p.setPen(QPen(accent, 1.7, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(20, 3), QPointF(20, 7));
+        p.drawLine(QPointF(18, 5), QPointF(22, 5));
     } else if (name == "undo" || name == "redo") {
         if (name == "redo") {
             p.translate(24, 0);

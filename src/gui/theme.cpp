@@ -33,7 +33,7 @@ namespace fl::ui {
 namespace {
 
 // New users (no saved choice) get Rosewood.
-const QString kDefaultTheme = QStringLiteral("Rosewood");
+const QString kDefaultTheme = QStringLiteral("Charcoal");
 
 Palette& current() {
     static Palette p = themePalette(kDefaultTheme);

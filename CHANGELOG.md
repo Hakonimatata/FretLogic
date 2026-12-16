@@ -51,11 +51,11 @@ New entries go under **Unreleased**. `build.cmd release X.Y.Z` turns that headin
 - The playhead snaps to the grid when you click or drag it in the waveform, the Timeline view and the piano roll's ruler. Hold Alt to place it freely.
 
 ### New icons
-- Ten toolbar icons drawn from the guitar's own signs: Analyze is a pick with a sound wave (no more sparkle), Transcribe a wave landing on tab strings, Tuning a tuning machine, Lanes clips on lanes, Confidence a whole and a dashed ring, Select Alike two bars with the same notes, Warp an elastic between markers, Let ring a note with a ringing tail (no tiny text), Project a guitar headstock and Follow the playhead with its cap.
+- Nine toolbar icons drawn from the guitar's own signs: Transcribe a wave landing on tab strings, Tuning a tuning machine, Lanes clips on lanes, Confidence a whole and a dashed ring, Select Alike two bars with the same notes, Warp an elastic between markers, Let ring a note with a ringing tail (no tiny text), Project a guitar headstock and Follow the playhead with its cap.
 
 ### New app icon and the Charcoal theme
 - A new app icon: a coral F on a round charcoal body, with strings and a fret behind it. The taskbar, the window, *Help › About*, the installer and its wizard pictures use it.
-- A new theme, **Charcoal**, in the icon's colours: neutral charcoal greys, warm off-white text and the icon's coral as the accent (*View › Theme and accent colour…*).
+- A new theme, **Charcoal**, in the icon's colours: neutral charcoal greys, warm off-white text and the icon's coral as the accent (*View › Theme and accent colour…*). It is the default for a new install; a theme you picked before is kept.
 
 ### Smaller fixes
 - Adding a warp marker (or muting, changing a clip's gain, moving a clip) no longer zooms the timeline out to the whole song: the view only fits when new audio is opened or imported.

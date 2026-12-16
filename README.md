@@ -148,7 +148,7 @@ Ichiyanagi classical guitar (22 MB, a real nylon guitar sampled by Kazuma Yamamo
    Views, themes and panels move with short animations; *View › Animations* turns them off.
    *View › Theme and accent colour…* shows the themes as pictures and the highlight colour as
    swatches; each theme keeps the accent you pick for it. The themes are Studio, Graphite, Midnight,
-   Rosewood, Charcoal (the app icon's coral on charcoal), Daylight and Sand.
+   Rosewood, Charcoal (the app icon's coral on charcoal, the default), Daylight and Sand.
    A quiet recording: right-click its clip › *Clip Gain* › *Normalize*.
    Edit the audio like clips: drag a clip header to move it (it stops against the next clip),
    drag its edges to trim, S to split at the playhead, Del to delete, M to mute, Ctrl+C / Ctrl+V
